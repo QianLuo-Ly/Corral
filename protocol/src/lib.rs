@@ -1,0 +1,164 @@
+//! Corral 主程序与注入 explorer 的 `corral_dock` 绘制钩子共用的协议定义：
+//! 共享内存布局（`SharedState` / `PanelDraw`）、各类命名约定的后缀与推导函数、容量常量。
+//!
+//! 单独成 crate 的目的：主程序只需要这些纯数据结构，不应把整份 DLL 钩子代码编成 rlib 链进来；
+//! 布局是 `#[repr(C)]` 的跨进程 ABI，两端共用同一份定义才能保证字节对齐一致。
+
+// ---------------------------------------------------------------- 与 Corral 约定的共享协议
+
+/// DLL 内部使用的各类名字（共享内存名 / 消息窗口类名 / 注册消息名）。
+///
+/// 正式版 DLL 文件名固定为 `corral_dock.dll`，名字就是下面这几个常量。
+/// 开发时把新构建拷成 `corral_dock_devN.dll` 再注入：名字随文件名走，就能在不重启 explorer 的
+/// 情况下让新代码生效，旧钩子（Corral 已退出、共享状态为空）保持中性，互不干扰。
+#[derive(Clone, Debug)]
+pub struct Names {
+    pub shared: String,
+    pub wnd: String,
+    pub msg: String,
+    /// 「已重绘」回执消息名
+    pub ack: String,
+}
+
+pub const SHARED_SUFFIX: &str = "Local\\CorralDockShared";
+pub const WND_SUFFIX: &str = "CorralDockWnd";
+pub const MSG_SUFFIX: &str = "CorralDockClipChanged-3F2A";
+/// 回执消息的注册名 = 裁剪通知消息名 + 这个后缀
+pub const ACK_SUFFIX: &str = "-Ack";
+
+/// 按 DLL 文件名（不含扩展名）推导各类名字
+pub fn names_for(stem: &str) -> Names {
+    let stem = stem.to_ascii_lowercase();
+    if stem == "corral_dock" || stem == "libcorral_dock" {
+        return Names {
+            shared: "Local\\CorralDockShared4".to_string(),
+            wnd: WND_SUFFIX.to_string(),
+            msg: MSG_SUFFIX.to_string(),
+            ack: format!("{MSG_SUFFIX}{ACK_SUFFIX}"),
+        };
+    }
+    Names {
+        shared: format!("Local\\CorralDockShared4_{stem}"),
+        wnd: format!("{WND_SUFFIX}_{stem}"),
+        msg: format!("{MSG_SUFFIX}_{stem}"),
+        ack: format!("{MSG_SUFFIX}_{ACK_SUFFIX}_{stem}"),
+    }
+}
+
+/// 把名字转成以 0 结尾的 UTF-16
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 共享内存里最多同时隐藏多少块矩形
+pub const MAX_RECTS: usize = 16;
+/// 最多同时钉住多少个图标的绘制位置
+pub const MAX_PINS: usize = 64;
+/// 最多同时标记多少个归属图标（允许画在面板之上的项）
+pub const MAX_KEEP: usize = 256;
+/// 一次重绘请求最多带多少块脏矩形
+pub const MAX_DIRTY: usize = 32;
+/// `"CRL4"`（布局版本 4：新增面板图像发布，DLL 在桌面列表视图里和图标同一遍绘制）
+pub const MAGIC: u32 = 0x4352_4C34;
+/// 最多同时绘制多少个围栏面板
+pub const MAX_PANELS: usize = 12;
+/// 共享内存里留给面板图像（壁纸背景 + 双缓冲面板帧）的字节数（虚拟保留，按需提交）
+pub const IMG_REGION_BYTES: usize = 1024 * 1024 * 1024;
+
+/// 共享内存里一个围栏面板的绘制描述：DLL 在桌面列表视图绘制开始时先把「壁纸背景 + 当前面板帧」画进同一个 DC，
+/// 再让 Explorer 画图标（按同一份快照里的隐藏矩形裁剪被面板盖住的图标），同一遍绘制里原子完成。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PanelDraw {
+    pub id: u32,
+    /// bit0 = 需要绘制
+    pub flags: u32,
+    /// 围栏整块屏幕坐标 (x, y, w, h)：背景图范围也是这块
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// 当前可见面板高度（<= h）
+    pub vis_h: i32,
+    /// 当前帧像素（w × vis_h，0xFFRRGGBB）在共享内存里的字节偏移
+    pub img_off: u32,
+    /// 壁纸背景像素（w × h，0xFFRRGGBB）的字节偏移
+    pub bd_off: u32,
+}
+
+impl PanelDraw {
+    pub const EMPTY: PanelDraw = PanelDraw {
+        id: 0,
+        flags: 0,
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+        vis_h: 0,
+        img_off: 0,
+        bd_off: 0,
+    };
+}
+
+/// Corral 与本 DLL 共享的裁剪状态（放在命名文件映射里，双方按同一布局读写）
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SharedState {
+    /// 固定为 MAGIC，用于校验映射内容
+    pub magic: u32,
+    /// seqlock 版本：Corral 每次写入前 +1（奇数 = 写入中），写完再 +1（偶数 = 稳定）
+    pub version: u32,
+    /// 隐藏矩形数量（不超过 MAX_RECTS）
+    pub hidden_count: u32,
+    /// 钉住图标数量（不超过 MAX_PINS）
+    pub pin_count: u32,
+    /// 需要隐藏的**屏幕坐标**矩形 (x, y, w, h)：图标与它们相交的部分不绘制
+    pub hidden: [[i32; 4]; MAX_RECTS],
+    /// 「钉住绘制位置」的图标：(ListView 项索引, 目标客户区 x, 目标客户区 y)。
+    /// 拖动/缩放围栏期间，Corral 不去搬真实图标（Explorer 会给图标做一段自己的补间动画，
+    /// 图标会慢面板半拍），而是让这些图标**画在**目标位置上：面板拖到哪，图标就跟到哪，
+    /// 松手后再一次性提交真实位置，提交触发的补间也被钉住抵消。
+    pub pins: [[i32; 3]; MAX_PINS],
+    /// 待重绘脏区数量（`dirty` 里有效条目数）
+    pub dirty_count: u32,
+    /// 非 0 = 整张列表都要重画（脏区太多或主动要求全量）
+    pub dirty_full: u32,
+    /// 待重绘脏区 (l, t, r, b)，**ListView 客户区坐标**
+    pub dirty: [[i32; 4]; MAX_DIRTY],
+    /// Corral 托盘窗口句柄：钩子重绘完成后向它回执「已按版本 N 画完」（0 = 不回执）
+    pub ack_hwnd: isize,
+    /// 写入方（Corral 主进程）PID：钩子用它快速发现 Corral 已被强杀/停止，自动清理残留
+    pub owner_pid: u32,
+    pub _pad_owner: u32,
+    /// 钩子最近一次完整画完的共享版本（诊断）
+    pub painted_version: u32,
+    /// 钩子最近一次在绘制中应用的裁剪版本（诊断，同 painted_version）
+    pub seen_version: u32,
+    /// 本 DLL 最近一次收到通知的时刻（GetTickCount64），供超时自保与诊断
+    pub last_msg_tick: u64,
+    /// 本 DLL 最近一次完成重绘的时刻
+    pub last_clip_tick: u64,
+    /// 本 DLL 最近一次因命中隐藏区域而把点击/命中让给下层窗口的时刻
+    pub last_passthrough_tick: u64,
+    /// 需要 DLL 绘制到桌面列表视图里的面板数量
+    pub panel_count: u32,
+    pub _pad_panels: u32,
+    pub panels: [PanelDraw; MAX_PANELS],
+    /// 归属图标（允许画在面板之上的 ListView 项索引）
+    pub keep_count: u32,
+    pub _pad_keep: u32,
+    pub keep: [u32; MAX_KEEP],
+    /// Corral 主进程可执行文件路径（UTF-16，0 结尾）：Corral 被强杀/IDE 停止后，
+    /// 钩子据此拉起 `corral --arrange` 帮桌面图标自动整理回左侧（优雅退出时置空，避免重复整理）
+    pub owner_exe: [u16; 260],
+    /// 围栏图标格子宽高（像素）。归属图标的标签由 Explorer 自己绘制，长文件名会换很多行、
+    /// 超出格子高度盖住下一行图标；钩子按这个格子尺寸把该项绘制裁剪到格内（标签只保留
+    /// 能完整放下的行数）。0 = 不裁剪。放在结构末尾，旧 DLL 即便还驻留在 explorer 里也读不到越界。
+    pub keep_cell_w: i32,
+    pub keep_cell_h: i32,
+}
+
+/// 共享内存头（SharedState）对齐后的字节数，图像区从这里开始
+pub const IMG_BASE: usize = (std::mem::size_of::<SharedState>() + 15) & !15;
+/// 整个共享内存映射的字节数 = 头 + 图像区
+pub const SHARED_TOTAL: usize = IMG_BASE + IMG_REGION_BYTES;

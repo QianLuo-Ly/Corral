@@ -1,0 +1,484 @@
+use crate::config::{Config, FenceConfig, IconPos, MIN_H, MIN_W, SHADOW_PAD, TITLE_CTRL_W, TITLE_H};
+use crate::desktop::Desktop;
+use crate::paint::Frame;
+use crate::platform::MonitorInfo;
+use crate::wallpaper::Wallpaper;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+// ---- 职能子模块（inherent impl 分散其中，方法均为 pub fn） ----
+pub mod appearance; // 外观增强纯逻辑：有效底色 / 图标着色格 / Chameleon / Mica
+mod create;   // 新建围栏 / 拖框创建
+mod drop;     // 图标拖放归属判定与桌面网格吸附
+mod geometry; // 命中测试与拖动/缩放几何
+mod layout;   // 纯几何：吸附、防重叠、找空位（可单测）
+#[allow(unused_imports)]
+pub use geometry::{clamp_scroll_row, icon_park_pos, plan_fence_layout, scroll_for_wheel, scroll_metrics};
+pub mod pages; // 多桌面页：页管理纯数据 + 当前页可见性判定
+pub use pages::page_visible;
+pub mod profiles; // 布局管理纯数据：快照 / 应用 / 备份 / 导入导出
+mod reflow;   // 缩放换行时的图标平滑重排动画
+mod rollup;   // 贴顶卷绕动画与图标隐藏矩区
+pub use rollup::pick_rollup_target;
+pub mod tabs; // Tab 组（标签组）：合并判定 / 激活成员 / 标签条布局 / 屏幕外停放
+mod sync;     // 与桌面 Explorer 图标归属同步
+pub mod rules;  // 自动归类规则引擎（扩展语法）
+pub mod sort;   // 排序 9 种与图标元数据解析
+
+
+/// 围栏内容区左右留白
+pub const CELL_PAD_X: i32 = 12;
+/// 图标网格距标题栏下沿
+pub const CELL_PAD_TOP: i32 = 10;
+/// 网格距围栏底边留白
+pub const CELL_PAD_BOTTOM: i32 = 12;
+/// 溢出滚动时不可见行图标的停放点（相对围栏左上角的局部坐标）：统一停在面板左上角，
+/// 由 keep 集合排除 + 面板覆盖隐藏，不参与可见行的绘制与命中。
+pub const ICON_PARK_OFFSET: (i32, i32) = (2, 2);
+/// 移动围栏时与其他围栏对齐的间距 / 吸附阈值（对标 Fences Layout & Snapping）
+pub const SNAP_GAP: i32 = 8;
+pub const SNAP_THRESH: i32 = 10;
+/// 拖放结束后图标从旧位置平滑滑到目标格子的补间（屏幕坐标）。
+/// 拖动/缩放围栏的换行补间只覆盖围栏内部局部坐标；拖入/拖出/跨围栏移动涉及
+/// 桌面任意位置的自由图标与围栏归属变化，用屏幕坐标统一补间，由 pins 逐帧画出来。
+#[derive(Clone, Debug)]
+pub struct SlideItem {
+    pub idx: i32,
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    pub start: Instant,
+}
+/// 拖放落位滑动时长（毫秒，ease-out-cubic）
+pub const SLIDE_MS: u64 = 180;
+impl SlideItem {
+    pub fn current(&self, now: Instant) -> (i32, i32) {
+        let t = (now.saturating_duration_since(self.start).as_millis() as f64 / SLIDE_MS as f64).clamp(0.0, 1.0);
+        let e = 1.0 - (1.0 - t).powi(3);
+        let x = self.from.0 as f64 + (self.to.0 - self.from.0) as f64 * e;
+        let y = self.from.1 as f64 + (self.to.1 - self.from.1) as f64 * e;
+        (x.round() as i32, y.round() as i32)
+    }
+    pub fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start).as_millis() >= SLIDE_MS as u128
+    }
+}
+
+/// 单线程 GUI 全局状态：RefCell 外面包一层 Sync 包装才放得进 static
+struct AppCell(RefCell<App>);
+// SAFETY: 只在主线程（窗口消息循环所在线程）访问
+unsafe impl Sync for AppCell {}
+unsafe impl Send for AppCell {}
+
+static APP: OnceLock<AppCell> = OnceLock::new();
+
+pub fn init(app: App) -> bool {
+    APP.set(AppCell(RefCell::new(app))).is_ok()
+}
+
+pub fn app() -> &'static RefCell<App> {
+    &APP.get().expect("App 尚未初始化").0
+}
+
+/// App 可能尚未初始化时（诊断进程）使用
+pub fn try_app() -> Option<&'static RefCell<App>> {
+    APP.get().map(|c| &c.0)
+}
+
+/// 边缘缩放方向位掩码：左/右/上/下，可组合（四个角）
+pub const EDGE_L: u8 = 1;
+pub const EDGE_R: u8 = 2;
+pub const EDGE_T: u8 = 4;
+pub const EDGE_B: u8 = 8;
+/// 贴边多少像素内算缩放热区
+pub const RESIZE_BORDER: i32 = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DragKind {
+    Move,
+    /// 边/角缩放，位掩码见 EDGE_*
+    Resize(u8),
+}
+
+/// 鼠标命中类型：标题条空白区（拖动移动）/ 标题文字区（单击改名）/ 四边或四角缩放 / 围栏空白区
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HitKind {
+    Title,
+    /// 标题栏上居中的标题文字矩形：只响应单击改名，按下后不启动围栏拖动
+    TitleText,
+    /// Tab 组标题带上的标签页签：`Tab(成员围栏 id)`，点击切换该成员为激活标签（不拖动、不改名）
+    Tab(u32),
+    Resize(u8),
+    Body,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DragState {
+    pub fence_id: u32,
+    pub kind: DragKind,
+    pub start_cursor: (i32, i32),
+    pub start_x: i32,
+    pub start_y: i32,
+    pub start_w: i32,
+    pub start_h: i32,
+    /// 拖动开始时是否处于折叠态（贴顶围栏悬停展开时为 false）。
+    /// 拖动过程中沿用这个状态，避免悬停展开的围栏一开始拖动就被瞬间收起。
+    pub start_collapsed: bool,
+    /// 缩放磁吸当前锁定的目标尺寸（宽 / 高），None 表示未锁定
+    pub snap_w: Option<i32>,
+    pub snap_h: Option<i32>,
+    /// 上一次光标对应的原始宽 / 高，用于快速拖动时检测「跨过磁吸值」
+    pub last_w: Option<i32>,
+    pub last_h: Option<i32>,
+}
+
+/// 一次真实桌面图标拖放的结果：被拖的图标名（含多选整组）、松手屏幕坐标、
+/// 以及松手时光标是否落在桌面上下文（false = 丢给了别的程序窗口，不能按坐标改归属）。
+#[derive(Clone, Debug)]
+pub struct IconDrop {
+    pub names: Vec<String>,
+    pub point: (i32, i32),
+    pub over_desktop: bool,
+    /// 目标围栏的解析方式：钩子松手瞬间用 `Snapshot` 锁定，避免松手后卷帘收起 /
+    /// 指针移开使实时可见高度变化而漏判；内部调用与单测用 `Live` 按 `point` 实时解析。
+    pub target: DropTarget,
+}
+
+/// 拖放目标的解析方式（见 [`IconDrop::target`]）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DropTarget {
+    /// 按松手点与当前围栏几何实时解析
+    #[default]
+    Live,
+    /// 松手瞬间按当时显示几何锁定的目标围栏 id（`None` = 未落在任何围栏上）
+    Snapshot(Option<u32>),
+}
+
+/// 贴顶围栏卷起/展开动画（纯运行时，不写盘）
+#[derive(Clone, Copy, Debug)]
+pub struct RollAnim {
+    pub from: i32,
+    pub to: i32,
+    pub start: Instant,
+    pub dur_ms: u64,
+}
+impl RollAnim {
+    /// 当前动画高度（ease-in-out-cubic：起步柔和、中段加速、收尾减速，对标 Fences 7 卷折手感）
+    pub fn current_h(&self) -> i32 {
+        let t = (self.start.elapsed().as_millis() as f64 / self.dur_ms.max(1) as f64).clamp(0.0, 1.0);
+        let e = if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+        };
+        (self.from as f64 + (self.to - self.from) as f64 * e).round() as i32
+    }
+    pub fn done(&self) -> bool {
+        self.start.elapsed().as_millis() >= self.dur_ms as u128
+    }
+}
+
+/// 宽度变化导致图标换行 / 归位时的单颗图标补间（围栏局部坐标，随面板拖动自动平移）
+#[derive(Clone, Debug)]
+pub struct ReflowItem {
+    pub name: String,
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    pub start: Instant,
+}
+/// 图标换行重排动画时长（毫秒，对标 Fences 落位/重排手感）
+pub const REFLOW_MS: u64 = 180;
+impl ReflowItem {
+    /// 当前补间位置（围栏局部坐标，ease-out-cubic）
+    pub fn current_local(&self, now: Instant) -> (i32, i32) {
+        let t = (now.saturating_duration_since(self.start).as_millis() as f64 / REFLOW_MS as f64).clamp(0.0, 1.0);
+        let e = 1.0 - (1.0 - t).powi(3);
+        let x = self.from.0 as f64 + (self.to.0 - self.from.0) as f64 * e;
+        let y = self.from.1 as f64 + (self.to.1 - self.from.1) as f64 * e;
+        (x.round() as i32, y.round() as i32)
+    }
+    pub fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start).as_millis() >= REFLOW_MS as u128
+    }
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub path: PathBuf,
+    pub hwnds: HashMap<u32, isize>,
+    pub drag: Option<DragState>,
+    pub next_id: u32,
+    pub desk: Option<Desktop>,
+    /// host 客户区原点对应的屏幕坐标（无桌面时为 (0,0)）
+    pub host_origin: (i32, i32),
+    /// 桌面图标格步进（自由桌面图标的天然网格 / 拖动吸附用）
+    pub cell_w: i32,
+    pub cell_h: i32,
+    /// 围栏内图标格步进（对标 Fences：本机实测 Fences 图标间距 91×91，桌面网格是 76×100）
+    pub fence_cell_w: i32,
+    pub fence_cell_h: i32,
+    /// 上次同步后每个图标期望所在的位置（屏幕坐标），用于识别用户是否拖动过图标
+    pub expected: HashMap<String, (i32, i32)>,
+    /// 右键菜单弹出期间，钩子放行所有鼠标事件
+    pub menu_open: bool,
+    /// 屏幕壁纸（挂载模式下用于合成假透明背景）
+    pub wallpaper: Option<Wallpaper>,
+    /// 挂载模式下每个围栏当前提交给 WM_PAINT 的不透明帧缓存
+    pub frames: HashMap<u32, Frame>,
+    /// 正在弹出标题重命名编辑框：钩子放行所有鼠标事件
+    pub renaming: bool,
+    /// 首次快速隐藏提示窗（「我的图标哪里去了？」）正在显示：钩子放行所有鼠标事件
+    pub hint_open: bool,
+    /// 上次同步时桌面上的全部图标名（用来区分「新出现的图标」和「一直没归属的自由图标」）
+    pub known: HashSet<String>,
+    /// 桌面图标是否被快速隐藏（速隐）
+    pub icons_hidden: bool,
+    /// Peek 浮空预览是否正在显示（速隐期间把光标移到屏幕顶边感应条临时浮出；
+    /// 仅 `icons_hidden == true` 时有效，纯运行时状态、不写盘）
+    pub peek_showing: bool,
+    /// 桌面图标当前所在位置（图标名, 屏幕左上 x, 屏幕左上 y），随每次同步更新，
+    /// 供拖框吸附与预览计数直接用，避免在鼠标钩子里跨进程读 Explorer
+    pub icon_screen: Vec<(String, i32, i32)>,
+    /// 图标名 → `icon_screen` 下标：拖动围栏刷新位置时 O(1) 定位，避免每次移动 O(N²) 线性找名
+    pub icon_screen_idx: HashMap<String, usize>,
+    /// 上次同步给 pins 的每围栏格子布局签名 (列数, 网格左偏移, 顶部偏移, 滚动行, 可见行数)：
+    /// 纯移动围栏时布局不变可直接复用局部坐标，不需要克隆图标名跑换行规划
+    pub local_layout: HashMap<u32, (i32, i32, i32, i32, i32)>,
+    /// 图标名 → ListView 项索引缓存：拖动围栏时实时搬图标用，避免每次鼠标移动都跨进程读 Explorer
+    pub icon_indices: HashMap<String, i32>,
+    /// 贴顶围栏卷起/展开动画（运行时，不写盘）
+    pub rollup_anims: HashMap<u32, RollAnim>,
+    /// 主屏尺寸（像素），拖出围栏后给图标找网格落点时做边界检查
+    pub screen: (i32, i32),
+    /// 主屏工作区 (left, top, right, bottom)：兜底工作区 / 兼容旧逻辑与测试
+    pub work_area: (i32, i32, i32, i32),
+    /// 各显示器快照（含副屏真实坐标与各自工作区）；围栏按所在屏钳制/吸附/找空位
+    pub monitors: Vec<MonitorInfo>,
+    /// 缩放换行时的图标平滑重排补间（按围栏 id）
+    pub reflows: HashMap<u32, Vec<ReflowItem>>,
+    /// 每颗归属图标在围栏局部坐标里的目标位置（上一次同步的格子），用于判断是否换行重排
+    pub drawn_local: HashMap<String, (i32, i32)>,
+    /// 最近一次已提交给 Explorer 的图标目标位置及时间：目标未变且在这段宽限期内不重复提交，
+    /// 避免 Explorer 移动补间还没结束时又被下一拍同步重新触发（反复摆位闪烁）
+    pub move_pending: HashMap<String, ((i32, i32), Instant)>,
+    /// 拖放结束后的图标滑动补间（进行中时 pins 由它接管，结束时一次性提交真实位置）
+    pub slides: Vec<SlideItem>,
+    /// 滑动补间已到终点、等待 explorer 按最终钉子位置画完一帧的版本与起始时间：
+    /// 钩子截下的定格像素必须是最终排布画面，否则会把中途位置叠在真实图标上形成重影
+    pub slides_hold: Option<(u32, Instant)>,
+    /// 1500ms 轮询节拍计数（轻量预检据此决定是否做全量同步 / 周期兜底复核）
+    pub poll_ticks: u32,
+    /// Tab 组运行时激活成员（group id → 成员围栏 id），不写盘；缺省取组内配置顺序首个成员
+    pub tab_active: HashMap<u32, u32>,
+    /// 最近一次拖动光标位置（松手合并 / 落点判定用，运行时）
+    pub drag_cursor: (i32, i32),
+    /// 最近一次开始的拖动类型（松手时仅移动拖动参与 Tab 合并；运行时）
+    pub drag_kind_last: Option<DragKind>,
+}
+
+
+impl App {
+    pub fn new(cfg: Config, path: PathBuf, desk: Option<Desktop>, wallpaper: Option<Wallpaper>) -> Self {
+        let next_id = cfg.next_id();
+        // Fences 贴顶自动卷起：贴顶围栏初始按折叠态启动（只剩标题条），
+        // 鼠标移到上面再由平台层展开。非贴顶围栏一律全展开。
+        let mut cfg = cfg;
+        let screen = crate::platform::screen_size();
+        let work = crate::platform::work_area();
+        let monitors = crate::platform::monitors();
+        let rollup_on = cfg.settings.rollup_enabled;
+        // 启动校正：按每个围栏自己所在显示器的工作区钳制（副屏负坐标 / 不同分辨率不会被拽回主屏），
+        // 顶边吸附到所在屏顶边；旧配置里拖到顶边外导致的负坐标一并拉回
+        normalize_fences(&mut cfg.fences, &monitors, work, rollup_on);
+        let mut app = Self {
+            cfg,
+            path,
+            hwnds: HashMap::new(),
+            drag: None,
+            next_id,
+            desk: None,
+            host_origin: (0, 0),
+            cell_w: 75,
+            cell_h: 103,
+            fence_cell_w: 91,
+            fence_cell_h: 91,
+            expected: HashMap::new(),
+            menu_open: false,
+            wallpaper,
+            frames: HashMap::new(),
+            renaming: false,
+            hint_open: false,
+            known: HashSet::new(),
+            icons_hidden: false,
+            peek_showing: false,
+            icon_screen: Vec::new(),
+            icon_screen_idx: HashMap::new(),
+            local_layout: HashMap::new(),
+            icon_indices: HashMap::new(),
+            rollup_anims: HashMap::new(),
+            screen,
+            work_area: work,
+            monitors,
+            reflows: HashMap::new(),
+            drawn_local: HashMap::new(),
+            move_pending: HashMap::new(),
+            slides: Vec::new(),
+            slides_hold: None,
+            poll_ticks: 0,
+            tab_active: HashMap::new(),
+            drag_cursor: (0, 0),
+            drag_kind_last: None,
+        };
+        app.apply_desktop(desk);
+        app
+    }
+
+    /// 绑定（或更换）桌面图标层并同步由桌面派生的几何参数：
+    /// 首次启动与 Explorer 重启后的重连共用，保证步进 / 原点 / 工作区跟着新桌面刷新。
+    pub fn apply_desktop(&mut self, desk: Option<Desktop>) {
+        let (host_origin, cell_w, cell_h, fence_cell_w, fence_cell_h) = match desk.as_ref() {
+            Some(d) => {
+                // Fences 的围栏图标间距独立于桌面网格：本机 Fences 7 设置里
+                // LastIconSpacingX/Y = 91×91，而系统桌面网格是 76×100。
+                // 按桌面横向步进的 1.2 倍取整（随 DPI 等比缩放），横纵相等。
+                let fw = ((d.spacing.0 as f32) * 1.2).round() as i32;
+                (d.host_origin, d.spacing.0, d.spacing.1, fw.max(40), fw.max(40))
+            }
+            None => ((0, 0), 75, 103, 91, 91),
+        };
+        self.desk = desk;
+        self.host_origin = host_origin;
+        self.cell_w = cell_w;
+        self.cell_h = cell_h;
+        self.fence_cell_w = fence_cell_w;
+        self.fence_cell_h = fence_cell_h;
+        self.screen = crate::platform::screen_size();
+        self.work_area = crate::platform::work_area();
+        // 重连桌面时顺带重新枚举显示器：分辨率 / 拓扑 / 任务栏工作区可能已变
+        self.monitors = crate::platform::refresh_monitors();
+    }
+
+    /// 显示器拓扑 / 分辨率 / 工作区变化：刷新快照并把所有围栏重新校正到所在屏工作区。
+    /// 返回几何（位置/尺寸/折叠态）发生变化的围栏 id，调用方据此重绘。
+    pub fn on_monitors_changed(&mut self, monitors: Vec<MonitorInfo>) -> Vec<u32> {
+        self.monitors = monitors;
+        self.screen = crate::platform::screen_size();
+        self.work_area = crate::platform::work_area();
+        let monitors = self.monitors.clone();
+        let rollup_on = self.cfg.settings.rollup_enabled;
+        normalize_fences(&mut self.cfg.fences, &monitors, self.work_area, rollup_on)
+    }
+
+    pub fn fence(&self, id: u32) -> Option<&FenceConfig> {
+        self.cfg.fences.iter().find(|f| f.id == id)
+    }
+
+    /// 桌面图标与未排除围栏当前是否真的处于「速隐遮盖」状态：速隐激活且未在 Peek 浮空预览。
+    /// 托盘 / 菜单文案仍看 `icons_hidden`（预览期间仍属速隐），实际显隐与面板发布看这里。
+    pub fn quick_hide_covering(&self) -> bool {
+        self.icons_hidden && !self.peek_showing
+    }
+
+    /// 该围栏当前是否被「快速隐藏（速隐）」隐藏：速隐遮盖时除排除项外全部隐藏；
+    /// Peek 浮空预览期间（`peek_showing`）临时按正常展开态显示全部围栏（`icons_hidden` 保持 true）。
+    pub fn fence_quick_hidden(&self, f: &FenceConfig) -> bool {
+        crate::platform::quickhide::fence_hidden_by_quick_hide(f, self.quick_hide_covering())
+    }
+
+    /// 重建 `icon_screen` 的名称 → 下标索引
+    pub(crate) fn rebuild_icon_screen_index(&mut self) {
+        self.icon_screen_idx.clear();
+        for (i, (n, _, _)) in self.icon_screen.iter().enumerate() {
+            self.icon_screen_idx.insert(n.clone(), i);
+        }
+    }
+
+    pub fn fence_mut(&mut self, id: u32) -> Option<&mut FenceConfig> {
+        self.cfg.fences.iter_mut().find(|f| f.id == id)
+    }
+
+    /// 传入 HWND 的裸值（isize），避免 app 层依赖 windows 类型
+    pub fn id_by_hwnd(&self, hwnd: isize) -> Option<u32> {
+        self.hwnds.iter().find(|(_, h)| **h == hwnd).map(|(id, _)| *id)
+    }
+
+    pub fn save(&self) {
+        if let Err(e) = self.cfg.save(&self.path) {
+            log_error!("保存配置失败: {e:#}");
+        }
+    }
+}
+
+
+/// 把围栏配置校正到各自所在显示器的工作区：
+/// 1. 尺寸 / 坐标按 `work_for_rect` 选出的所在屏 work 钳制，顶边贴近任一显示器顶边时吸附到该屏 top；
+/// 2. 重叠围栏按显示器分组，用各自所在屏 work 就近挪到空位（不同屏的围栏互不干扰）。
+/// 返回几何或折叠态发生变化的围栏 id（去重、升序）。
+fn normalize_fences(
+    fences: &mut [FenceConfig],
+    monitors: &[MonitorInfo],
+    fallback_work: (i32, i32, i32, i32),
+    rollup_on: bool,
+) -> Vec<u32> {
+    let mut changed = Vec::new();
+    for f in fences.iter_mut() {
+        let before = (f.x, f.y, f.w, f.h, f.collapsed);
+        let (wl, wt, wr, wb) =
+            crate::platform::work_for_rect(monitors, (f.x, f.y, f.x + f.w, f.y + f.h), fallback_work);
+        let max_w = (wr - wl).max(MIN_W);
+        let max_h = (wb - wt).max(MIN_H);
+        f.w = f.w.clamp(MIN_W, max_w);
+        f.h = f.h.clamp(MIN_H, max_h);
+        // 贴近任一屏顶边 → 精确落到该屏顶边（y=0 / 副屏负顶边 / 上方副屏正顶边都适用）
+        if let Some(top) = crate::platform::snap_top_edge(monitors, f.y, fallback_work.1) {
+            f.y = top;
+        }
+        f.x = f.x.clamp(wl, (wr - f.w).max(wl));
+        f.y = f.y.clamp(wt, (wb - f.h).max(wt));
+        // 启动校正只重置贴顶围栏的折叠态（贴顶在卷折开启时自动卷起、关闭时展开）；
+        // 非贴顶围栏保留配置里手动卷起（视图 > 卷起）的状态，不能被启动覆盖
+        if crate::platform::is_top_edge(monitors, f.y) {
+            f.collapsed = rollup_on;
+        }
+        if (f.x, f.y, f.w, f.h, f.collapsed) != before {
+            changed.push(f.id);
+        }
+    }
+    // 磁贴防重叠：按显示器分组，用各自所在屏工作区把后来者挪到最近空位
+    let mut groups: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+    for (i, f) in fences.iter().enumerate() {
+        let key = crate::platform::monitor_for_rect(monitors, (f.x, f.y, f.x + f.w, f.y + f.h));
+        groups.entry(key).or_default().push(i);
+    }
+    for (key, idxs) in groups {
+        let mwork = key
+            .and_then(|k| monitors.get(k))
+            .map(|m| m.work)
+            .unwrap_or(fallback_work);
+        let mut subset: Vec<FenceConfig> = idxs.iter().map(|&i| fences[i].clone()).collect();
+        let moved = layout::resolve_startup_overlaps(&mut subset, mwork);
+        if moved.is_empty() {
+            continue;
+        }
+        for (k, &i) in idxs.iter().enumerate() {
+            if (fences[i].x, fences[i].y) != (subset[k].x, subset[k].y) {
+                fences[i].x = subset[k].x;
+                fences[i].y = subset[k].y;
+                if crate::platform::is_top_edge(monitors, fences[i].y) {
+                    fences[i].collapsed = rollup_on;
+                }
+                changed.push(fences[i].id);
+            }
+        }
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    changed
+}
+
+/// 供 platform 层使用：窗口位置（屏幕坐标）= 围栏内容位置 - 阴影留白
+pub fn window_origin(f: &FenceConfig) -> (i32, i32) {
+    (f.x - SHADOW_PAD, f.y - SHADOW_PAD)
+}

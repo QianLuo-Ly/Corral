@@ -1,0 +1,519 @@
+//! Win32 平台层：分层窗口、鼠标钩子、消息循环、弹出菜单。
+//!
+//! 对外门面：暴露 `set_dpi_awareness` / `screen_size` / `work_area` / `monitors` /
+//! `virtual_screen` / `run`。
+//! 内部按职能拆分为子模块，共享常量与状态集中在 mod.rs，子模块用 `use super::*` 访问。
+//!
+//! - `monitors` 多显示器枚举、缓存与纯几何判定
+//! - `render`  围栏渲染与几何、Z 序自愈
+//! - `rename`  深色命名框 / 规则编辑框
+//! - `draft`   右键拖框创建与选区预览
+//! - `highlight` 图标拖动落点高亮卡片（透明点击穿透浮窗）
+//! - `rollup`  贴顶围栏悬停展开/折叠动画
+//! - `hooks`   全局鼠标/键盘钩子与命中分发
+//! - `menu`    右键菜单与命令执行
+//! - `tray`    托盘 / 自启 / 退出
+//! - `window`  围栏窗口过程与主消息循环
+
+use crate::app::{self, DragKind, HitKind, EDGE_B, EDGE_L, EDGE_R, EDGE_T};
+use crate::config::{FenceConfig, PALETTE, RADIUS, SHADOW_PAD, TITLE_H};
+use crate::paint;
+use anyhow::{Result, anyhow};
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, EndPaint, FillRect, GetDC, GetStockObject, GetTextMetricsW, HBRUSH, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkColor,
+    SetTextColor, SetWindowRgn, SRCCOPY, StretchDIBits, TEXTMETRICW, UpdateWindow,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F2, VK_LBUTTON, VK_MENU,
+    VK_RBUTTON, VK_RETURN, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+
+
+// ---- 跨职能共享接口（显式 re-export，避免兄弟模块互相私用） ----
+pub(crate) use draft::{
+    build_draft_snap, hide_selection_overlay, post_refresh_for_drag, preview_count,
+    select_proc, snapped_draft, update_selection_overlay,
+};
+pub(crate) use rename::{rename_host_class, rename_host_proc, show_rename};
+pub(crate) use render::{
+    apply_fence_scroll, apply_quick_hide_display, bump_wall_epoch, clear_icon_clipping,
+    create_fence_window, ensure_mounted_zorder, forget_fence, finish_fence_drag, refresh_by_id,
+    republish_panels, reset_caches as reset_render_caches, sync_and_redraw, take_pending_refreshes,
+    toggle_icons, update_icon_clipping,
+};
+pub(crate) use rollup::{
+    apply_rollup_hover, set_edge_cursor, set_move_cursor, tick_rollup_anims, update_rollup, ROLLUP_PIN,
+};
+pub(crate) use reflow::{ensure_reflow_timer, kill_reflow_timer, tick_reflow_anims};
+pub(crate) use hooks::{keyboard_hook, mouse_hook};
+pub(crate) use highlight::{hide_drop_highlight, update_drop_highlight};
+pub(crate) use quickhide::{close_quick_hide_hint, show_quick_hide_hint};
+pub(crate) use tray::{
+    autostart_enabled, create_tray_window, exit_app, reattach_desktop, selection_class, set_autostart,
+};
+pub(crate) use menu::{exec_cmd, finish_pending_fence, show_create_menu, show_menu};
+pub(crate) use pages::switch_active_page;
+pub(crate) use tabs::{post_tab_switch, switch_tab};
+/// Folder Portals 对外接口（菜单 / 其他模块接线用）
+#[allow(unused_imports)]
+pub(crate) use portal::{
+    bind_dialog, ensure_started, has_portal, portal_context_menu, portal_path, sync_portals, unbind,
+};
+pub(crate) use settings::{
+    close_settings_window, open_settings, request_open_settings, set_open_settings_on_start,
+    take_open_settings_on_start,
+};
+pub mod monitors;
+pub use monitors::{
+    MonitorInfo, is_monitor_top, is_top_edge, monitor_at, monitor_for_rect, monitors, refresh_monitors,
+    snap_top_edge, virtual_screen, virtual_screen_of, work_for_rect,
+};
+
+/// 启动主消息循环：先确保 Folder Portal 宿主窗口与定时器就绪（幂等，无门户时只是空闲巡检）
+pub fn run() -> Result<()> {
+    portal::ensure_started();
+    window::run()
+}
+
+// ---- 职能子模块 ----
+mod draft;
+mod highlight;
+mod hooks;
+mod menu;
+mod mouse;
+mod pages;
+mod peek;
+pub(crate) mod portal;
+pub(crate) mod quickhide;
+mod rename;
+mod render;
+mod reflow;
+mod rollup;
+mod settings;
+mod state;
+mod tabs;
+mod tray;
+mod window;
+
+// 共享状态（消息 id / 定时器 / 输入快照结构）统一从 state 导出给各子模块
+pub(crate) use state::*;
+pub(crate) use mouse::{
+    DRAG_THRESHOLD, apply_drag_step, handle_window_mouse, mouse_down_on_fence, mouse_up_title_click,
+    title_mark_moved,
+};
+
+fn class_name() -> PCWSTR {
+    static NAME: OnceLock<Vec<u16>> = OnceLock::new();
+    let v = NAME.get_or_init(|| CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect());
+    PCWSTR(v.as_ptr())
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn hwnd_from(v: isize) -> HWND {
+    HWND(v as *mut c_void)
+}
+
+pub fn set_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub fn screen_size() -> (i32, i32) {
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+/// 主屏可用工作区（扣除任务栏等）：(left, top, right, bottom)。
+/// 围栏边界钳制必须用它而不是整屏尺寸，否则拖到底部会被任务栏盖掉一截。
+pub fn work_area() -> (i32, i32, i32, i32) {
+    let (sw, sh) = screen_size();
+    unsafe {
+        let mut r = RECT::default();
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut r as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok();
+        if ok && r.right > r.left && r.bottom > r.top {
+            (r.left, r.top, r.right, r.bottom)
+        } else {
+            (0, 0, sw, sh)
+        }
+    }
+}
+
+/// 显示器拓扑 / 分辨率 / 工作区变化后的统一处理（WM_DISPLAYCHANGE 与主循环低频检查共用）：
+/// 只有实时枚举结果与缓存不同才继续；刷新 App.monitors 并把各围栏重新钳制到所在屏工作区，
+/// 再按需重建壁纸并刷新受影响围栏。返回是否真的发生了变化（幂等）。
+pub(crate) fn handle_display_change() -> bool {
+    let Some(fresh) = monitors::refresh_monitors_if_changed() else {
+        return false;
+    };
+    let (changed_ids, wall_changed) = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
+        Some(mut a) => {
+            let ids = a.on_monitors_changed(fresh);
+            let wc = match a.wallpaper.as_mut() {
+                Some(w) => w.refresh_if_changed(),
+                None => false,
+            };
+            (ids, wc)
+        }
+        None => return false,
+    };
+    if wall_changed {
+        bump_wall_epoch();
+    }
+    let target_ids: Vec<u32> = if wall_changed {
+        app::try_app()
+            .and_then(|c| c.try_borrow().ok())
+            .map(|a| a.cfg.fences.iter().map(|f| f.id).collect())
+            .unwrap_or_default()
+    } else {
+        changed_ids
+    };
+    unsafe {
+        for id in target_ids {
+            refresh_by_id(id);
+        }
+        update_icon_clipping();
+        crate::dock::flush();
+    }
+    true
+}
+
+/// Alt / Shift：临时关闭围栏移动/缩放吸附，做像素级精确摆放（Fences 同款手势）；
+/// 设置里关闭「摆放吸附」时等同于一直按住 Alt
+pub(crate) fn snap_disabled() -> bool {
+    let snap_enabled = app::try_app()
+        .and_then(|c| c.try_borrow().ok())
+        .map(|a| a.cfg.settings.snap_enabled)
+        .unwrap_or(true);
+    if !snap_enabled {
+        return true;
+    }
+    unsafe {
+        let menu = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+        let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+        menu || shift
+    }
+}
+
+/// 15ms 光标维持定时器是否在跑（仅在鼠标悬停缩放边时需要；空闲不唤醒）
+static CURSOR_TIMER_ON: AtomicBool = AtomicBool::new(false);
+/// 卷帘动画帧定时器是否在跑（仅动画期间运行；空闲不唤醒）
+static ROLLUP_TIMER_ON: AtomicBool = AtomicBool::new(false);
+/// 当前安装的低层鼠标钩子句柄（看门狗重装与管理）
+static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// 看门狗上一次看到的光标位置与变化时刻
+static WATCHDOG_STATE: Mutex<(i32, i32, u64)> = Mutex::new((i32::MIN, i32::MIN, 0));
+
+pub(crate) unsafe fn arm_cursor_timer() {
+    if CURSOR_TIMER_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let tray = TRAY_HWND.load(Ordering::Relaxed);
+    if tray == 0 {
+        return;
+    }
+    unsafe {
+        if SetTimer(Some(hwnd_from(tray)), TIMER_CURSOR, 15, None) != 0 {
+            CURSOR_TIMER_ON.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) unsafe fn kill_cursor_timer() {
+    if !CURSOR_TIMER_ON.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let tray = TRAY_HWND.load(Ordering::Relaxed);
+    if tray != 0 {
+        unsafe {
+            let _ = KillTimer(Some(hwnd_from(tray)), TIMER_CURSOR);
+        }
+    }
+}
+
+/// 托盘窗口定时器：维持缩放边光标；状态清空后自动停表
+pub(crate) unsafe fn tick_hover_cursor() {
+    let c = HOVER_CURSOR.load(Ordering::Relaxed);
+    if c == 0 {
+        unsafe { kill_cursor_timer() };
+        return;
+    }
+    let mut cp = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cp);
+        // 只有光标确实在桌面上才抢光标；一旦划到别的软件窗口立刻放手
+        if over_desktop_context((cp.x, cp.y)) {
+            SetCursor(Some(HCURSOR(c as *mut c_void)));
+        }
+    }
+}
+
+pub(crate) unsafe fn ensure_rollup_timer() {
+    if ROLLUP_TIMER_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let tray = TRAY_HWND.load(Ordering::Relaxed);
+    if tray == 0 {
+        return;
+    }
+    unsafe {
+        if SetTimer(Some(hwnd_from(tray)), TIMER_ROLLUP, 16, None) != 0 {
+            ROLLUP_TIMER_ON.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) unsafe fn kill_rollup_timer() {
+    if !ROLLUP_TIMER_ON.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let tray = TRAY_HWND.load(Ordering::Relaxed);
+    if tray != 0 {
+        unsafe {
+            let _ = KillTimer(Some(hwnd_from(tray)), TIMER_ROLLUP);
+        }
+    }
+}
+
+/// 看门狗：清理钩子漏掉的残留按下态；光标在动但钩子 700ms 无事件 → 系统摘钩，立刻重装
+pub(crate) unsafe fn tick_hover_watchdog() {
+    unsafe {
+        let now = GetTickCount64();
+        // 左键其实已经松开了、但 DRAG_ICON 还留着（松手事件被别的钩子吞掉 / 钩子当时刚好被摘）。
+        // 注意：围栏拖动/右键交互的按下被我们的钩子吞掉了，系统异步键状态不会更新为按下，
+        // 按住期间 GetAsyncKeyState 一直是 0，必须结合 SWALLOWED 标志判断，否则拖动 200ms 就被腰斩。
+        let btn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+            || LBTN_SWALLOWED.load(Ordering::Relaxed);
+        if !btn_down {
+            // 真实左键已抬起：任何残留的拖放落点高亮立即收掉（松手事件丢失 / 钩子被摘时的自愈）
+            hide_drop_highlight();
+            let mut stale = false;
+            if let Ok(mut d) = DRAG_ICON.lock() {
+                if let Some(p) = d.as_ref() {
+                    if now.saturating_sub(p.tick) > 300 {
+                        stale = true;
+                    }
+                }
+                if stale {
+                    *d = None;
+                }
+            }
+            if stale {
+                if let Ok(mut g) = PRESS_SNAPSHOT.lock() {
+                    *g = None;
+                }
+            }
+            // 更严重的中断：松手事件整个丢失时 a.drag / TITLE_CLICK 会永久卡住（之后不再响应卷折、
+            // 桌面点击也会被当成拖动中）。真实左键已抬起就收尾落盘，恢复正常交互。
+            if !DEBUG_NUDGE_ACTIVE.load(Ordering::Relaxed) {
+                let stale_drag = app::try_app().and_then(|c| {
+                    c.try_borrow_mut().ok().and_then(|mut a| a.drag.take().map(|d| d.fence_id))
+                });
+                if let Some(id) = stale_drag {
+                    finish_fence_drag(id);
+                }
+                if let Ok(mut t) = TITLE_CLICK.lock() {
+                    t.id = 0;
+                    t.moved = false;
+                }
+            }
+        }
+        // 右键同理会丢抬起事件：清掉悬着的「等抬起弹菜单 / 右键拖框」状态，别让光标永远被当成框选中
+        let rbtn_down = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+            || RBTN_SWALLOWED.load(Ordering::Relaxed);
+        if !rbtn_down {
+            let _ = PENDING_MENU.swap(0, Ordering::Relaxed);
+            let was_desk = PENDING_DESKTOP.swap(false, Ordering::Relaxed);
+            let was_drag = match RIGHT_DRAG.lock() {
+                Ok(mut rd) => {
+                    let w = rd.down || rd.creating;
+                    rd.down = false;
+                    rd.creating = false;
+                    w
+                }
+                Err(_) => false,
+            };
+            if was_desk || was_drag {
+                if let Ok(mut g) = PENDING_RECT.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = DRAFT_SNAP.lock() {
+                    *g = None;
+                }
+                hide_selection_overlay();
+            }
+        }
+        let mut cp = POINT::default();
+        let _ = GetCursorPos(&mut cp);
+        let cursor_moved_at = match WATCHDOG_STATE.lock() {
+            Ok(mut st) => {
+                if (cp.x, cp.y) != (st.0, st.1) {
+                    st.0 = cp.x;
+                    st.1 = cp.y;
+                    st.2 = now;
+                }
+                st.2
+            }
+            Err(_) => now,
+        };
+        // 光标在动、鼠标钩子却 700ms 没收到任何事件 → 系统已把低层钩子静默摘掉
+        // （LowLevelHooksTimeout）。立刻重装，保证之后的拖放/交互不变成「没反应」。
+        // 200ms 一拍，用 500ms 的变化窗口保证至少有两拍能观察到移动。
+        if now.saturating_sub(cursor_moved_at) < 500
+            && now.saturating_sub(HOOK_LAST_EVENT.load(Ordering::Relaxed)) > 700
+        {
+            let old = MOUSE_HOOK.swap(0, Ordering::AcqRel);
+            if old != 0 {
+                let _ = UnhookWindowsHookEx(HHOOK(old as *mut c_void));
+            }
+            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) {
+                Ok(h) => {
+                    MOUSE_HOOK.store(h.0 as isize, Ordering::Release);
+                    HOOK_LAST_EVENT.store(now, Ordering::Relaxed);
+                    // 钩子被系统摘掉期间可能已经松手：清零被吞标志，让下一拍看门狗按真实键状态清理残留
+                    LBTN_SWALLOWED.store(false, Ordering::Relaxed);
+                    RBTN_SWALLOWED.store(false, Ordering::Relaxed);
+                    if std::env::var_os("CORRAL_DEBUG").is_some() {
+                        eprintln!("[dbg] mouse hook reinstalled");
+                    }
+                }
+                Err(e) => log_error!("重装鼠标钩子失败: {e}"),
+            }
+        }
+    }
+}
+
+pub(crate) fn post_to_fence(id: u32, msg: u32) {
+    // 低层钩子回调里也可能走到这里：用 try_borrow，绝不能因为别处正持有可变借用而 panic
+    let h = app::try_app()
+        .and_then(|c| c.try_borrow().ok())
+        .and_then(|a| a.hwnds.get(&id).copied());
+    if let Some(v) = h {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd_from(v)), msg, WPARAM(id as usize), LPARAM(0));
+        }
+    }
+}
+
+/// 给任意一个顶层窗口投递消息（桌面空白菜单 / 图标显隐这类不属于单个围栏的动作）。
+/// 托盘窗口始终存在，优先投递给它（没有任何围栏时也能弹出桌面菜单）。
+fn post_any(msg: u32) {
+    let tray = TRAY_HWND.load(Ordering::Relaxed);
+    let h = if tray != 0 {
+        Some(tray)
+    } else {
+        app::try_app()
+            .and_then(|c| c.try_borrow().ok())
+            .and_then(|a| a.hwnds.values().next().copied())
+    };
+    if let Some(v) = h {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd_from(v)), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// 窗口类名匹配（不分配 String：低层鼠标钩子每次移动都会调用，不能在里面做堆分配）
+fn class_matches(h: HWND, names: &[&str]) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    if n == 0 || n > buf.len() {
+        return false;
+    }
+    let got = &buf[..n];
+    names.iter().any(|name| {
+        let b = name.as_bytes();
+        got.len() == b.len() && got.iter().zip(b).all(|(c, b)| *c == *b as u16)
+    })
+}
+
+/// 光标下的顶层窗口是否属于桌面 / 本程序。
+/// 低级鼠标钩子是全局的：会看到微信等所有软件的事件。如果别的窗口盖在围栏坐标上，
+/// 必须一律放行，绝不能按“坐标落在围栏矩形里”就吞掉人家的点击——那会让微信切不了会话。
+unsafe fn over_desktop_context(pt: (i32, i32)) -> bool {
+    unsafe {
+        let h = WindowFromPoint(POINT { x: pt.0, y: pt.1 });
+        if h.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        let top = if root.0.is_null() { h } else { root };
+        class_matches(
+            top,
+            &[
+                "Progman",
+                "WorkerW",
+                "SysListView32",
+                "SHELLDLL_DefView",
+                CLASS_NAME,
+                SELECT_CLASS,
+                RENAME_HOST_CLASS,
+                QUICK_HIDE_HINT_CLASS,
+                TRAY_CLASS,
+            ],
+        )
+    }
+}
+
+/// 图标拖放链路是否正处于「按下未松手 / 松手后等待落位 / 落位复核」阶段。
+/// 这期间 1500ms 轮询和卷帘动画收尾都不得强制把已归属图标搬回格子：
+/// 否则用户刚拖出去的图标会被轮询抢在归属判定之前拽回围栏，表现为「拖出失败 / 又弹回去」。
+pub(crate) fn desktop_drag_pending() -> bool {
+    SETTLE_LEFT.load(Ordering::Relaxed) > 0
+        || DRAG_ICON.lock().map(|d| d.is_some()).unwrap_or(false)
+        || PENDING_DESKTOP_DROP.lock().map(|d| d.is_some()).unwrap_or(false)
+        // 正在拖动/缩放围栏：轮询的 sync_icons 绝不能插手。此时真实图标还停在拖动起点，
+        // 画面靠 pins 平移；轮询会把真实图标硬搬到半路，触发 Explorer 自己的移动补间，跟面板打架
+        || app::app().try_borrow().map(|a| a.drag.is_some()).unwrap_or(false)
+}
+
+/// 光标下是否是桌面空白区域（不是围栏交互区、不是任何图标）：
+/// 用于弹出桌面右键菜单 / 双击隐藏图标。
+/// 注意：这里可能被低层鼠标钩子直接调用，只能查内存缓存（`icon_screen`），
+/// **绝不能跨进程 SendMessage 调 LVM_HITTEST**——Explorer 一忙钩子就超时被系统摘掉。
+fn desktop_blank(pt: (i32, i32)) -> bool {
+    let (desk_ok, quick_covering, hit) = {
+        match app::app().try_borrow() {
+            Ok(a) => (a.desk.is_some(), a.quick_hide_covering(), a.icon_hit_cached(pt.0, pt.1)),
+            Err(_) => return false,
+        }
+    };
+    if !desk_ok {
+        return false;
+    }
+    let h = unsafe { WindowFromPoint(POINT { x: pt.0, y: pt.1 }) };
+    if h.0.is_null() {
+        return false;
+    }
+    if quick_covering {
+        // 速隐遮盖（非 Peek 预览）时列表视图不可见，点到的是宿主/壁纸层
+        return class_matches(h, &["Progman", "WorkerW"]);
+    }
+    if !class_matches(h, &["SysListView32"]) {
+        return false;
+    }
+    !hit
+}

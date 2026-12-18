@@ -1,0 +1,23 @@
+# Rust build output
+/target
+/installer/target
+
+# Packaging artifacts
+/installer/payload
+/dist
+
+# Local scratch
+*.log
+*.rs.bk
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor temp files
+*.swp
+*~
+
+# Workspace assistant data
+/.workbuddy/

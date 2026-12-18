@@ -1,0 +1,55 @@
+[package]
+name = "corral"
+version = "0.3.0"
+edition = "2024"
+description = "Corral (围栏) — a Rust desktop fence organizer for Windows"
+
+[workspace]
+members = ["dock", "protocol"]
+exclude = ["installer"]
+
+[dependencies]
+anyhow = "1"
+corral-dock-protocol = { path = "protocol" }
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.56"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+# 发布版走 release；IDE 点运行(dev)也要能正常验证手感：
+# 光栅化/壁纸模糊/DLL 钩子都是 CPU 密集循环，未优化的 dev 构建慢 5~10 倍会拖住 UI 线程并引发
+# 拖动卡顿、钩子超时、增量重绘残影。这里让 dev 具备接近 release 的优化，仅保留调试符号。
+opt-level = 3
+debug = 1
+debug-assertions = false
+overflow-checks = false
+codegen-units = 16

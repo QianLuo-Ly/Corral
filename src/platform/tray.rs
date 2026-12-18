@@ -1,0 +1,718 @@
+use super::*;
+pub(crate) fn selection_class() -> PCWSTR {
+    static NAME: OnceLock<Vec<u16>> = OnceLock::new();
+    let v = NAME.get_or_init(|| SELECT_CLASS.encode_utf16().chain(std::iter::once(0)).collect());
+    PCWSTR(v.as_ptr())
+}
+
+fn tray_class() -> PCWSTR {
+    static NAME: OnceLock<Vec<u16>> = OnceLock::new();
+    let v = NAME.get_or_init(|| TRAY_CLASS.encode_utf16().chain(std::iter::once(0)).collect());
+    PCWSTR(v.as_ptr())
+}
+
+pub(crate) fn autostart_enabled() -> bool {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("Corral").ok())
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+pub(crate) fn set_autostart(on: bool) -> Result<()> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+    let hk = RegKey::predef(HKEY_CURRENT_USER);
+    let run = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    if on {
+        let (key, _) = hk.create_subkey(run)?;
+        let exe = std::env::current_exe()?;
+        let cfg = app::app().borrow().path.clone();
+        let cmd = format!("\"{}\" --config \"{}\"", exe.display(), cfg.display());
+        key.set_value("Corral", &cmd)?;
+    } else if let Ok(key) = hk.open_subkey_with_flags(run, KEY_SET_VALUE) {
+        let _ = key.delete_value("Corral");
+    }
+    Ok(())
+}
+
+const TIMER_TRAY_RETRY: usize = 5;
+static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
+
+/// 任务栏（explorer）重建时系统广播的注册消息：托盘的 NIM_ADD 会丢，需要重新添加
+fn taskbar_created_msg() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(w!("TaskbarCreated"))
+    })
+}
+
+unsafe fn tray_notify_add(hwnd: HWND) {
+    use windows::Win32::UI::Shell::{
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW, Shell_NotifyIconW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
+    unsafe {
+        // 优先用 exe 内嵌的应用图标（资源 ID 1，见 build.rs / assets/corral.ico）；没有资源时退回系统默认图标
+        let hicon = GetModuleHandleW(None)
+            .ok()
+            .and_then(|hm| LoadIconW(Some(HINSTANCE(hm.0)), PCWSTR(1 as *const u16)).ok())
+            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
+        let Some(hicon) = hicon else {
+            return;
+        };
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_APP_TRAY,
+            hIcon: hicon,
+            ..Default::default()
+        };
+        let tip: Vec<u16> = "Corral (围栏)".encode_utf16().collect();
+        let n = tip.len().min(nid.szTip.len() - 1);
+        nid.szTip[..n].copy_from_slice(&tip[..n]);
+        if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            TRAY_ADDED.store(true, Ordering::Relaxed);
+        } else {
+            // 登录初期任务栏通知区可能还没就绪：定时重试直到成功，否则托盘图标永久缺失
+            log_error!("托盘图标添加失败，稍后重试");
+            let _ = SetTimer(Some(hwnd), TIMER_TRAY_RETRY, 2000, None);
+        }
+    }
+}
+
+unsafe fn tray_notify_remove(hwnd: HWND) {
+    use windows::Win32::UI::Shell::{NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_TRAY_RETRY);
+        TRAY_ADDED.store(false, Ordering::Relaxed);
+        let nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let (icons_hidden, pages, active_page) = {
+            let a = app::app().borrow();
+            (a.icons_hidden, a.page_list(), a.cfg.active_page)
+        };
+        let auto = autostart_enabled();
+        let _ = AppendMenuW(menu, MF_STRING, CMD_NEW, w!("新建围栏"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_ARRANGE, w!("整理桌面图标"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_TOGGLE_ICONS,
+            if icons_hidden { w!("退出快速隐藏") } else { w!("快速隐藏桌面") },
+        );
+        let _ = AppendMenuW(menu, MF_STRING, CMD_RESTORE, w!("还原桌面图标位置"));
+        // 桌面页：列出所有页并 ✓ 当前页，点击切换
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, (pid, name)) in pages.iter().enumerate().take(16) {
+                let label = format!("{} {}", if *pid == active_page { "✓" } else { " " }, name);
+                let wl = to_wide(&label);
+                let _ = AppendMenuW(sub, MF_STRING, CMD_PAGE_BASE + i, PCWSTR(wl.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("桌面页"));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("设置…"));
+        let auto_label = if auto { "✓ 开机自启" } else { "  开机自启" };
+        let wl = to_wide(auto_label);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_AUTOSTART, PCWSTR(wl.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("退出 Corral"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        app::app().borrow_mut().menu_open = true;
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        )
+        .0 as usize;
+        app::app().borrow_mut().menu_open = false;
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        if cmd != 0 {
+            exec_cmd(hwnd, 0, cmd, None);
+        }
+    }
+}
+
+unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_TIMER if wparam.0 == TIMER_TRAY_RETRY => {
+                if TRAY_ADDED.load(Ordering::Relaxed) {
+                    let _ = KillTimer(Some(hwnd), TIMER_TRAY_RETRY);
+                } else {
+                    tray_notify_add(hwnd);
+                    if TRAY_ADDED.load(Ordering::Relaxed) {
+                        let _ = KillTimer(Some(hwnd), TIMER_TRAY_RETRY);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_ROLLUP => {
+                tick_rollup_anims();
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_REFLOW => {
+                tick_reflow_anims();
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_CURSOR => {
+                tick_hover_cursor();
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_REFRESH_RETRY => {
+                let _ = KillTimer(Some(hwnd), TIMER_REFRESH_RETRY);
+                for id in take_pending_refreshes() {
+                    post_to_fence(id, WM_APP_REFRESH);
+                }
+                return LRESULT(0);
+            }
+            WM_APP_TRAY => {
+                // 未设置 NOTIFYICON_VERSION_4 时，lparam 低 16 位就是鼠标消息
+                let ev = (lparam.0 as u32) & 0xFFFF;
+                match ev {
+                    WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
+                    WM_LBUTTONDBLCLK => toggle_icons(),
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_APP_DESKTOP_MENU => {
+                show_menu(hwnd, 0);
+                return LRESULT(0);
+            }
+            WM_APP_CREATE_MENU => {
+                show_create_menu(hwnd);
+                return LRESULT(0);
+            }
+            WM_APP_TOGGLE_ICONS => {
+                toggle_icons();
+                return LRESULT(0);
+            }
+            WM_APP_PEEK_SYNC => {
+                // Peek 浮空预览：低层鼠标钩子只投递，主线程按当前光标判定并应用显示切换
+                super::peek::sync_from_cursor();
+                return LRESULT(0);
+            }
+            WM_APP_CREATE_FENCE => {
+                finish_pending_fence();
+                return LRESULT(0);
+            }
+            WM_APP_OPEN_SETTINGS => {
+                open_settings();
+                return LRESULT(0);
+            }
+            WM_APP_PRESS_SNAPSHOT => {
+                // 主线程趁拖动刚开始（图标还在原位）用 LVM_HITTEST 拿到权威的被按图标名，
+                // 并抓一份 Explorer 当前选中集合（多选拖动 → Fences 的 IconsSelected）。
+                // DRAG_ICON 已被清空说明按下其实落在围栏上，或松手消息已经先到，直接跳过。
+                let press = DRAG_ICON.lock().ok().and_then(|g| g.clone());
+                let snap = press.map(|p| {
+                    let (name, selected) = match app::app().try_borrow() {
+                        Ok(a) => match a.desk.as_ref() {
+                            Some(d) => (d.icon_name_at(p.x, p.y), d.selected_icon_names()),
+                            None => (None, Vec::new()),
+                        },
+                        Err(_) => (None, Vec::new()),
+                    };
+                    PressSnapshot { tick: p.tick, name, selected }
+                });
+                if std::env::var_os("CORRAL_DEBUG").is_some() {
+                    if let Some(s) = &snap {
+                        eprintln!("[dbg] press snapshot tick={} name={:?} selected={:?}", s.tick, s.name, s.selected);
+                    } else {
+                        eprintln!("[dbg] press snapshot skipped (no press)");
+                    }
+                }
+                if let Ok(mut g) = PRESS_SNAPSHOT.lock() {
+                    *g = snap;
+                }
+                return LRESULT(0);
+            }
+            WM_APP_DESKTOP_DROP => {
+                // 低层钩子的 LButtonUp 早于 Explorer 收到鼠标抬起，它的 OLE 拖放此时还没收尾。
+                // 延迟再做归属判定，并连续多拍复核：归属逻辑幂等，位置被 Explorer 的收尾覆盖
+                // 也会被下一拍重新摆回格子。围栏内调整顺序时 Explorer 会把被拖图标压到目标格
+                // 上过渡，这里提前解析并缩短首拍延迟，让重排动画尽快接上，别让重叠画面停留。
+                let drop = PENDING_DESKTOP_DROP
+                    .lock()
+                    .ok()
+                    .and_then(|mut p| p.take())
+                    .and_then(resolve_desktop_drop);
+                let fast = drop
+                    .as_ref()
+                    .map(|d| {
+                        app::app()
+                            .try_borrow()
+                            .map(|a| a.is_internal_reorder(d))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if let Ok(mut a) = ACTIVE_ICON_DROP.lock() {
+                    *a = drop;
+                }
+                SETTLE_LEFT.store(SETTLE_TICKS, Ordering::Relaxed);
+                let _ = SetTimer(Some(hwnd), TIMER_SETTLE, if fast { 30 } else { 130 }, None);
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_SETTLE => {
+                let left = SETTLE_LEFT.load(Ordering::Relaxed);
+                if left == 0 {
+                    let _ = KillTimer(Some(hwnd), TIMER_SETTLE);
+                    return LRESULT(0);
+                }
+                if left == SETTLE_TICKS {
+                    // 第一拍：解析拖放归属并做一次完整同步（归属变更 / 图标落位 / 裁剪 / 重绘）
+                    let icon_drop = {
+                        let mut active = match ACTIVE_ICON_DROP.lock() {
+                            Ok(g) => g,
+                            Err(_) => return LRESULT(0),
+                        };
+                        if active.is_none() {
+                            let pending = PENDING_DESKTOP_DROP
+                                .lock()
+                                .ok()
+                                .and_then(|mut p| p.take());
+                            if let Some(d) = pending {
+                                *active = resolve_desktop_drop(d);
+                            }
+                        }
+                        active.clone()
+                    };
+                    // 首拍可能只等了 30ms（围栏内重排），后续复核拍恢复 130ms 节奏
+                    let _ = SetTimer(Some(hwnd), TIMER_SETTLE, 130, None);
+                    sync_and_redraw(false, icon_drop);
+                } else if left == 5 || left <= 1 {
+                    // 复核拍：只在归属图标实时位置确实偏离期望（且不在 Explorer 补间宽限内）
+                    // 时才重新同步。每拍全量跨进程读图标既卡主线程，又会在 Explorer 补间未结束
+                    // 时重复提交位置，造成图标反复摆位的闪烁。
+                    let need = app::app()
+                        .try_borrow()
+                        .map(|a| a.owned_sync_needed())
+                        .unwrap_or(false);
+                    if need {
+                        if std::env::var_os("CORRAL_DEBUG").is_some() {
+                            eprintln!("[dbg] settle resync left={left}");
+                        }
+                        sync_and_redraw(false, None);
+                    }
+                }
+                if left <= 1 {
+                    SETTLE_LEFT.store(0, Ordering::Relaxed);
+                    let _ = KillTimer(Some(hwnd), TIMER_SETTLE);
+                    if let Ok(mut a) = ACTIVE_ICON_DROP.lock() {
+                        *a = None;
+                    }
+                } else {
+                    SETTLE_LEFT.store(left - 1, Ordering::Relaxed);
+                }
+                return LRESULT(0);
+            }
+            WM_APP_DEBUG_HOVER => {
+                debug_hover(wparam.0 as u32);
+                return LRESULT(0);
+            }
+            WM_APP_DEBUG_NUDGE => {
+                let p = lparam.0 as u64;
+                debug_nudge_start(
+                    hwnd,
+                    wparam.0 as u32,
+                    ((p >> 32) & 0xFFFF) as u16 as i16 as i32,
+                    ((p >> 16) & 0xFFFF) as u16 as i16 as i32,
+                    (p & 0xFFFF) as u32,
+                );
+                return LRESULT(0);
+            }
+            msg if Some(msg) == crate::dock::ack_msg() => {
+                // explorer 里的钩子回执：桌面列表已按 wparam 版本画完（面板 + 图标同帧）
+                crate::dock::acked(wparam.0 as u32);
+                // 双缓冲占满期间推迟的刷新：回执一到立刻重投，不必等重试定时器
+                for id in take_pending_refreshes() {
+                    post_to_fence(id, WM_APP_REFRESH);
+                }
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_DEBUG_NUDGE => {
+                debug_nudge_tick(hwnd);
+                return LRESULT(0);
+            }
+            // --quit / 外部 WM_CLOSE：走完整退出流程（含清裁剪 region），不能直接销毁窗口
+            WM_CLOSE => {
+                exit_app();
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                tray_notify_remove(hwnd);
+                return LRESULT(0);
+            }
+            msg if msg == taskbar_created_msg() => {
+                // explorer 重启 / 任务栏重建：旧托盘图标已随任务栏消失，重新添加；
+                // 旧桌面 ListView 和注入的钩子也已销毁，顺带重连桌面并重建围栏窗口
+                TRAY_ADDED.store(false, Ordering::Relaxed);
+                tray_notify_add(hwnd);
+                let _ = KillTimer(Some(hwnd), TIMER_TRAY_RETRY);
+                reattach_desktop();
+                return LRESULT(0);
+            }
+            WM_DISPLAYCHANGE => {
+                // 分辨率 / 显示器拓扑 / DPI 变化：刷新显示器快照并重新校正各围栏所在屏工作区
+                crate::platform::handle_display_change();
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 一次拖放从松手到落位稳定需要复核的拍数（130ms/拍 ≈ 1.2s）
+const SETTLE_TICKS: u32 = 9;
+
+// ---------------------------------------------------------------- 调试：模拟悬停 / 拖动（录屏验证用）
+
+const TIMER_DEBUG_NUDGE: usize = 7;
+static NUDGE: Mutex<Option<(u32, (i32, i32), (i32, i32), u32, u32)>> = Mutex::new(None);
+
+/// 等价于「鼠标移到围栏 id 的标题条上」：id = 0 表示移开。直接走真实的 update_rollup 状态机。
+unsafe fn debug_hover(id: u32) {
+    let pt = if id == 0 {
+        (1, app::app().borrow().screen.1 - 2)
+    } else {
+        app::app()
+            .borrow()
+            .fence(id)
+            .map(|f| (f.x + f.w / 2, f.y + TITLE_H / 2))
+            .unwrap_or((1, 1))
+    };
+    let _ = pt;
+    ROLLUP_PIN.store(if id == 0 { -1 } else { id as isize }, Ordering::Relaxed);
+    // 钉住期间 update_rollup 直接返回，所以这里走真正的状态切换函数
+    unsafe { apply_rollup_hover(if id == 0 { 0 } else { id }) };
+}
+
+/// 模拟一次围栏拖动：16ms 一拍把光标从起点线性推到终点，每拍走真实的 apply_drag 路径。
+unsafe fn debug_nudge_start(hwnd: HWND, id: u32, dx: i32, dy: i32, ms: u32) {
+    unsafe {
+        let start = app::app()
+            .borrow()
+            .fence(id)
+            .map(|f| (f.x + f.w / 2, f.y + f.h / 2))
+            .unwrap_or((0, 0));
+        app::app().borrow_mut().begin_drag(id, DragKind::Move, start);
+        DEBUG_NUDGE_ACTIVE.store(true, Ordering::Relaxed);
+        if let Ok(mut n) = NUDGE.lock() {
+            *n = Some((id, start, (dx, dy), ms.max(16), 0));
+        }
+        let _ = SetTimer(Some(hwnd), TIMER_DEBUG_NUDGE, 16, None);
+    }
+}
+
+unsafe fn debug_nudge_tick(hwnd: HWND) {
+    unsafe {
+        let Some((id, start, (dx, dy), ms, tick)) = NUDGE.lock().ok().and_then(|n| *n) else {
+            let _ = KillTimer(Some(hwnd), TIMER_DEBUG_NUDGE);
+            return;
+        };
+        let total = (ms / 16).max(1);
+        if tick >= total {
+            if let Ok(mut n) = NUDGE.lock() {
+                *n = None;
+            }
+            let _ = KillTimer(Some(hwnd), TIMER_DEBUG_NUDGE);
+            let _ = app::app().borrow_mut().drag.take();
+            DEBUG_NUDGE_ACTIVE.store(false, Ordering::Relaxed);
+            finish_fence_drag(id);
+            app::app().borrow().save();
+            return;
+        }
+        let t = (tick + 1) as f32 / total as f32;
+        let e = 1.0 - (1.0 - t).powi(3);
+        let cx = start.0 + (dx as f32 * e).round() as i32;
+        let cy = start.1 + (dy as f32 * e).round() as i32;
+        if let Ok(mut a) = app::app().try_borrow_mut() {
+            if a.apply_drag((cx, cy), false).is_some() {
+                a.sync_fence_icons(id);
+            }
+        }
+        update_icon_clipping();
+        refresh_by_id(id);
+        if let Ok(mut n) = NUDGE.lock() {
+            *n = Some((id, start, (dx, dy), ms, tick + 1));
+        }
+    }
+}
+/// 当前正在复核的拖放（松手点 + 被拖图标名 + 是否落在桌面上下文）
+static ACTIVE_ICON_DROP: Mutex<Option<app::IconDrop>> = Mutex::new(None);
+
+/// 主线程解析一次图标拖放：优先用按下瞬间的权威快照（LVM_HITTEST 命中名 + 选中集合），
+/// 快照缺失时才退回钩子里的缓存名 / 实时 LVM_HITTEST。若按下图标在 Explorer 的选中集合里，
+/// 整组选中项一起算作被拖图标（对标 Fences `IconsSelected`，支持多选拖动）。
+fn resolve_desktop_drop(d: DropInfo) -> Option<app::IconDrop> {
+    // 只认与这次按下同一 tick 的快照，防止上一次点击的旧快照串台
+    let snap = PRESS_SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .filter(|s| s.tick == d.tick);
+    let (press_name, mut selected) = match snap {
+        Some(s) => (s.name, s.selected),
+        None => {
+            let a = app::app().borrow();
+            let desk = a.desk.as_ref()?;
+            let name = d.hint.clone().or_else(|| desk.icon_name_at(d.press.0, d.press.1));
+            let sel = desk.selected_icon_names();
+            (name, sel)
+        }
+    };
+    // 快照存在时它是权威：按下点确实不在图标上（桌面空白）就绝不能被过期的缓存名误收编
+    let press_name = press_name?;
+    let names = if !selected.is_empty() && selected.iter().any(|n| n == &press_name) {
+        selected
+    } else {
+        selected.clear();
+        vec![press_name]
+    };
+    if std::env::var_os("CORRAL_DEBUG").is_some() {
+        eprintln!("[dbg] resolve_drop names={names:?} release={:?} over_desktop={}", d.release, d.over_desktop);
+    }
+    Some(app::IconDrop {
+        names,
+        point: d.release,
+        over_desktop: d.over_desktop,
+        // 松手瞬间已锁定的目标围栏（钩子按当时显示几何解析），后续卷起/移动不再改变结果
+        target: app::DropTarget::Snapshot(d.target),
+    })
+}
+
+pub(crate) unsafe fn create_tray_window() {
+    unsafe {
+        let Ok(hm) = GetModuleHandleW(None) else { return };
+        let hinst = HINSTANCE(hm.0);
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(tray_proc),
+            hInstance: hinst,
+            lpszClassName: tray_class(),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+        match CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            tray_class(),
+            w!("Corral Tray"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst),
+            None,
+        ) {
+            Ok(h) => {
+                TRAY_HWND.store(h.0 as isize, Ordering::Relaxed);
+                crate::dock::set_ack_hwnd(h.0 as isize);
+                tray_notify_add(h);
+            }
+            Err(e) => log_error!("创建托盘窗口失败: {e}"),
+        }
+    }
+}
+
+/// 退出：按配置把图标放回接管前的位置，恢复被 Peek 隐藏的图标层，然后销毁所有窗口；
+/// 最后（除非开启了「退出时还原位置」）把桌面图标按当前排序重新自动整理回左侧。
+pub(crate) unsafe fn exit_app() {
+    unsafe {
+        let handles: Vec<isize>;
+        let arrange: bool;
+        {
+            let mut a = app::app().borrow_mut();
+            // Peek 浮空预览是运行时状态：退出时一并归零（预览中 DefView 本已显示）
+            a.peek_showing = false;
+            if a.icons_hidden {
+                if let Some(d) = a.desk.as_ref() {
+                    let _ = ShowWindow(d.defview, SW_SHOW);
+                }
+                a.icons_hidden = false;
+            }
+            if a.desk.is_some() && a.cfg.restore_on_exit && a.cfg.desktop_backup.is_some() {
+                a.restore_positions_only();
+            }
+            // 退出时无论如何都把接管期间关掉的「自动排列图标 / 对齐到网格」还回用户原设置，
+            // 否则退出 Corral 后桌面的这两项设置会一直处于被关闭状态。
+            // 原值持久化在配置里：即使上次被强杀，也能恢复用户最初的设置。
+            let saved_flags = a.cfg.desktop_folder_flags.unwrap_or(0);
+            if let Some(d) = a.desk.as_ref() {
+                if d.restore_folder_flags(saved_flags) {
+                    a.cfg.desktop_folder_flags = None;
+                }
+            }
+            arrange = a.cfg.arrange_on_exit && !a.cfg.restore_on_exit && a.desk.is_some();
+            a.save();
+            handles = a.hwnds.values().copied().collect();
+        }
+        // 退出前必须清掉桌面 ListView 的裁剪 region，否则图标会被永久挖掉
+        clear_icon_clipping();
+        close_settings_window();
+        close_quick_hide_hint();
+        for v in handles {
+            let _ = DestroyWindow(hwnd_from(v));
+        }
+        app::app().borrow_mut().hwnds.clear();
+        let tray = TRAY_HWND.swap(0, Ordering::Relaxed);
+        if tray != 0 {
+            let _ = DestroyWindow(hwnd_from(tray));
+        }
+        // 面板窗口 / 裁剪都撤干净后再整理桌面：按当前排序方式（名称等）把所有图标
+        // 重新从左列起排满，围栏里原来的图标也一起回到整齐的桌面排列，而不是留在原地。
+        if arrange {
+            let mut a = app::app().borrow_mut();
+            let ok = a.desk.as_ref().map(|d| d.arrange_icons()).unwrap_or(false);
+            if ok {
+                // 快照同步成整理后的布局：下次「还原桌面图标位置」回到整齐的桌面
+                let backup = match a.desk.as_ref() {
+                    Some(d) => {
+                        let lv = d.lv_origin;
+                        let icons: Vec<crate::config::IconPos> = d
+                            .read_icons()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|i| crate::config::IconPos {
+                                name: i.name,
+                                x: i.x + lv.0,
+                                y: i.y + lv.1,
+                            })
+                            .collect();
+                        (!icons.is_empty()).then_some(icons)
+                    }
+                    None => None,
+                };
+                if let Some(b) = backup {
+                    a.cfg.desktop_backup = Some(b);
+                    let _ = a.save();
+                }
+            }
+        }
+        // 优雅退出已经自己整理过桌面：清掉 DLL 里记录的可执行路径，
+        // 避免钩子随后发现进程结束时又拉起 `corral --arrange` 重复整理一遍
+        crate::dock::disable_owner_helper();
+        PostQuitMessage(0);
+    }
+}
+
+/// 上一次尝试重连桌面的时刻（避免 Explorer 还没起来时每个看门狗拍都跑一次 COM 枚举）
+static REATTACH_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Explorer 重启（崩溃 / 手动结束 / 更新）后旧桌面 ListView、围栏子窗口和注入的钩子全部销毁：
+/// 校验缓存的桌面句柄是否还有效，失效则重新连接桌面、重建围栏窗口并重新接管图标。
+/// 由 `TaskbarCreated` 广播与看门狗共同触发（每秒最多尝试一次）。
+pub(crate) unsafe fn reattach_desktop() -> bool {
+    unsafe {
+        let desk_lost = {
+            let Ok(a) = app::app().try_borrow() else { return false };
+            match a.desk.as_ref() {
+                Some(d) => {
+                    !IsWindow(Some(d.defview)).as_bool()
+                        || !IsWindow(Some(d.lv)).as_bool()
+                        || !IsWindow(Some(d.host)).as_bool()
+                }
+                None => return false,
+            }
+        };
+        if !desk_lost {
+            return false;
+        }
+        let now = GetTickCount64();
+        let last = REATTACH_LAST.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 1000 {
+            return false;
+        }
+        REATTACH_LAST.store(now, Ordering::Relaxed);
+        let desk = match crate::desktop::Desktop::open() {
+            Ok(d) => d,
+            Err(e) => {
+                // explorer 刚被拉起时桌面视图可能还没就绪：等下一拍看门狗再试
+                if std::env::var_os("CORRAL_DEBUG").is_some() {
+                    eprintln!("[dbg] reattach Desktop::open failed: {e:#}");
+                }
+                return false;
+            }
+        };
+        log_info!("检测到 Explorer 重启，正在重新连接桌面图标层");
+        // 旧窗口已随旧 Explorer 销毁：清掉所有旧句柄、动画、图标位置缓存，换上新桌面
+        {
+            let mut a = app::app().borrow_mut();
+            a.hwnds.clear();
+            a.frames.clear();
+            a.drag = None;
+            a.rollup_anims.clear();
+            a.reflows.clear();
+            a.slides.clear();
+            a.slides_hold = None;
+            a.expected.clear();
+            a.icon_screen.clear();
+            a.icon_screen_idx.clear();
+            a.local_layout.clear();
+            a.icon_indices.clear();
+            a.drawn_local.clear();
+            a.move_pending.clear();
+            a.known.clear();
+            a.icons_hidden = false;
+            a.peek_showing = false;
+            a.renaming = false;
+            a.menu_open = false;
+            a.hint_open = false;
+            a.apply_desktop(Some(desk));
+        }
+        // 旧桌面重连后速隐状态已重置：提示窗也一并收起，避免残留半屏提示
+        close_quick_hide_hint();
+        // 旧 Explorer 的钩子已经消失：清掉共享状态里的裁剪 / 钉子 / 面板，并让绘制缓存全部作废
+        crate::dock::reset_after_explorer_restart();
+        reset_render_caches();
+        clear_icon_clipping();
+        // 新桌面上必须重新关掉「自动排列图标 / 对齐网格」，再建回围栏窗口
+        let fences: Vec<FenceConfig> = app::app().borrow().cfg.fences.clone();
+        for f in &fences {
+            match create_fence_window(f) {
+                Ok(h) => {
+                    app::app().borrow_mut().hwnds.insert(f.id, h.0 as isize);
+                }
+                Err(e) => log_error!("重建围栏窗口失败 ({}): {e:#}", f.title),
+            }
+        }
+        // 按当前配置把所有归属图标重新摆回各自围栏格子
+        let _ = app::app().borrow_mut().sync_icons(true, None);
+        update_icon_clipping();
+        for f in &fences {
+            refresh_by_id(f.id);
+        }
+        crate::dock::flush();
+        log_info!("Explorer 重启重连完成：已重建 {} 个围栏", fences.len());
+        true
+    }
+}

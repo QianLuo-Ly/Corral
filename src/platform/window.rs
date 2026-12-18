@@ -1,0 +1,375 @@
+use super::*;
+/// 把 a.frames 里的整块画布 blit 到目标 DC（WM_PAINT 与 WM_PRINTCLIENT 共用）
+unsafe fn blit_frame(hdc: HDC, fw: usize, fh: usize, data: &[u32]) {
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: fw as i32,
+                biHeight: -(fh as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = StretchDIBits(
+            hdc,
+            0,
+            0,
+            fw as i32,
+            fh as i32,
+            0,
+            0,
+            fw as i32,
+            fh as i32,
+            Some(data.as_ptr() as *const c_void),
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            // 点击不激活窗口：围栏既不会被抬到普通窗口上面，也不抢焦点
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            // 独立模式永远贴在 z 序最底层；挂载态由 ensure_mounted_zorder 维持「DefView 下方、WorkerW 上方」
+            WM_WINDOWPOSCHANGING => {
+                let standalone = app::app().try_borrow().map(|a| a.desk.is_none()).unwrap_or(false);
+                if standalone {
+                    let wpos = lparam.0 as *mut WINDOWPOS;
+                    if !wpos.is_null() {
+                        (*wpos).hwndInsertAfter = HWND_BOTTOM;
+                    }
+                }
+            }
+            WM_PAINT => {
+                // 挂载态面板由 explorer 绘制钩子在对面 ListView 同一次绘制里画出（不在本窗口画）；
+                // 只有在钩子不可用 / 围栏超大退回兜底时 a.frames 里才有帧，这里负责画出来。
+                // 注意：跨进程 COM 调用（读图标位置等）会在主线程里泵消息，WM_PAINT 可能在
+                // App 正被可变借用时重入 —— 这里一律用 try_borrow，借不到就只把绘制区验证掉。
+                let mounted = app::app().try_borrow().map(|a| a.desk.is_some()).unwrap_or(true);
+                if mounted {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let frame = app::app().try_borrow().ok().and_then(|a| {
+                        let id = a.id_by_hwnd(hwnd.0 as isize)?;
+                        a.frames.get(&id).map(|fr| (fr.w, fr.h, fr.data.clone()))
+                    });
+                    if let Some((fw, fh, data)) = frame {
+                        blit_frame(hdc, fw, fh, &data);
+                    }
+                    let _ = EndPaint(hwnd, &mut ps);
+                    return LRESULT(0);
+                }
+            }
+            // PrintWindow / 截图工具走 WM_PRINTCLIENT：把兜底画布同样画到给定 DC
+            WM_PRINTCLIENT => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let frame = app::app().try_borrow().ok().and_then(|a| {
+                    let id = a.id_by_hwnd(hwnd.0 as isize)?;
+                    a.frames.get(&id).map(|fr| (fr.w, fr.h, fr.data.clone()))
+                });
+                if let Some((fw, fh, data)) = frame {
+                    blit_frame(hdc, fw, fh, &data);
+                }
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => {
+                let mounted = app::app().try_borrow().map(|a| a.desk.is_some()).unwrap_or(true);
+                if mounted {
+                    return LRESULT(1);
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP => {
+                handle_window_mouse(hwnd, msg, lparam);
+                return LRESULT(0);
+            }
+            // 溢出滚动窗口回退路径（无桌面 / 钩子未安装时滚轮消息直接投到围栏窗口）：
+            // wparam 高字为有符号滚轮增量，lparam 为屏幕坐标；只滚动命中的可滚动围栏
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let pt = (
+                    (lparam.0 & 0xFFFF) as u16 as i16 as i32,
+                    ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
+                );
+                let scrolled = match app::try_app() {
+                    Some(c) => match c.try_borrow_mut() {
+                        Ok(mut a) => a.wheel_scroll_at(pt, delta),
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
+                if let Some(id) = scrolled {
+                    apply_fence_scroll(id);
+                    return LRESULT(1);
+                }
+            }
+            // 低层鼠标钩子已把 scroll_row 改好：在主线程落位图标、刷新裁剪与面板并提交 DLL
+            WM_APP_SCROLL_FENCE => {
+                let id = wparam.0 as u32;
+                if id != 0 {
+                    apply_fence_scroll(id);
+                }
+                return LRESULT(0);
+            }
+            WM_APP_REFRESH => {
+                DRAG_DIRTY.store(false, Ordering::Relaxed);
+                update_icon_clipping();
+                refresh_by_id(wparam.0 as u32);
+                return LRESULT(0);
+            }
+            WM_APP_FINISH_DRAG => {
+                finish_fence_drag(wparam.0 as u32);
+                return LRESULT(0);
+            }
+            WM_APP_SWITCH_TAB => {
+                // 点击标签页签：主线程执行标签组切换（收尾交互 → 换激活成员 → 刷新成员窗口 / 面板 / 图标）
+                switch_tab(wparam.0 as u32, lparam.0 as u32);
+                return LRESULT(0);
+            }
+            WM_APP_TOGGLE => {
+                let id = wparam.0 as u32;
+                sync_and_redraw(false, None);
+                refresh_by_id(id);
+                return LRESULT(0);
+            }
+            WM_APP_MENU => {
+                let id = wparam.0 as u32;
+                show_menu(hwnd, id);
+                return LRESULT(0);
+            }
+            WM_APP_RENAME_FENCE => {
+                let id = wparam.0 as u32;
+                if id != 0 {
+                    show_rename(id, 0);
+                }
+                return LRESULT(0);
+            }
+            WM_APP_DESKTOP_MENU => {
+                show_menu(hwnd, 0);
+                return LRESULT(0);
+            }
+            WM_APP_CREATE_MENU => {
+                show_create_menu(hwnd);
+                return LRESULT(0);
+            }
+            WM_APP_TOGGLE_ICONS => {
+                toggle_icons();
+                return LRESULT(0);
+            }
+            WM_APP_PEEK_SYNC => {
+                // Peek 浮空预览：低层鼠标钩子只投递，主线程按当前光标判定并应用显示切换
+                super::peek::sync_from_cursor();
+                return LRESULT(0);
+            }
+            WM_APP_DELETE_FENCE => {
+                let id = wparam.0 as u32;
+                exec_cmd(hwnd, id, CMD_DELETE, None);
+                return LRESULT(0);
+            }
+            WM_DISPLAYCHANGE => {
+                // 独立模式 / 挂载态下围栏窗口也能收到广播：刷新显示器拓扑并重绘（幂等）
+                crate::platform::handle_display_change();
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+// ---------------------------------------------------------------- 应用入口
+
+pub fn run() -> Result<()> {
+    unsafe {
+        let hinst = HINSTANCE(GetModuleHandleW(None)?.0);
+        let cursor = LoadCursorW(None, IDC_ARROW)?;
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst,
+            hCursor: cursor,
+            lpszClassName: class_name(),
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return Err(anyhow!("注册窗口类失败"));
+        }
+        // 右键拖框时的半透明选择框窗口类
+        let swc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(select_proc),
+            hInstance: hinst,
+            lpszClassName: selection_class(),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&swc);
+        // 深色命名弹窗容器
+        let rwc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(rename_host_proc),
+            hInstance: hinst,
+            lpszClassName: rename_host_class(),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&rwc);
+
+        let fences: Vec<FenceConfig> = app::app().borrow().cfg.fences.clone();
+        // 启动即按已持久化的 per-fence locked 同步全局锁标志（全锁且非空 → LOCKED）
+        refresh_locked_flag(&fences);
+        // 托盘窗口先建好（接钩子回执），再初始化共享内存与绘制钩子，最后建围栏窗口发布面板帧
+        create_tray_window();
+        let has_desk_window = app::app().borrow().desk.is_some();
+        if has_desk_window {
+            crate::dock::init();
+        }
+        for f in &fences {
+            match create_fence_window(f) {
+                Ok(h) => {
+                    app::app().borrow_mut().hwnds.insert(f.id, h.0 as isize);
+                }
+                Err(e) => log_error!("创建围栏窗口失败 ({}): {e:#}", f.title),
+            }
+        }
+        // 允许零围栏启动（首次运行 / 删光围栏）：桌面保持原样，靠托盘与钩子随时拖框新建
+        // `corral.exe --settings` 冷启动：主窗口就绪后打开设置
+        if take_open_settings_on_start() {
+            open_settings();
+        }
+        // 清理上次崩溃可能残留的桌面 ListView 裁剪 / 面板，再按当前折叠态重建一次
+        clear_icon_clipping();
+        update_icon_clipping();
+        for f in &fences {
+            refresh_by_id(f.id);
+        }
+        crate::dock::flush();
+
+        let has_desk = app::app().borrow().desk.is_some();
+        let mut kb_hook = None;
+        // 线程定时器（hwnd = NULL）由系统分配实际 ID，未必等于传入的 nIDEvent，后续按返回值匹配
+        let mut timer_id = 0usize;
+        if has_desk {
+            // 低层鼠标钩子：围栏在桌面图标之下，空白区域的点击/拖动/右键由这里截获
+            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) {
+                Ok(h) => {
+                    MOUSE_HOOK.store(h.0 as isize, Ordering::Release);
+                    HOOK_LAST_EVENT.store(GetTickCount64(), Ordering::Relaxed);
+                }
+                Err(e) => log_error!("安装鼠标钩子失败: {e}"),
+            }
+            // 低层键盘钩子：仅在右键拖框期间截获 ESC 取消
+            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0) {
+                Ok(h) => kb_hook = Some(h),
+                Err(e) => log_error!("安装键盘钩子失败: {e}"),
+            }
+            timer_id = SetTimer(None, TIMER_SYNC, 1500, None);
+        }
+        // 看门狗每 200ms 检查一次钩子是否被系统摘掉 / 清理残留按下态；
+        // 光标维持（15ms）与卷帘动画（16ms）定时器挂在托盘窗口上按需启停，空闲时完全不唤醒
+        let watchdog_timer_id = if has_desk { SetTimer(None, TIMER_WATCHDOG, 200, None) } else { 0 };
+
+        let mut msg = MSG::default();
+        let mut wall_poll: u32 = 0;
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 <= 0 {
+                break;
+            }
+            // 线程级定时器：轮询桌面图标变化 + 钩子看门狗
+            if msg.hwnd.0.is_null() {
+                if msg.message == WM_TIMER
+                    && watchdog_timer_id != 0
+                    && msg.wParam.0 == watchdog_timer_id
+                {
+                    tick_hover_watchdog();
+                    // Explorer 重启后桌面窗口失效：自动重连并重建围栏窗口（内部限频 1s）
+                    reattach_desktop();
+                    // 绘制钩子刚变为可用（explorer 首次加载新 DLL 可能被杀软扫描拖慢）：
+                    // 立刻把面板 / 裁剪 / 归属重新完整发布一次，结束窗口自绘降级，避免带着降级渲染操作
+                    crate::dock::check_ready();
+                    if crate::dock::take_activation() {
+                        republish_panels();
+                    }
+                    continue;
+                }
+                if msg.message == WM_TIMER && timer_id != 0 && msg.wParam.0 == timer_id {
+                    // 告诉 explorer 里的绘制钩子 Corral 还活着（它据此判断钉住的图标是否还有效）
+                    crate::dock::heartbeat();
+                    // 图标按下/拖放落位复核期间绝不跑全量轮询：否则轮询会抢在归属判定前
+                    // 把刚拖出去的图标拽回围栏，或把刚拖进来的图标摆回旧位置
+                    if !desktop_drag_pending() {
+                        // 拖动 / 缩放 / 卷帘 / 换行补间期间不做全量同步：跨进程读桌面图标
+                        // 要几毫秒到十几毫秒，正好会卡在动画中间造成掉帧
+                        let busy = app::app()
+                            .try_borrow()
+                            .map(|a| {
+                                a.drag.is_some()
+                                    || !a.reflows.is_empty()
+                                    || !a.rollup_anims.is_empty()
+                                    || a.sliding()
+                            })
+                            .unwrap_or(false);
+                        if !busy {
+                            // 先做轻量预检（单次 LVM_GETITEMCOUNT + 归属图标位置复核），
+                            // 只有真需要时才跨进程读全部图标名/坐标
+                            let need = app::app()
+                                .try_borrow_mut()
+                                .map(|mut a| a.poll_sync_needed())
+                                .unwrap_or(false);
+                            if need {
+                                sync_and_redraw(false, None);
+                            }
+                        }
+                    }
+                    ensure_mounted_zorder();
+                    // 每 4 拍（约 6s）低频检查一次显示器拓扑 / 分辨率 / 工作区变化（WM_DISPLAYCHANGE 之外兜底），
+                    // 以及壁纸是否更换；两者都要读注册表 / 枚举显示器，不必每 1.5s 都做
+                    let mut wall_changed = false;
+                    if wall_poll % 4 == 0 {
+                        crate::platform::handle_display_change();
+                        let mut a = app::app().borrow_mut();
+                        wall_changed = match a.wallpaper.as_mut() {
+                            Some(w) => w.refresh_if_changed(),
+                            None => false,
+                        };
+                    }
+                    wall_poll = wall_poll.wrapping_add(1);
+                    if wall_changed {
+                        bump_wall_epoch();
+                        let ids: Vec<u32> = { app::app().borrow().cfg.fences.iter().map(|f| f.id).collect() };
+                        for id in ids {
+                            refresh_by_id(id);
+                        }
+                    }
+                }
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // 消息循环结束（退出）时务必恢复桌面 ListView 的原始形状
+        clear_icon_clipping();
+        if timer_id != 0 {
+            let _ = KillTimer(None, timer_id);
+        }
+        if watchdog_timer_id != 0 {
+            let _ = KillTimer(None, watchdog_timer_id);
+        }
+        let hook_handle = MOUSE_HOOK.swap(0, Ordering::AcqRel);
+        if hook_handle != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(hook_handle as *mut c_void));
+        }
+        if let Some(h) = kb_hook {
+            let _ = UnhookWindowsHookEx(h);
+        }
+        app::app().borrow().save();
+    }
+    Ok(())
+}

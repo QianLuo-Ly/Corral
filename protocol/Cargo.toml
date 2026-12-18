@@ -1,0 +1,9 @@
+[package]
+name = "corral-dock-protocol"
+version = "0.2.0"
+edition = "2024"
+description = "Corral 主程序与注入 explorer 的绘制钩子 DLL 共用的共享内存协议（布局、名字、常量）"
+
+[lib]
+name = "corral_dock_protocol"
+path = "src/lib.rs"
