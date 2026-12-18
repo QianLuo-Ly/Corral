@@ -21,3 +21,6 @@ desktop.ini
 
 # Workspace assistant data
 /.workbuddy/
+
+# IDE scratch
+/.openidea/
