@@ -1,0 +1,561 @@
+//! DLL 内部状态、共享内存快照、Corral 进程存活监控。
+
+use crate::*;
+
+/// 心跳超过这么久没来就当 Corral 已经死了：不再裁剪、不再钉住图标（否则图标会被永久挖掉 / 画歪）
+pub(crate) const STALE_MS: u64 = 8000;
+
+// ---------------------------------------------------------------- DLL 内部状态
+
+/// 共享内存视图（`*mut SharedState`），0 = 尚未映射
+pub(crate) static SHARED: AtomicIsize = AtomicIsize::new(0);
+pub(crate) static MSG_ID: AtomicU32 = AtomicU32::new(0);
+/// 「已重绘」回执消息（发给 Corral 的托盘窗口）
+pub(crate) static ACK_MSG_ID: AtomicU32 = AtomicU32::new(0);
+/// 桌面图标列表 SysListView32 的句柄（0 = 未定位）
+pub(crate) static LV: AtomicIsize = AtomicIsize::new(0);
+/// DefView / ListView 是否已在 shell 的 UI 线程上完成子类化
+pub(crate) static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// 最近一次回调时 Corral 是否处于活跃心跳状态（用于从活跃转入休眠时做一次性清理）
+pub(crate) static WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static HINST: AtomicIsize = AtomicIsize::new(0);
+/// 钩子线程最近一次按哪个共享版本完整画完（用于判断是否有新状态待画）
+pub(crate) static PAINTED_VER: AtomicU32 = AtomicU32::new(0);
+
+// 以下仅由 explorer 的 shell UI 线程在绘制回调里访问
+/// 当前这一帧绘制使用的快照（hidden 已转成 ListView 客户区坐标）。
+/// 用 `Arc` 共享：逐项绘制回调（ITEMPREPAINT）每颗图标都会来取一次，
+/// 克隆指针而不是整份复制几 KB 的数组 + 拿锁复制
+pub(crate) static SNAP: Mutex<Option<Arc<Snap>>> = Mutex::new(None);
+pub(crate) fn snap_shared() -> Option<Arc<Snap>> {
+    SNAP.lock().ok().and_then(|g| g.clone())
+}
+/// 单个图标（钉子平移）SaveDC 的层级，该图标画完（ITEMPOSTPAINT）后恢复
+pub(crate) static SAVED_DC: AtomicI32 = AtomicI32::new(0);
+/// 当前是否有一项 Item 已经 SaveDC（ITEMPOSTPAINT 时据此配对 RestoreDC）
+pub(crate) static CLIP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Explorer 是否正对桌面列表视图关闭重绘（WM_SETREDRAW FALSE）。
+/// 拖放收尾时 Explorer 会先关重绘、重排图标，再开重绘统一刷新。这期间绝不能从钩子线程
+/// 强制 UpdateWindow：那会让列表在「半更新」的中间态里重入一次全窗口 WM_PAINT，屏幕上
+/// 立刻闪成壁纸 / 面板只剩底色的空帧（图标全消失一百多毫秒），甚至把列表重绘状态搞乱。
+pub(crate) static REDRAW_OFF: AtomicBool = AtomicBool::new(false);
+/// 最近一次 Explorer 重新打开列表重绘（WM_SETREDRAW TRUE）的时刻；恢复后的短时间内
+/// Explorer 自己还会做重排后的整面刷新，我们的补画要等它画完再做，避免重入打架
+pub(crate) static REDRAW_ON_TICK: AtomicU64 = AtomicU64::new(0);
+/// 因 REDRAW_OFF / 恢复稳定期被推迟的绘制请求；条件满足后补画
+pub(crate) static PAINT_DEFERRED: AtomicBool = AtomicBool::new(false);
+pub(crate) const PAINT_RETRY_TIMER_ID: usize = 0x5250;
+pub(crate) const PAINT_RETRY_MS: u32 = 80;
+/// 重绘恢复后的稳定期：期间一律不强行补画，交给 Explorer 自己把这一轮刷新画完
+pub(crate) const REDRAW_SETTLE_MS: u64 = 150;
+
+/// 一帧绘制用的裁剪 / 钉子快照（从共享内存一致读取，hidden 为 ListView 客户区坐标）
+#[derive(Clone, Copy)]
+pub(crate) struct Snap {
+    pub(crate) version: u32,
+    pub(crate) hidden_count: usize,
+    pub(crate) hidden: [[i32; 4]; MAX_RECTS],
+    pub(crate) pin_count: usize,
+    pub(crate) pins: [[i32; 3]; MAX_PINS],
+    pub(crate) panel_count: usize,
+    pub(crate) panels: [PanelDraw; MAX_PANELS],
+    pub(crate) keep_count: usize,
+    pub(crate) keep: [u32; MAX_KEEP],
+    /// 归属图标格子尺寸（像素，0 = 不裁剪标签）
+    pub(crate) cell_w: i32,
+    pub(crate) cell_h: i32,
+    pub(crate) cover_count: usize,
+    pub(crate) cover: [[i32; 4]; MAX_PANELS],
+}
+
+impl Snap {
+    const EMPTY: Snap = Snap {
+        version: 0,
+        hidden_count: 0,
+        hidden: [[0; 4]; MAX_RECTS],
+        pin_count: 0,
+        pins: [[0; 3]; MAX_PINS],
+        panel_count: 0,
+        panels: [PanelDraw::EMPTY; MAX_PANELS],
+        keep_count: 0,
+        keep: [0; MAX_KEEP],
+        cell_w: 0,
+        cell_h: 0,
+        cover_count: 0,
+        cover: [[0; 4]; MAX_PANELS],
+    };
+
+    pub(crate) fn pin_target(&self, index: usize) -> Option<(i32, i32)> {
+        // pins 在 load_snap 里按项索引排好序：逐项绘制回调里每颗图标都会查，二分查找
+        let key = index as i32;
+        self.pins[..self.pin_count]
+            .binary_search_by_key(&key, |p| p[0])
+            .ok()
+            .map(|i| {
+                let p = self.pins[i];
+                (p[1], p[2])
+            })
+    }
+
+    /// 该项是否是某个围栏的归属图标（面板之上必须保持可见）
+    pub(crate) fn is_kept(&self, index: usize) -> bool {
+        self.keep[..self.keep_count].binary_search(&(index as u32)).is_ok()
+    }
+
+    /// 该项图标矩形是否完全落在某块面板可见区域里（非归属图标整项不画，由面板盖住）
+    pub(crate) fn fully_covered(&self, r: &RECT) -> bool {
+        for i in 0..self.cover_count {
+            let c = self.cover[i];
+            if r.left >= c[0] && r.top >= c[1] && r.right <= c[0] + c[2] && r.bottom <= c[1] + c[3] {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 该项矩形是否与任何面板可见区域有实际重叠
+    pub(crate) fn intersects_cover(&self, r: &RECT) -> bool {
+        for i in 0..self.cover_count {
+            let c = self.cover[i];
+            if r.left < c[0] + c[2] && r.right > c[0] && r.top < c[1] + c[3] && r.bottom > c[1] {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 该项图标矩形是否完全落在某一块隐藏矩形里（整项可以不画）
+    pub(crate) fn fully_hidden(&self, r: &RECT) -> bool {
+        for i in 0..self.hidden_count {
+            let h = self.hidden[i];
+            if r.left >= h[0] && r.top >= h[1] && r.right <= h[0] + h[2] && r.bottom <= h[1] + h[3] {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 该项矩形（图标 + 标签）是否有一部分落在隐藏区里：卷帘动画中途归属图标只允许画在
+    /// 标题条上方的可见区，跨过裁剪线的部分必须按 hidden 做 DC 裁剪，不能整项照画也不能整项跳过
+    pub(crate) fn intersects_hidden(&self, r: &RECT) -> bool {
+        for i in 0..self.hidden_count {
+            let h = self.hidden[i];
+            if r.left < h[0] + h[2] && r.right > h[0] && r.top < h[1] + h[3] && r.bottom > h[1] {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) unsafe fn shared_ptr() -> *mut SharedState {
+    unsafe {
+        let p = SHARED.load(Ordering::Acquire) as *mut SharedState;
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
+        if std::ptr::read_volatile(std::ptr::addr_of!((*p).magic)) != MAGIC {
+            return std::ptr::null_mut();
+        }
+        p
+    }
+}
+
+/// 轻量心跳检查：Corral 是否仍在工作。
+/// 只做一次 volatile 读 + 时间比较，不拷贝整个共享状态，也不拿任何锁；
+/// Corral 没运行（或已退出超过 8 秒）时，子类化回调走这里直接返回，对 explorer 零额外开销。
+pub(crate) unsafe fn shared_fresh() -> bool {
+    unsafe {
+        let p = SHARED.load(Ordering::Acquire) as *const SharedState;
+        if p.is_null() {
+            return false;
+        }
+        if std::ptr::read_volatile(std::ptr::addr_of!((*p).magic)) != MAGIC {
+            return false;
+        }
+        let tick = std::ptr::read_volatile(std::ptr::addr_of!((*p).last_msg_tick));
+        GetTickCount64().saturating_sub(tick) <= STALE_MS
+    }
+}
+
+/// 从活跃转入休眠：清空缓存/定格浮窗/定时器并恢复 DC 状态，之后回调不再做任何事。
+pub(crate) unsafe fn go_dormant() {
+    unsafe {
+        WAS_ACTIVE.store(false, Ordering::Release);
+        CLIP_ACTIVE.store(false, Ordering::Relaxed);
+        if let Ok(mut gs) = GHOSTS.lock() {
+            gs.clear();
+        }
+        GHOST_ANY.store(false, Ordering::Relaxed);
+        if let Ok(mut ft) = FRAME_TARGETS.lock() {
+            ft.clear();
+        }
+        if let Ok(mut g) = SNAP.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = SNAP_CACHE.lock() {
+            *g = None;
+        }
+        capture_scratch_release();
+        ghost_overlay_destroy_all();
+        ghost_timer_kill();
+    }
+}
+
+/// 轮询 Corral 主进程是否还活着：按共享内存里的 owner_pid 等进程句柄，
+/// 进程退出/被强杀（IDE 停止运行、任务管理器结束）会在一个轮询周期内被发现。
+/// 拿不到进程句柄时退回心跳时间戳判断。全程不阻塞、不拿锁。
+pub(crate) unsafe fn owner_alive() -> bool {
+    unsafe {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+        let p = SHARED.load(Ordering::Acquire) as *const SharedState;
+        if p.is_null() {
+            return false;
+        }
+        if std::ptr::read_volatile(std::ptr::addr_of!((*p).magic)) != MAGIC {
+            return false;
+        }
+        let pid = std::ptr::read_volatile(std::ptr::addr_of!((*p).owner_pid));
+        if pid == 0 {
+            return shared_fresh();
+        }
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(h) => {
+                let r = WaitForSingleObject(h, 0);
+                let _ = CloseHandle(h);
+                r != WAIT_OBJECT_0
+            }
+            Err(_) => shared_fresh(),
+        }
+    }
+}
+
+pub(crate) const OWNER_TIMER_ID: usize = 0x434F;
+pub(crate) const OWNER_POLL_MS: u32 = 250;
+pub(crate) static OWNER_TIMER_ON: AtomicBool = AtomicBool::new(false);
+
+/// 共享内存里记录的 Corral 可执行文件路径（UTF-16 → String）
+pub(crate) unsafe fn owner_exe_path() -> Option<String> {
+    unsafe {
+        let p = shared_ptr();
+        if p.is_null() {
+            return None;
+        }
+        let arr = &(*p).owner_exe;
+        let end = arr.iter().position(|&c| c == 0).unwrap_or(arr.len());
+        if end == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&arr[..end]))
+    }
+}
+
+/// Corral 被强杀/IDE 停止后：拉起 `corral --arrange`，让桌面图标按当前排序
+/// 自动整理回左侧（优雅退出已经自己整理过，会先把路径清空，不会再拉起）。
+pub(crate) unsafe fn spawn_arrange_helper() {
+    unsafe {
+        use windows::core::PWSTR;
+        use windows::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+        };
+        let Some(exe) = owner_exe_path() else { return };
+        if !std::path::Path::new(&exe).exists() {
+            return;
+        }
+        let mut cmd: Vec<u16> = format!("\"{exe}\" --arrange")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let r = CreateProcessW(
+            PCWSTR::null(),
+            Some(PWSTR(cmd.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        );
+        if r.is_ok() {
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+        }
+    }
+}
+
+/// 写入方进程死亡后的自动清理：清空所有钩子缓存/定格浮窗，并强刷桌面列表一次，
+/// 把上一次画进 ListView 表面的面板像素擦掉、让图标按正常桌面方式重画。
+/// 不论 Corral 是正常退出还是被强杀（IDE 点停止），桌面都不会留下围栏残影。
+pub(crate) unsafe fn owner_watch_tick(hwnd: HWND) {
+    unsafe {
+        if owner_alive() {
+            return;
+        }
+        let _ = KillTimer(Some(hwnd), OWNER_TIMER_ID);
+        OWNER_TIMER_ON.store(false, Ordering::Release);
+        let _ = KillTimer(Some(hwnd), PAINT_RETRY_TIMER_ID);
+        PAINT_DEFERRED.store(false, Ordering::Release);
+        // 把共享状态里的裁剪/钉子/面板/心跳整体清掉（seqlock 写一次）：
+        // 否则随后的全量重绘仍会被 shared_fresh()/read_shared() 当成活跃状态，又照旧画回面板
+        let p = shared_ptr();
+        if !p.is_null() {
+            let v = std::ptr::read_volatile(std::ptr::addr_of!((*p).version));
+            let nv = (v & !1).wrapping_add(2);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).version), nv.wrapping_add(1));
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).owner_pid), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).last_msg_tick), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).hidden_count), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).pin_count), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).keep_count), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).panel_count), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).dirty_count), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).dirty_full), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).version), nv);
+        }
+        go_dormant();
+        let lv_raw = LV.load(Ordering::Acquire);
+        if lv_raw != 0 {
+            let lv = HWND(lv_raw as *mut c_void);
+            if IsWindow(Some(lv)).as_bool() {
+                let _ = RedrawWindow(Some(lv), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+            }
+        }
+        // 强杀 / IDE 停止运行：清完残留后把桌面图标按当前排序自动整理回左侧
+        spawn_arrange_helper();
+    }
+}
+
+pub(crate) unsafe fn arm_owner_watch(hwnd: HWND) {
+    unsafe {
+        if !OWNER_TIMER_ON.swap(true, Ordering::AcqRel) {
+            let _ = SetTimer(Some(hwnd), OWNER_TIMER_ID, OWNER_POLL_MS, None);
+        }
+    }
+}
+
+/// seqlock 一致读取整份共享状态（version 奇数或前后不一致就重试）
+pub(crate) unsafe fn read_shared() -> Option<SharedState> {
+    unsafe {
+        let p = shared_ptr();
+        if p.is_null() {
+            return None;
+        }
+        for _ in 0..64 {
+            let v0 = std::ptr::read_volatile(std::ptr::addr_of!((*p).version));
+            if v0 & 1 != 0 {
+                std::thread::yield_now();
+                continue;
+            }
+            let copy = std::ptr::read_volatile(p);
+            let v1 = std::ptr::read_volatile(std::ptr::addr_of!((*p).version));
+            if v0 == v1 && copy.magic == MAGIC {
+                return Some(copy);
+            }
+        }
+        // 写入方长期占用（不该发生）：宁可这一帧按无状态处理，也绝不读取可能撕裂的半截快照，
+        // 更不卡住 explorer 的绘制
+        None
+    }
+}
+
+/// 最近一次构建的快照（按共享内存版本缓存）：同一版本内多个绘制回调 / 命中测试直接复用，
+/// 不必每次都整块拷贝几 KB 的 `SharedState` 再重建 `Snap`
+pub(crate) static SNAP_CACHE: Mutex<Option<(u32, Arc<Snap>)>> = Mutex::new(None);
+
+pub(crate) fn empty_snap() -> Arc<Snap> {
+    static EMPTY: OnceLock<Arc<Snap>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(Snap::EMPTY)).clone()
+}
+
+pub(crate) unsafe fn build_snap(lv: HWND, s: &SharedState) -> Snap {
+    unsafe {
+        let mut snap = Snap::EMPTY;
+        snap.version = s.version;
+        let hc = (s.hidden_count as usize).min(MAX_RECTS);
+        for i in 0..hc {
+            let r = s.hidden[i];
+            if r[2] <= 0 || r[3] <= 0 {
+                continue;
+            }
+            let mut a = POINT { x: r[0], y: r[1] };
+            let mut b = POINT { x: r[0] + r[2], y: r[1] + r[3] };
+            let _ = ScreenToClient(lv, &mut a);
+            let _ = ScreenToClient(lv, &mut b);
+            let n = snap.hidden_count;
+            snap.hidden[n] = [a.x, a.y, b.x - a.x, b.y - a.y];
+            snap.hidden_count = n + 1;
+        }
+        let pc = (s.pin_count as usize).min(MAX_PINS);
+        snap.pins[..pc].copy_from_slice(&s.pins[..pc]);
+        snap.pins[..pc].sort_unstable_by_key(|p| p[0]);
+        snap.pin_count = pc;
+        let pn = (s.panel_count as usize).min(MAX_PANELS);
+        snap.panels[..pn].copy_from_slice(&s.panels[..pn]);
+        snap.panel_count = pn;
+        let kc = (s.keep_count as usize).min(MAX_KEEP);
+        snap.keep[..kc].copy_from_slice(&s.keep[..kc]);
+        snap.keep[..kc].sort_unstable();
+        snap.keep_count = kc;
+        snap.cell_w = s.keep_cell_w;
+        snap.cell_h = s.keep_cell_h;
+        // 面板可见区域（屏幕坐标 -> ListView 客户区坐标）：盖住不归属任何围栏的桌面图标
+        let mut cc = 0usize;
+        for i in 0..pn {
+            let p = &s.panels[i];
+            if p.flags & 1 == 0 || p.w <= 0 || p.vis_h <= 0 {
+                continue;
+            }
+            let mut a = POINT { x: p.x, y: p.y };
+            let mut b = POINT { x: p.x + p.w, y: p.y + p.vis_h.min(p.h) };
+            let _ = ScreenToClient(lv, &mut a);
+            let _ = ScreenToClient(lv, &mut b);
+            if cc < MAX_PANELS {
+                snap.cover[cc] = [a.x, a.y, b.x - a.x, b.y - a.y];
+                cc += 1;
+            }
+        }
+        snap.cover_count = cc;
+        snap
+    }
+}
+
+/// 读取一份绘制快照；心跳过期时隐藏 / 钉子一律视为空
+pub(crate) unsafe fn load_snap(lv: HWND) -> Arc<Snap> {
+    unsafe {
+        if !shared_fresh() {
+            if let Ok(mut g) = SNAP_CACHE.lock() {
+                *g = None;
+            }
+            return empty_snap();
+        }
+        // 快路径：共享状态版本没变（且偶数=稳定）就复用上一份快照
+        let raw = SHARED.load(Ordering::Acquire) as *const SharedState;
+        if raw.is_null() {
+            return empty_snap();
+        }
+        let v = std::ptr::read_volatile(std::ptr::addr_of!((*raw).version));
+        if v & 1 == 0 {
+            if let Ok(g) = SNAP_CACHE.lock() {
+                if let Some((cv, ref arc)) = *g {
+                    if cv == v {
+                        return arc.clone();
+                    }
+                }
+            }
+        }
+        let Some(s) = read_shared() else { return empty_snap() };
+        let now = GetTickCount64();
+        if now.saturating_sub(s.last_msg_tick) > STALE_MS {
+            return empty_snap();
+        }
+        let arc = Arc::new(build_snap(lv, &s));
+        if let Ok(mut g) = SNAP_CACHE.lock() {
+            *g = Some((s.version, arc.clone()));
+        }
+        arc
+    }
+}
+
+pub(crate) unsafe fn touch_msg_tick() {
+    unsafe {
+        let p = shared_ptr();
+        if !p.is_null() {
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).last_msg_tick), GetTickCount64());
+        }
+    }
+}
+
+pub(crate) unsafe fn write_painted(painted: u32) {
+    unsafe {
+        let p = shared_ptr();
+        if !p.is_null() {
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).painted_version), painted);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).seen_version), painted);
+        }
+    }
+}
+
+pub(crate) unsafe fn write_last_clip_tick() {
+    unsafe {
+        let p = shared_ptr();
+        if !p.is_null() {
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).last_clip_tick), GetTickCount64());
+        }
+    }
+}
+
+/// 找到桌面图标列表：Progman / WorkerW -> SHELLDLL_DefView -> SysListView32
+pub(crate) unsafe fn find_listview() -> Option<(HWND, HWND)> {
+    unsafe {
+        if let Ok(pm) = FindWindowExW(None, None, w!("Progman"), None) {
+            if let Ok(dv) = FindWindowExW(Some(pm), None, w!("SHELLDLL_DefView"), None) {
+                if let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
+                    return Some((dv, lv));
+                }
+            }
+        }
+        let mut prev: Option<HWND> = None;
+        while let Ok(ww) = FindWindowExW(None, prev, w!("WorkerW"), None) {
+            if let Ok(dv) = FindWindowExW(Some(ww), None, w!("SHELLDLL_DefView"), None) {
+                if let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
+                    return Some((dv, lv));
+                }
+            }
+            prev = Some(ww);
+        }
+        None
+    }
+}
+
+/// 本 DLL 实际使用的名字（按自身文件名推导，见 names_for）；各字段为以 0 结尾的 UTF-16
+pub(crate) static NAMES: OnceLock<(Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>)> = OnceLock::new();
+pub(crate) fn names() -> &'static (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) {
+    NAMES.get_or_init(|| unsafe {
+        use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+        let mut buf = [0u16; 520];
+        let n = GetModuleFileNameW(Some(HMODULE(HINST.load(Ordering::Acquire) as *mut c_void)), &mut buf) as usize;
+        let path = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+        let stem = std::path::Path::new(&path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let n = names_for(&stem);
+        (wide(&n.shared), wide(&n.wnd), wide(&n.msg), wide(&n.ack))
+    })
+}
+
+pub(crate) unsafe fn open_shared() {
+    unsafe {
+        use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, PAGE_READWRITE};
+        let h = match OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(names().0.as_ptr())) {
+            Ok(h) => h,
+            Err(_) => CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                SHARED_TOTAL as u32,
+                PCWSTR(names().0.as_ptr()),
+            )
+            .unwrap_or_default(),
+        };
+        if h.is_invalid() {
+            return;
+        }
+        let p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if !p.Value.is_null() {
+            SHARED.store(p.Value as isize, Ordering::Release);
+        }
+        // 句柄故意不关：映射要一直活到 explorer 退出，Corral 重启后可以直接复用
+    }
+}

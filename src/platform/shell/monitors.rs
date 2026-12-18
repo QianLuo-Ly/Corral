@@ -7,7 +7,7 @@
 //! - 刷新时把各屏顶边 y 坐标写进 `config::set_edge_tops`，使 `FenceConfig::is_edge_top`
 //!   对任意显示器顶边（例如左侧副屏 y=-1080 起）都成立，渲染/卷折/命中自动支持多屏。
 
-use super::*;
+use crate::platform::*;
 use crate::config::EDGE_SNAP;
 use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
@@ -169,8 +169,8 @@ fn dist_sq_to_rect(pt: (i32, i32), r: (i32, i32, i32, i32)) -> i64 {
     (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64)
 }
 
-/// 两个矩形 (l, t, r, b) 的交集面积
-pub fn overlap_area(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
+/// 两个矩形 `(l, t, r, b)` 的交集面积
+pub fn overlap_area_ltrb(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
     let w = (a.2.min(b.2) - a.0.max(b.0)).max(0) as i64;
     let h = (a.3.min(b.3) - a.1.max(b.1)).max(0) as i64;
     w * h
@@ -202,7 +202,7 @@ pub fn monitor_for_rect(monitors: &[MonitorInfo], rect: (i32, i32, i32, i32)) ->
     let mut best: Option<(usize, i64, u8, u8)> = None;
     for (i, m) in monitors.iter().enumerate() {
         let score = (
-            overlap_area(rect, m.rect),
+            overlap_area_ltrb(rect, m.rect),
             rect_contains(m.rect, (cx, cy)) as u8,
             m.primary as u8,
         );

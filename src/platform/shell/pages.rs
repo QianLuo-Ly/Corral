@@ -2,7 +2,7 @@
 //! 只改当前活动页并刷新所有围栏窗口 / 面板 / 图标裁剪 / Folder Portal；
 //! 页的数据管理（新建 / 重命名 / 删除 / 围栏分页）在 `app::pages` 里。
 
-use super::*;
+use crate::platform::*;
 
 /// 切换当前桌面页（平台层完整流程，可重复调用、幂等）：
 /// 1. 安全收尾正在进行的交互：命名框提交收尾、拖动丢弃、右键框选取消、落点高亮 / 悬停 / 菜单 / 卷折动画清理；
@@ -14,7 +14,7 @@ use super::*;
 pub(crate) unsafe fn switch_active_page(page_id: u32) -> bool {
     unsafe {
         // ---- 1. 交互状态收尾（这些调用内部会借 App，必须先于下面的可变借用） ----
-        super::rename::finish_rename(true);
+        rename::finish_rename(true);
         hide_drop_highlight();
         hide_selection_overlay();
         PENDING_MENU.store(0, Ordering::Relaxed);

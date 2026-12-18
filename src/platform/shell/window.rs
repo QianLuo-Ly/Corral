@@ -1,19 +1,8 @@
-use super::*;
+use crate::platform::*;
 /// 把 a.frames 里的整块画布 blit 到目标 DC（WM_PAINT 与 WM_PRINTCLIENT 共用）
 unsafe fn blit_frame(hdc: HDC, fw: usize, fh: usize, data: &[u32]) {
     unsafe {
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: fw as i32,
-                biHeight: -(fh as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let bmi = bmi_32bpp(fw as i32, fh as i32);
         let _ = StretchDIBits(
             hdc,
             0,
@@ -83,6 +72,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let mounted = app::app().try_borrow().map(|a| a.desk.is_some()).unwrap_or(true);
                 if mounted {
                     return LRESULT(1);
+                }
+            }
+            // 光标必须跟钩子算出的当前悬停/拖动光标保持一致：DefWindowProc 默认按窗口类光标
+            // （箭头）处理，会把钩子与定时器设好的缩放 / 移动光标每帧顶回去，造成箭头↔十字闪烁
+            WM_SETCURSOR => {
+                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT as u32 {
+                    let cur = HOVER_CURSOR.load(Ordering::Relaxed);
+                    if cur != 0 {
+                        SetCursor(Some(HCURSOR(cur as *mut c_void)));
+                        return LRESULT(1);
+                    }
                 }
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP => {
@@ -164,7 +164,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             WM_APP_PEEK_SYNC => {
                 // Peek 浮空预览：低层鼠标钩子只投递，主线程按当前光标判定并应用显示切换
-                super::peek::sync_from_cursor();
+                peek::sync_from_cursor();
                 return LRESULT(0);
             }
             WM_APP_DELETE_FENCE => {

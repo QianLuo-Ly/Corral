@@ -1,4 +1,4 @@
-use super::*;
+use crate::platform::*;
 fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
     // 调试：--nudge 模拟拖动期间不响应真实鼠标（否则真实光标移动会接管这次拖动）
     if DEBUG_NUDGE_ACTIVE.load(Ordering::Relaxed) {
@@ -105,7 +105,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
     // 零分配纯判定并投递主线程（绝不在钩子里同步渲染面板）；菜单 / 改名 / 提示窗 / 调试
     // 模拟拖动已在前面早退，不改变预览状态。
     if msg == WM_MOUSEMOVE && !busy && !icon_press {
-        super::peek::note_cursor(pt, over_desktop);
+        peek::note_cursor(pt, over_desktop);
     }
     if !busy && !icon_press && !over_desktop {
         // 光标在其他软件窗口上：完全放行，绝不吞事件、绝不碰它的光标
@@ -365,20 +365,13 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                         // 围栏挪走几像素并写 pins，单击改名又跳过 finish，钉子就留在界面上
                         let moved = (pt.0 - d.start_cursor.0).abs() > DRAG_THRESHOLD
                             || (pt.1 - d.start_cursor.1).abs() > DRAG_THRESHOLD;
-                        (
-                            moved,
-                            if moved {
-                                match d.kind {
-                                    DragKind::Resize(e) => Some(e),
-                                    DragKind::Move => None,
-                                }
-                            } else {
-                                None
-                            },
-                            moved && matches!(d.kind, DragKind::Move),
-                            None,
-                            false,
-                        )
+                        // 按下瞬间（刚过手抖阈值前）就保持该拖动类型对应的光标，
+                        // 不能先落回箭头再变缩放/移动光标，否则起拖时会闪一下
+                        let (edges, mv) = match d.kind {
+                            DragKind::Resize(e) => (Some(e), false),
+                            DragKind::Move => (None, true),
+                        };
+                        (moved, edges, mv, None, false)
                     }
                     None => {
                         // 无活动拖动时判定悬停缩放边 / 移动光标；悬停判定已算过命中就直接复用
@@ -545,16 +538,30 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
         }
         WM_RBUTTONDOWN => {
             unsafe { hide_drop_highlight() };
-            let hit = match hover_hit {
-                Some(h) => Some(h),
-                None => match app::app().try_borrow() {
-                    Ok(a) => a.hit_test(pt),
-                    Err(_) => None,
+            // 右键目标分层：
+            // 1. 围栏本体（标题栏 / 空白 / 图标格透明边距）→ 我们的围栏菜单；
+            // 2. 真实图标内容盒 → 放行给 Explorer 弹该图标的原生命令菜单；
+            // 3. 桌面空白 → 我们的桌面菜单。
+            // 图标格必须按实际内容盒区分，不能整格放行：右键落在格子边距时 Explorer 会当成
+            // 桌面空白弹系统桌面菜单，表现为「一会系统菜单一会咱们的菜单」。
+            let (menu_id, pass_icon) = match app::app().try_borrow() {
+                Ok(a) => match hover_hit.or_else(|| a.hit_test(pt)) {
+                    Some((id, _)) => (Some(id), false),
+                    None => {
+                        if a.icon_tight_hit(pt.0, pt.1) {
+                            (None, true)
+                        } else {
+                            (a.visible_fence_at(pt.0, pt.1), false)
+                        }
+                    }
                 },
+                Err(_) => (hover_hit.map(|(id, _)| id), false),
             };
-            if let Some((id, _)) = hit {
+            if let Some(id) = menu_id {
                 PENDING_MENU.store(id, Ordering::Relaxed);
                 true
+            } else if pass_icon {
+                false
             } else if desktop_blank(pt) {
                 // 桌面空白处右键：按住拖动 = 拖框创建分区，原地松开 = 弹桌面菜单
                 PENDING_DESKTOP.store(true, Ordering::Relaxed);

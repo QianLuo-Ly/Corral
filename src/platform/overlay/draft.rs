@@ -1,4 +1,4 @@
-use super::*;
+use crate::platform::*;
 pub(crate) fn post_refresh_for_drag() {
     let id = { app::app().borrow().drag.map(|d| d.fence_id) };
     if let Some(id) = id {
@@ -153,26 +153,7 @@ unsafe fn present_banner(hwnd: HWND, x: i32, y: i32, win_w: i32, win_h: i32, cou
         };
         let buf = std::slice::from_raw_parts_mut(s.bits as *mut u32, s.w * s.h);
         paint::Frame::render_select_banner(buf, s.w, w, h, count, scale);
-        let dst = POINT { x, y };
-        let size = SIZE { cx: win_w, cy: win_h };
-        let src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            None,
-            Some(&dst),
-            Some(&size),
-            Some(s.dc),
-            Some(&src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
+        let _ = present_layered(hwnd, s.dc, x, y, win_w, win_h);
     }
 }
 
@@ -258,67 +239,6 @@ unsafe fn ensure_select_window() -> Option<HWND> {
     }
 }
 
-/// 确保复用画布容量不小于 (need_w, need_h)；需要重建时按 max(容量下限, 需求) 分配 DIB。
-/// 容量足够时直接复用，避免鼠标移动时反复重建位图。
-unsafe fn ensure_surface(
-    guard: &mut Option<SelectSurface>,
-    need_w: usize,
-    need_h: usize,
-    cap_w: usize,
-    cap_h: usize,
-) -> bool {
-    unsafe {
-        let need_recreate = match guard.as_ref() {
-            Some(s) => s.w < need_w || s.h < need_h,
-            None => true,
-        };
-        if !need_recreate {
-            return true;
-        }
-        if let Some(old) = guard.take() {
-            let _ = SelectObject(old.dc, HGDIOBJ(old.old as *mut c_void));
-            let _ = DeleteObject(HGDIOBJ(old.bmp as *mut c_void));
-            let _ = DeleteDC(old.dc);
-        }
-        let bw = cap_w.max(need_w).max(1);
-        let bh = cap_h.max(need_h).max(1);
-        let dc = CreateCompatibleDC(None);
-        if dc.0.is_null() {
-            return false;
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: bw as i32,
-                biHeight: -(bh as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = match CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(b) => b,
-            Err(_) => {
-                let _ = DeleteDC(dc);
-                return false;
-            }
-        };
-        let old = SelectObject(dc, HGDIOBJ(bmp.0));
-        *guard = Some(SelectSurface {
-            dc,
-            bmp: bmp.0 as isize,
-            old: old.0 as isize,
-            bits,
-            w: bw,
-            h: bh,
-        });
-        true
-    }
-}
-
 /// 把预览面板渲染进复用的整屏 DIB，再用 UpdateLayeredWindow 贴到选区位置（同时更新窗口位置与尺寸）
 unsafe fn present_selection(hwnd: HWND, rect: (i32, i32, i32, i32), count: usize) {
     unsafe {
@@ -346,26 +266,7 @@ unsafe fn present_selection(hwnd: HWND, rect: (i32, i32, i32, i32), count: usize
         };
         let buf = std::slice::from_raw_parts_mut(s.bits as *mut u32, s.w * s.h);
         paint::render_select_preview(buf, s.w, w as usize, h as usize, count);
-        let dst = POINT { x: x - pad, y: y - pad };
-        let size = SIZE { cx: win_w as i32, cy: win_h as i32 };
-        let src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            None,
-            Some(&dst),
-            Some(&size),
-            Some(s.dc),
-            Some(&src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
+        let _ = present_layered(hwnd, s.dc, x - pad, y - pad, win_w as i32, win_h as i32);
     }
 }
 

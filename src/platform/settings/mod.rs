@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32};
 
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDeviceCaps, HGDIOBJ,
-    IntersectClipRect, LOGPIXELSX, RestoreDC, SRCCOPY, SaveDC, SelectObject,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, HGDIOBJ,
+    IntersectClipRect, RestoreDC, SRCCOPY, SaveDC, SelectObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -268,23 +268,8 @@ pub(super) fn hit_at(st: &SettingsState, x: i32, y: i32) -> Option<Act> {
         .map(|h| h.act)
 }
 
-/// 系统 DPI 缩放系数（96 DPI = 1.0）
-fn system_scale() -> f64 {
-    unsafe {
-        let dc = GetDC(None);
-        if dc.0.is_null() {
-            return 1.0;
-        }
-        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSX);
-        ReleaseDC(None, dc);
-        if dpi > 0 { (dpi as f64 / 96.0).clamp(0.75, 2.5) } else { 1.0 }
-    }
-}
-
 fn settings_class() -> PCWSTR {
-    static NAME: OnceLock<Vec<u16>> = OnceLock::new();
-    let v = NAME.get_or_init(|| SETTINGS_CLASS.encode_utf16().chain(std::iter::once(0)).collect());
-    PCWSTR(v.as_ptr())
+    PCWSTR(static_wide(SETTINGS_CLASS).as_ptr())
 }
 
 pub(crate) fn set_open_settings_on_start() {
@@ -332,7 +317,7 @@ pub(crate) unsafe fn open_settings() {
             }
             CLASS_REGISTERED.store(true, Ordering::Relaxed);
         }
-        let scale = system_scale();
+        let scale = dpi_scale(2.5);
         let w = (WIN_W as f64 * scale).round() as i32;
         let h = (WIN_H as f64 * scale).round() as i32;
         let style = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !(WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0));
@@ -383,14 +368,10 @@ unsafe fn state_of(hwnd: HWND) -> *mut SettingsState {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState }
 }
 
-fn cref(c: [u8; 3]) -> COLORREF {
-    COLORREF(c[0] as u32 | ((c[1] as u32) << 8) | ((c[2] as u32) << 16))
-}
-
 /// 输入框背景画刷：颜色随主题变化时重建，避免每帧重绘泄漏 GDI 对象
 unsafe fn edit_brush(color: [u8; 3]) -> HBRUSH {
     unsafe {
-        let want = cref(color).0;
+        let want = colorref(color).0;
         let v = EDIT_BRUSH.load(Ordering::Relaxed);
         if v != 0 && EDIT_BRUSH_COLOR.load(Ordering::Relaxed) == want {
             return HBRUSH(v as *mut c_void);
@@ -709,7 +690,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     unsafe {
         match msg {
             WM_CREATE => {
-                let scale = system_scale();
+                let scale = dpi_scale(2.5);
                 let mut st = Box::new(SettingsState {
                     page: Page::Personalize,
                     hover: None,
@@ -742,23 +723,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 apply_window_theme(hwnd);
                 let hinst = HINSTANCE(GetModuleHandleW(None).map(|h| h.0).unwrap_or_default());
-                let face = to_wide("Microsoft YaHei UI");
-                let font = CreateFontW(
-                    -st.s(14),
-                    0,
-                    0,
-                    0,
-                    400,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,
-                    0,
-                    PCWSTR(face.as_ptr()),
-                );
+                let font = create_font("Microsoft YaHei UI", st.s(14), 400);
                 st.edit_font = font.0 as isize;
                 let rule = create_dark_edit(hwnd, hinst, 256, "关键词 / *.ext / type:image / !*.tmp，逗号或分号分隔", font);
                 let url = create_dark_edit(hwnd, hinst, 1024, "https://example.com/corral-update.json", font);
@@ -796,8 +761,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 let th = paint::resolve_theme();
-                SetTextColor(hdc, cref(th.edit_fg));
-                SetBkColor(hdc, cref(th.edit_bg));
+                SetTextColor(hdc, colorref(th.edit_fg));
+                SetBkColor(hdc, colorref(th.edit_bg));
                 return LRESULT(edit_brush(th.edit_bg).0 as isize);
             }
             WM_PAINT => {

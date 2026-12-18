@@ -1,4 +1,4 @@
-use super::*;
+use crate::platform::*;
 use crate::config::{SortMode, TitlebarPos};
 
 /// 右键菜单「不透明度」档位（与 Fences 7 一致的五档）
@@ -321,7 +321,7 @@ unsafe fn pick_fence_color(hwnd: HWND, fence_id: u32) {
     let mut cc = CHOOSECOLORW {
         lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
         hwndOwner: hwnd,
-        rgbResult: COLORREF(initial[0] as u32 | ((initial[1] as u32) << 8) | ((initial[2] as u32) << 16)),
+        rgbResult: colorref(initial),
         lpCustColors: custom.as_mut_ptr(),
         Flags: CHOOSECOLOR_FLAGS(CC_RGBINIT.0 | CC_FULLOPEN.0 | CC_ANYCOLOR.0),
         ..Default::default()

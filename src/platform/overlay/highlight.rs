@@ -8,7 +8,7 @@
 //! 卷帘动画高度 / 速隐 / 多屏坐标 / `scroll_row`），这里只负责窗口生命周期、像素渲染与去重：
 //! 目标格（围栏 id + 矩形 + 底色）没变时不重复贴图；DIB 按容量复用，不反复重建位图。
 
-use super::*;
+use crate::platform::*;
 
 /// 高亮卡片在目标格四边内缩的像素（给圆角 / 描边的抗锯齿留出透明边）
 const HL_INSET: f32 = 2.0;
@@ -23,13 +23,6 @@ const HL_BORDER_LIGHTEN: f32 = 0.82;
 /// 亮边不透明度与线宽
 const HL_BORDER_ALPHA: f32 = 0.62;
 const HL_BORDER_W: f32 = 1.8;
-
-/// 向白色线性提亮（t=0 原色，t=1 纯白）
-fn lighten(c: [u8; 3], t: f32) -> [u8; 3] {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |v: u8| (v as f32 + (255.0 - v as f32) * t).round().clamp(0.0, 255.0) as u8;
-    [mix(c[0]), mix(c[1]), mix(c[2])]
-}
 
 /// 把落点高亮卡片画进预乘 BGRA 缓冲：窗口 w×h 即目标格矩形，先清空左上 w×h 区域，
 /// 再画一张内缩圆角卡片（围栏底色提亮填充 + 细亮边）。纯像素函数，单测直接验证。
@@ -108,66 +101,6 @@ unsafe fn ensure_hl_window() -> Option<HWND> {
     }
 }
 
-/// 确保复用画布容量不小于 (need_w, need_h)；容量足够时直接复用，避免每次鼠标移动重建位图
-unsafe fn ensure_hl_surface(
-    guard: &mut Option<SelectSurface>,
-    need_w: usize,
-    need_h: usize,
-    cap_w: usize,
-    cap_h: usize,
-) -> bool {
-    unsafe {
-        let need_recreate = match guard.as_ref() {
-            Some(s) => s.w < need_w || s.h < need_h,
-            None => true,
-        };
-        if !need_recreate {
-            return true;
-        }
-        if let Some(old) = guard.take() {
-            let _ = SelectObject(old.dc, HGDIOBJ(old.old as *mut c_void));
-            let _ = DeleteObject(HGDIOBJ(old.bmp as *mut c_void));
-            let _ = DeleteDC(old.dc);
-        }
-        let bw = cap_w.max(need_w).max(1);
-        let bh = cap_h.max(need_h).max(1);
-        let dc = CreateCompatibleDC(None);
-        if dc.0.is_null() {
-            return false;
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: bw as i32,
-                biHeight: -(bh as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = match CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(b) => b,
-            Err(_) => {
-                let _ = DeleteDC(dc);
-                return false;
-            }
-        };
-        let old = SelectObject(dc, HGDIOBJ(bmp.0));
-        *guard = Some(SelectSurface {
-            dc,
-            bmp: bmp.0 as isize,
-            old: old.0 as isize,
-            bits,
-            w: bw,
-            h: bh,
-        });
-        true
-    }
-}
-
 /// 把高亮卡片渲染进复用的小 DIB，再用 UpdateLayeredWindow 贴到 (x, y) 处的 w×h 目标格区域
 unsafe fn present_drop_highlight(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, base: [u8; 3]) {
     unsafe {
@@ -182,7 +115,7 @@ unsafe fn present_drop_highlight(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, bas
         };
         let cap_w = wu.next_multiple_of(64).max(128);
         let cap_h = hu.next_multiple_of(16).max(128);
-        if !ensure_hl_surface(&mut guard, wu, hu, cap_w, cap_h) {
+        if !ensure_surface(&mut guard, wu, hu, cap_w, cap_h) {
             return;
         }
         let s = match guard.as_ref() {
@@ -191,26 +124,7 @@ unsafe fn present_drop_highlight(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, bas
         };
         let buf = std::slice::from_raw_parts_mut(s.bits as *mut u32, s.w * s.h);
         render_drop_highlight(buf, s.w, wu, hu, base);
-        let dst = POINT { x, y };
-        let size = SIZE { cx: w, cy: h };
-        let src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            None,
-            Some(&dst),
-            Some(&size),
-            Some(s.dc),
-            Some(&src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
+        let _ = present_layered(hwnd, s.dc, x, y, w, h);
     }
 }
 

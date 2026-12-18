@@ -5,10 +5,9 @@
 use super::*;
 use crate::config::PALETTE;
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DC_BRUSH,
-    DC_PEN, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DC_BRUSH, DC_PEN, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DrawTextW, Ellipse, GetStockObject,
-    GetTextExtentPoint32W, HGDIOBJ, OUT_DEFAULT_PRECIS, RoundRect, SetBkMode,
+    GetTextExtentPoint32W, HGDIOBJ, RoundRect, SetBkMode,
     SetDCBrushColor, SetDCPenColor, SetTextColor, TRANSPARENT,
 };
 
@@ -219,10 +218,6 @@ pub(super) fn resolve_theme() -> Theme {
     }
 }
 
-fn rgb(c: [u8; 3]) -> COLORREF {
-    COLORREF(c[0] as u32 | ((c[1] as u32) << 8) | ((c[2] as u32) << 16))
-}
-
 fn font(px: i32, bold: bool) -> HFONT {
     use std::sync::Mutex;
     static CACHE: OnceLock<Mutex<Vec<((i32, bool), isize)>>> = OnceLock::new();
@@ -234,38 +229,13 @@ fn font(px: i32, bold: bool) -> HFONT {
     if let Some((_, h)) = g.iter().find(|(k, _)| *k == (px, bold)) {
         return HFONT(*h as *mut c_void);
     }
-    let face = to_wide("Microsoft YaHei UI");
-    let h = unsafe {
-        CreateFontW(
-            -px.max(8),
-            0,
-            0,
-            0,
-            if bold { 700 } else { 400 },
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            PCWSTR(face.as_ptr()),
-        )
-    };
+    let h = unsafe { create_font("Microsoft YaHei UI", px, if bold { 700 } else { 400 }) };
     g.push(((px, bold), h.0 as isize));
     h
 }
 
 fn fill_rect(hdc: HDC, r: RECT, c: [u8; 3]) {
-    unsafe {
-        // 用 DC 自带的库存画刷改色填充，不每块矩形创建 / 销毁一个 GDI 画刷
-        let brush = GetStockObject(DC_BRUSH);
-        let old = SelectObject(hdc, brush);
-        let _ = SetDCBrushColor(hdc, rgb(c));
-        let _ = FillRect(hdc, &r, windows::Win32::Graphics::Gdi::HBRUSH(brush.0));
-        SelectObject(hdc, old);
-    }
+    fill_rect_rgb(hdc, &r, c);
 }
 
 /// 用 DC 自带的库存画刷 / 画笔（DC_BRUSH / DC_PEN）画圆角矩形：Set*Color 改色即可，
@@ -276,8 +246,8 @@ fn fill_round(hdc: HDC, r: RECT, radius: i32, fill: [u8; 3], border: Option<[u8;
         let pen = GetStockObject(DC_PEN);
         let ob = SelectObject(hdc, brush);
         let op = SelectObject(hdc, pen);
-        let _ = SetDCBrushColor(hdc, rgb(fill));
-        let _ = SetDCPenColor(hdc, rgb(border.unwrap_or(fill)));
+        let _ = SetDCBrushColor(hdc, colorref(fill));
+        let _ = SetDCPenColor(hdc, colorref(border.unwrap_or(fill)));
         let d = (radius.max(0) * 2).max(1);
         let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, d, d);
         SelectObject(hdc, ob);
@@ -291,8 +261,8 @@ fn fill_circle(hdc: HDC, cx: i32, cy: i32, radius: i32, fill: [u8; 3], border: O
         let pen = GetStockObject(DC_PEN);
         let ob = SelectObject(hdc, brush);
         let op = SelectObject(hdc, pen);
-        let _ = SetDCBrushColor(hdc, rgb(fill));
-        let _ = SetDCPenColor(hdc, rgb(border.unwrap_or(fill)));
+        let _ = SetDCBrushColor(hdc, colorref(fill));
+        let _ = SetDCPenColor(hdc, colorref(border.unwrap_or(fill)));
         let _ = Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius);
         SelectObject(hdc, ob);
         SelectObject(hdc, op);
@@ -331,7 +301,7 @@ fn text(hdc: HDC, s: &str, r: RECT, px: i32, bold: bool, color: [u8; 3], f: DRAW
         let mut rc = r;
         let fo = SelectObject(hdc, HGDIOBJ(font(px, bold).0));
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, rgb(color));
+        SetTextColor(hdc, colorref(color));
         let n = DrawTextW(hdc, w, &mut rc, f);
         SelectObject(hdc, fo);
         n

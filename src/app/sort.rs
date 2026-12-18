@@ -237,7 +237,7 @@ impl App {
 
     /// 按 `f.sort_mode` 重排该围栏的 icons（None 不改动）。返回顺序是否变化。
     pub fn resort_fence(&mut self, id: u32) -> bool {
-        let Some(mode) = self.cfg.fences.iter().find(|f| f.id == id).map(|f| f.sort_mode) else {
+        let Some(mode) = self.fence(id).map(|f| f.sort_mode) else {
             return false;
         };
         if mode == SortMode::None {
@@ -253,7 +253,7 @@ impl App {
 
     /// 设置排序方式并立即重排（调用方负责保存 + refresh）。返回顺序是否变化。
     pub fn set_sort_mode(&mut self, id: u32, mode: SortMode) -> bool {
-        let Some(f) = self.cfg.fences.iter_mut().find(|f| f.id == id) else {
+        let Some(f) = self.fence_mut(id) else {
             return false;
         };
         f.sort_mode = mode;

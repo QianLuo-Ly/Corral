@@ -1,19 +1,5 @@
-use super::*;
+use crate::platform::*;
 // ---------------------------------------------------------------- 标题重命名（蓝底选中文字的行内编辑框）
-
-fn colorref(rgb: [u8; 3]) -> COLORREF {
-    COLORREF((rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16))
-}
-
-fn cached_brush(slot: &AtomicIsize, rgb: [u8; 3]) -> HBRUSH {
-    let v = slot.load(Ordering::Relaxed);
-    if v != 0 {
-        return HBRUSH(v as *mut c_void);
-    }
-    let b = unsafe { CreateSolidBrush(colorref(rgb)) };
-    slot.store(b.0 as isize, Ordering::Relaxed);
-    b
-}
 
 /// 命名框底色（深色面板）
 fn rename_brush() -> HBRUSH {
@@ -28,9 +14,7 @@ fn rename_edit_brush() -> HBRUSH {
 }
 
 pub(crate) fn rename_host_class() -> PCWSTR {
-    static NAME: OnceLock<Vec<u16>> = OnceLock::new();
-    let v = NAME.get_or_init(|| RENAME_HOST_CLASS.encode_utf16().chain(std::iter::once(0)).collect());
-    PCWSTR(v.as_ptr())
+    PCWSTR(static_wide(RENAME_HOST_CLASS).as_ptr())
 }
 
 pub(crate) unsafe extern "system" fn rename_host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -194,26 +178,8 @@ unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 /// 命名输入框字体：标题命名与最终绘制标题保持一致（微软雅黑粗体 15px）；
 /// 规则编辑用同字族常规 14px
 unsafe fn create_rename_font(kind: u32) -> HFONT {
-    unsafe {
-        let face = to_wide("Microsoft YaHei");
-        let (height, weight) = if kind == 1 { (-14, 400) } else { (-15, 700) };
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            PCWSTR(face.as_ptr()),
-        )
-    }
+    let (px, weight) = if kind == 1 { (14, 400) } else { (15, 700) };
+    unsafe { create_font("Microsoft YaHei", px, weight) }
 }
 
 /// 用字体量一行文本在 GDI 里的真实行高（EDIT 单行文本按行高顶部对齐绘制，需靠它精确垂直居中）

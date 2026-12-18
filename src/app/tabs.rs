@@ -116,8 +116,8 @@ pub fn normalize_groups(fences: &mut [FenceConfig]) -> bool {
 
 // ---------------------------------------------------------------- 纯函数：合并判定 / 合并 / 拆组
 
-/// 两矩形交叠面积（无交叠为 0）
-pub fn overlap_area(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
+/// 两矩形交叠面积（入参为 `(x, y, w, h)`，无交叠为 0）
+pub fn overlap_area_xywh(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
     let iw = (a.0 + a.2).min(b.0 + b.2) - a.0.max(b.0);
     let ih = (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1);
     if iw > 0 && ih > 0 { iw as i64 * ih as i64 } else { 0 }
@@ -147,7 +147,7 @@ pub fn pick_merge_target(
         if !eligible(f) {
             continue;
         }
-        let inter = overlap_area(src_rect, (f.x, f.y, f.w, f.h));
+        let inter = overlap_area_xywh(src_rect, (f.x, f.y, f.w, f.h));
         let area = (f.w as i64).max(0) * (f.h as i64).max(0);
         let min_area = src_area.min(area).max(1);
         let inside = pt.0 >= f.x
@@ -561,7 +561,6 @@ impl App {
 mod tests {
     use super::*;
     use crate::config::{Config, PageConfig};
-    use std::path::PathBuf;
 
     fn fence(id: u32, x: i32, y: i32, w: i32, h: i32, n: usize) -> FenceConfig {
         FenceConfig {
@@ -576,34 +575,8 @@ mod tests {
         }
     }
 
-    /// 每个测试 App 用独立临时配置路径：save 能成功落盘，不会触发 log_error 干扰日志自检用例
-    fn tmp_cfg_path() -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("corral-tabs-test-{}-{n}.json", std::process::id()))
-    }
-
     fn app_with(fences: Vec<FenceConfig>) -> App {
-        let mut cfg = Config::default();
-        // 不在 App::new 里跑启动防重叠校正：直接装入测试给定的（可能故意重叠的）标签组几何
-        cfg.fences = Vec::new();
-        let mut app = App::new(cfg, tmp_cfg_path(), None, None);
-        app.cfg.fences = fences;
-        app.monitors = vec![crate::platform::MonitorInfo {
-            rect: (0, 0, 1920, 1080),
-            work: (0, 0, 1920, 1080),
-            primary: true,
-            dpi: 96,
-        }];
-        app.screen = (1920, 1080);
-        app.work_area = (0, 0, 1920, 1080);
-        app.cell_w = 75;
-        app.cell_h = 103;
-        app.fence_cell_w = 91;
-        app.fence_cell_h = 91;
-        crate::config::set_edge_tops(vec![0]);
-        app
+        crate::app::test_util::app_with_env(fences, true)
     }
 
     fn grouped_app() -> App {

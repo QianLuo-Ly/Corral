@@ -2,7 +2,7 @@
 //! 数据管理（合并 / 拆组 / 激活成员记录 / 几何联动）在 `app::tabs` 里；这里负责收尾交互、
 //! 刷新成员窗口与面板、重算图标裁剪并让图标落位。
 
-use super::*;
+use crate::platform::*;
 
 /// 低层鼠标钩子内点击标签后投递切换消息（绝不在钩子里同步渲染面板）：
 /// 消息发到成员围栏自己的窗口，由主线程消息循环执行完整 `switch_tab` 流程。
@@ -34,7 +34,7 @@ pub(crate) fn post_tab_switch(group_id: u32, member_id: u32) {
 pub(crate) unsafe fn switch_tab(group_id: u32, member_id: u32) -> bool {
     unsafe {
         // ---- 1. 交互状态收尾（这些调用内部会借 App，必须先于下面的可变借用） ----
-        super::rename::finish_rename(true);
+        rename::finish_rename(true);
         hide_drop_highlight();
         hide_selection_overlay();
         PENDING_MENU.store(0, Ordering::Relaxed);

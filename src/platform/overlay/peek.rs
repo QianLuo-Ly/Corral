@@ -10,7 +10,7 @@
 //! 投递 `WM_APP_PEEK_SYNC`，由主线程 [`sync_from_cursor`] 重新取光标并执行显示切换
 //! （绝不在钩子内同步渲染面板）；状态未变不投递、不重绘。
 
-use super::*;
+use crate::platform::*;
 use std::sync::atomic::AtomicBool;
 
 /// 顶部感应条高度：光标 y 在该显示器顶边 `top..=top+4px` 内触发预览

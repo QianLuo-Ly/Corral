@@ -1,4 +1,4 @@
-use super::*;
+use crate::platform::*;
 pub(crate) fn selection_class() -> PCWSTR {
     static NAME: OnceLock<Vec<u16>> = OnceLock::new();
     let v = NAME.get_or_init(|| SELECT_CLASS.encode_utf16().chain(std::iter::once(0)).collect());
@@ -215,7 +215,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             WM_APP_PEEK_SYNC => {
                 // Peek 浮空预览：低层鼠标钩子只投递，主线程按当前光标判定并应用显示切换
-                super::peek::sync_from_cursor();
+                peek::sync_from_cursor();
                 return LRESULT(0);
             }
             WM_APP_CREATE_FENCE => {

@@ -90,10 +90,6 @@ fn rgb(c: [u8; 3]) -> COLORREF {
     COLORREF(c[0] as u32 | ((c[1] as u32) << 8) | ((c[2] as u32) << 16))
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn text(hdc: HDC, s: &str, r: RECT, px: i32, bold: bool, color: [u8; 3], f: DRAW_TEXT_FORMAT) -> i32 {
     unsafe {
         let mut w: Vec<u16> = s.encode_utf16().collect();
@@ -130,7 +126,7 @@ fn font(px: i32, bold: bool) -> HFONT {
     if let Some((_, h)) = g.iter().find(|(k, _)| *k == (px, bold)) {
         return HFONT(*h as *mut core::ffi::c_void);
     }
-    let face = to_wide("Microsoft YaHei UI");
+    let face = ops::wide_str("Microsoft YaHei UI");
     let h = unsafe {
         CreateFontW(
             -px.max(8),
@@ -685,7 +681,7 @@ unsafe extern "system" fn proc_win(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 );
                 if mode == Mode::Install {
                     let hinst = HINSTANCE(GetModuleHandleW(None).map(|h| h.0).unwrap_or_default());
-                    let face = to_wide("Microsoft YaHei UI");
+                    let face = ops::wide_str("Microsoft YaHei UI");
                     let f = CreateFontW(
                         -st.s(14),
                         0,
@@ -703,7 +699,7 @@ unsafe extern "system" fn proc_win(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         PCWSTR(face.as_ptr()),
                     );
                     st.edit_font = f.0 as isize;
-                    let initial = to_wide(&st.opts.dir.display().to_string());
+                    let initial = ops::wide_str(&st.opts.dir.display().to_string());
                     let edit = CreateWindowExW(
                         WINDOW_EX_STYLE(0),
                         w!("EDIT"),
@@ -918,7 +914,7 @@ pub fn run(mode: Mode, opts: InstallOpts, purge: bool) {
     unsafe {
         let Ok(hm) = GetModuleHandleW(None) else { return };
         let hinst = HINSTANCE(hm.0);
-        let class = to_wide(CLASS_NAME);
+        let class = ops::wide_str(CLASS_NAME);
         // 标题栏 / 任务栏图标：用 exe 内嵌图标（资源 ID 1）
         let app_icon = LoadIconW(Some(hinst), PCWSTR(1 as *const u16)).unwrap_or_default();
         let wc = WNDCLASSEXW {
@@ -954,7 +950,7 @@ pub fn run(mode: Mode, opts: InstallOpts, purge: bool) {
             Mode::Install => format!("Corral 安装程序 v{}", ops::VERSION),
             Mode::Uninstall => "卸载 Corral".to_string(),
         };
-        let title = to_wide(&title_str);
+        let title = ops::wide_str(&title_str);
         let params = Box::into_raw(Box::new(RunParams { mode, opts, purge, scale }));
         match CreateWindowExW(
             WINDOW_EX_STYLE(0),

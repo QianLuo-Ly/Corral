@@ -41,6 +41,19 @@ pub const ICON_PARK_OFFSET: (i32, i32) = (2, 2);
 /// 移动围栏时与其他围栏对齐的间距 / 吸附阈值（对标 Fences Layout & Snapping）
 pub const SNAP_GAP: i32 = 8;
 pub const SNAP_THRESH: i32 = 10;
+/// 三次缓出（ease-out-cubic）：起步快、收尾柔（0..=1 输入，越界自动夹紧）
+pub fn ease_out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// 二维点按缓动系数 `e` 从 `from` 线性插值到 `to`（四舍五入到整数像素）
+fn lerp_pt(from: (i32, i32), to: (i32, i32), e: f64) -> (i32, i32) {
+    let x = from.0 as f64 + (to.0 - from.0) as f64 * e;
+    let y = from.1 as f64 + (to.1 - from.1) as f64 * e;
+    (x.round() as i32, y.round() as i32)
+}
+
 /// 拖放结束后图标从旧位置平滑滑到目标格子的补间（屏幕坐标）。
 /// 拖动/缩放围栏的换行补间只覆盖围栏内部局部坐标；拖入/拖出/跨围栏移动涉及
 /// 桌面任意位置的自由图标与围栏归属变化，用屏幕坐标统一补间，由 pins 逐帧画出来。
@@ -55,11 +68,8 @@ pub struct SlideItem {
 pub const SLIDE_MS: u64 = 180;
 impl SlideItem {
     pub fn current(&self, now: Instant) -> (i32, i32) {
-        let t = (now.saturating_duration_since(self.start).as_millis() as f64 / SLIDE_MS as f64).clamp(0.0, 1.0);
-        let e = 1.0 - (1.0 - t).powi(3);
-        let x = self.from.0 as f64 + (self.to.0 - self.from.0) as f64 * e;
-        let y = self.from.1 as f64 + (self.to.1 - self.from.1) as f64 * e;
-        (x.round() as i32, y.round() as i32)
+        let t = now.saturating_duration_since(self.start).as_millis() as f64 / SLIDE_MS as f64;
+        lerp_pt(self.from, self.to, ease_out_cubic(t))
     }
     pub fn done(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.start).as_millis() >= SLIDE_MS as u128
@@ -193,11 +203,8 @@ pub const REFLOW_MS: u64 = 180;
 impl ReflowItem {
     /// 当前补间位置（围栏局部坐标，ease-out-cubic）
     pub fn current_local(&self, now: Instant) -> (i32, i32) {
-        let t = (now.saturating_duration_since(self.start).as_millis() as f64 / REFLOW_MS as f64).clamp(0.0, 1.0);
-        let e = 1.0 - (1.0 - t).powi(3);
-        let x = self.from.0 as f64 + (self.to.0 - self.from.0) as f64 * e;
-        let y = self.from.1 as f64 + (self.to.1 - self.from.1) as f64 * e;
-        (x.round() as i32, y.round() as i32)
+        let t = now.saturating_duration_since(self.start).as_millis() as f64 / REFLOW_MS as f64;
+        lerp_pt(self.from, self.to, ease_out_cubic(t))
     }
     pub fn done(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.start).as_millis() >= REFLOW_MS as u128
@@ -481,4 +488,47 @@ fn normalize_fences(
 /// 供 platform 层使用：窗口位置（屏幕坐标）= 围栏内容位置 - 阴影留白
 pub fn window_origin(f: &FenceConfig) -> (i32, i32) {
     (f.x - SHADOW_PAD, f.y - SHADOW_PAD)
+}
+
+/// 测试共用夹具：注入固定单屏环境，避免依赖真机分辨率 / 多屏拓扑 / 桌面。
+#[cfg(test)]
+pub(crate) mod test_util {
+    use super::*;
+    use crate::platform::MonitorInfo;
+    use std::path::PathBuf;
+
+    /// 测试用单屏 1920x1080（工作区同尺寸，无任务栏）
+    pub(crate) fn mono_monitor() -> MonitorInfo {
+        MonitorInfo { rect: (0, 0, 1920, 1080), work: (0, 0, 1920, 1080), primary: true, dpi: 96 }
+    }
+
+    /// 每个测试 App 用独立的临时配置路径：save 能成功落盘，不会触发 log_error 去初始化全局日志目录
+    pub(crate) fn tmp_cfg_path(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("corral-{tag}-test-{}-{n}.json", std::process::id()))
+    }
+
+    /// 标准测试 App：固定单屏 / 格子步进 / 贴顶边数据。
+    /// `skip_startup_normalize` 为 true 时先以空列表构造 App，再直接装入 `fences`（跳过启动防重叠校正）。
+    pub(crate) fn app_with_env(fences: Vec<FenceConfig>, skip_startup_normalize: bool) -> App {
+        let mut cfg = Config::default();
+        if !skip_startup_normalize {
+            cfg.fences = fences.clone();
+        }
+        let mut app = App::new(cfg, tmp_cfg_path("app"), None, None);
+        if skip_startup_normalize {
+            app.cfg.fences = fences;
+        }
+        app.monitors = vec![mono_monitor()];
+        app.screen = (1920, 1080);
+        app.work_area = (0, 0, 1920, 1080);
+        app.cell_w = 75;
+        app.cell_h = 103;
+        app.fence_cell_w = 91;
+        app.fence_cell_h = 91;
+        crate::config::set_edge_tops(vec![0]);
+        app
+    }
 }

@@ -34,18 +34,7 @@ unsafe fn present(hwnd: HWND, f: &FenceConfig, frame: &paint::Frame) -> Result<(
             return Err(anyhow!("GetDC 失败"));
         }
         let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: frame.w as i32,
-                biHeight: -(frame.h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let bmi = bmi_32bpp(frame.w as i32, frame.h as i32);
         let mut bits: *mut c_void = std::ptr::null_mut();
         let bmp = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
         let old = SelectObject(mem_dc, HGDIOBJ(bmp.0));
@@ -53,26 +42,7 @@ unsafe fn present(hwnd: HWND, f: &FenceConfig, frame: &paint::Frame) -> Result<(
 
         let (ox, oy) = app::window_origin(f);
         let ho = app::app().borrow().host_origin;
-        let dst = POINT { x: ox - ho.0, y: oy - ho.1 };
-        let size = SIZE { cx: frame.w as i32, cy: frame.h as i32 };
-        let src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let res = UpdateLayeredWindow(
-            hwnd,
-            Some(screen_dc),
-            Some(&dst),
-            Some(&size),
-            Some(mem_dc),
-            Some(&src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
+        let res = present_layered(hwnd, mem_dc, ox - ho.0, oy - ho.1, frame.w as i32, frame.h as i32);
 
         SelectObject(mem_dc, old);
         let _ = DeleteObject(HGDIOBJ(bmp.0));

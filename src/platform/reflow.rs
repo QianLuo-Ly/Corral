@@ -8,30 +8,11 @@ use super::*;
 static REFLOW_TIMER_ON: AtomicBool = AtomicBool::new(false);
 
 pub(crate) unsafe fn ensure_reflow_timer() {
-    if REFLOW_TIMER_ON.load(Ordering::Relaxed) {
-        return;
-    }
-    let tray = TRAY_HWND.load(Ordering::Relaxed);
-    if tray == 0 {
-        return;
-    }
-    unsafe {
-        if SetTimer(Some(hwnd_from(tray)), TIMER_REFLOW, 16, None) != 0 {
-            REFLOW_TIMER_ON.store(true, Ordering::Relaxed);
-        }
-    }
+    unsafe { ensure_tray_timer(&REFLOW_TIMER_ON, TIMER_REFLOW, 16) };
 }
 
 pub(crate) unsafe fn kill_reflow_timer() {
-    if !REFLOW_TIMER_ON.swap(false, Ordering::AcqRel) {
-        return;
-    }
-    let tray = TRAY_HWND.load(Ordering::Relaxed);
-    if tray != 0 {
-        unsafe {
-            let _ = KillTimer(Some(hwnd_from(tray)), TIMER_REFLOW);
-        }
-    }
+    unsafe { kill_tray_timer(&REFLOW_TIMER_ON, TIMER_REFLOW) };
 }
 
 pub(crate) unsafe fn tick_reflow_anims() {

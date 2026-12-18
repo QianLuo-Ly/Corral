@@ -390,7 +390,7 @@ impl App {
                 // 宽度变化 / 贴顶切换导致布局变化时才克隆图标名跑换行规划；
                 // 拖动热路径（纯移动围栏）局部坐标完全没变，直接沿用
                 let new_locals: Vec<(String, (i32, i32))> = {
-                    let Some(f) = self.fence(id) else { return };
+                    let Some(f) = self.cfg.fences.iter().find(|f| f.id == id) else { return };
                     f.icons.iter().cloned().zip(locals.iter().copied()).collect()
                 };
                 self.plan_reflow(id, &new_locals, Instant::now())

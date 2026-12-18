@@ -8,8 +8,7 @@
 //!   主标题 + 说明正文 + 「不再提示」复选框 + 「知道了」按钮；勾选后写
 //!   `settings.quick_hide_hint_done = true` 并落盘，下次不再提示。
 
-use super::*;
-use windows::Win32::Graphics::Gdi::{GetDeviceCaps, LOGPIXELSX};
+use crate::platform::*;
 
 // ---------------------------------------------------------------- 纯决策逻辑
 
@@ -54,33 +53,12 @@ static HINT_READY: AtomicBool = AtomicBool::new(false);
 static HINT_FONTS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 fn hint_class() -> PCWSTR {
-    static NAME: OnceLock<Vec<u16>> = OnceLock::new();
-    let v = NAME.get_or_init(|| QUICK_HIDE_HINT_CLASS.encode_utf16().chain(std::iter::once(0)).collect());
-    PCWSTR(v.as_ptr())
+    PCWSTR(static_wide(QUICK_HIDE_HINT_CLASS).as_ptr())
 }
 
 fn hint_brush() -> HBRUSH {
     static BRUSH: AtomicIsize = AtomicIsize::new(0);
-    let v = BRUSH.load(Ordering::Relaxed);
-    if v != 0 {
-        return HBRUSH(v as *mut c_void);
-    }
-    let b = unsafe { CreateSolidBrush(COLORREF(0x00FF_FFFF)) };
-    BRUSH.store(b.0 as isize, Ordering::Relaxed);
-    b
-}
-
-/// 系统 DPI 缩放系数（96 DPI = 1.0），与设置窗口保持同一套换算
-fn hint_scale() -> f64 {
-    unsafe {
-        let dc = GetDC(None);
-        if dc.0.is_null() {
-            return 1.0;
-        }
-        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSX);
-        ReleaseDC(None, dc);
-        if dpi > 0 { (dpi as f64 / 96.0).clamp(0.75, 3.0) } else { 1.0 }
-    }
+    cached_brush(&BRUSH, [255, 255, 255])
 }
 
 unsafe fn add_child(
@@ -252,7 +230,7 @@ pub(crate) unsafe fn show_quick_hide_hint() {
             }
             CLASS_REGISTERED.store(true, Ordering::Relaxed);
         }
-        let s = hint_scale();
+        let s = dpi_scale(3.0);
         let sc = |v: i32| -> i32 { (v as f64 * s).round() as i32 };
         let cw = sc(430);
         let ch = sc(172);
@@ -292,25 +270,8 @@ pub(crate) unsafe fn show_quick_hide_hint() {
         };
         HINT_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
-        let face = to_wide("Microsoft YaHei");
         let mk_font = |px: i32, weight: i32| -> isize {
-            CreateFontW(
-                -sc(px),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                PCWSTR(face.as_ptr()),
-            )
-            .0 as isize
+            create_font("Microsoft YaHei", sc(px), weight).0 as isize
         };
         let f_title = mk_font(19, 700);
         let f_body = mk_font(14, 400);

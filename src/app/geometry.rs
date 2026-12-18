@@ -104,12 +104,9 @@ impl App {
         ((f.w - 2 * CELL_PAD_X) / cw.max(1)).max(1)
     }
 
-    /// 图标在桌面上实际绘制的可视宽度。
-    /// Explorer 的项步进 `cell_w`（本机 100% 缩放 76px）包含项之间的间隙，图标+标签的
-    /// 内容盒只有 60px（视觉中心相对项左上角偏移 30px），76px 里多了 16px 间距边。
-    /// 按 `cell_w` 居中会让每列多出的 15px 余量又偏向右侧；按可视宽度等比换算（随 DPI 缩放）。
+    /// 图标在桌面上实际绘制的可视宽度（与 `appearance::icon_visual_w` 同一套换算）
     fn icon_visual_w(&self) -> i32 {
-        (((self.cell_w.max(1) as f32) * (60.0 / 76.0)).round() as i32).max(1)
+        super::appearance::icon_visual_w(self.cell_w)
     }
 
     /// 图标网格的左边缘（第一颗图标的项左上角，也即其可视盒左边缘）：
@@ -231,6 +228,66 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// 屏幕点是否落在某个**可见**桌面图标的实际内容盒内（比整格小一圈）。
+    /// 专供右键判定：图标格子里的透明边距不算图标（否则交给 Explorer 会弹成系统桌面菜单），
+    /// 由调用方按围栏空白区弹围栏菜单。归属 / 隐藏 / 滚动裁剪规则与 `icon_hit_cached` 一致。
+    pub fn icon_tight_hit(&self, px: i32, py: i32) -> bool {
+        if self.quick_hide_covering() {
+            return false;
+        }
+        let free_w = self.cell_w.max(1);
+        let free_h = self.cell_h.max(1);
+        let probe_w = free_w.max(self.fence_cell_w.max(1).saturating_mul(2));
+        let probe_h = free_h.max(self.fence_cell_h.max(1).saturating_mul(2));
+        for (name, x, y) in &self.icon_screen {
+            if px < *x || px >= *x + probe_w || py < *y || py >= *y + probe_h {
+                continue;
+            }
+            let owner = self.cfg.fences.iter().find(|f| f.icons.iter().any(|n| n == name));
+            let (cw, ch) = match owner {
+                Some(f) => self.cell_for(f),
+                None => (free_w, free_h),
+            };
+            let (cw, ch) = (cw.max(1), ch.max(1));
+            // 图标实际绘制内容盒（水平约 60/76 格宽，上下留出格子内边距）
+            let mx = (cw / 10).max(2);
+            let mt = (ch / 14).max(2);
+            let mb = (ch / 10).max(2);
+            if px < *x + mx || px >= *x + cw - mx || py < *y + mt || py >= *y + ch - mb {
+                continue;
+            }
+            if let Some(f) = owner {
+                if self.fence_page_hidden(f) || self.fence_tab_hidden(f) {
+                    continue;
+                }
+                if self.icon_scroll_hidden(f, name) {
+                    continue;
+                }
+                if let Some((hx, hy, hw, hh)) = self.icon_hidden_rect(f) {
+                    if px >= hx && px < hx + hw && py >= hy && py < hy + hh {
+                        continue;
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 屏幕点命中的可见围栏 id（只看可见外框，不管是否落在标题栏 / 图标格 / 空白）。
+    /// 右键专用：围栏内图标格边距等被 `hit_test` 放行的区域仍归属该围栏。
+    pub fn visible_fence_at(&self, px: i32, py: i32) -> Option<u32> {
+        for f in self.cfg.fences.iter().rev() {
+            if self.fence_quick_hidden(f) || self.fence_page_hidden(f) || self.fence_tab_hidden(f) {
+                continue;
+            }
+            if self.point_in_fence_visible(f, px, py) {
+                return Some(f.id);
+            }
+        }
+        None
     }
 
     /// 围栏里每个已归属图标格子的屏幕左上角。
@@ -891,22 +948,12 @@ mod tests {
         }
     }
 
-    /// 测试用单屏 1920x1080（工作区同尺寸，无任务栏），注入到 App 里避免依赖真机分辨率
-    fn mono_monitor() -> MonitorInfo {
-        MonitorInfo {
-            rect: (0, 0, 1920, 1080),
-            work: (0, 0, 1920, 1080),
-            primary: true,
-            dpi: 96,
-        }
-    }
-
     fn app_with(fences: Vec<FenceConfig>) -> App {
         let mut cfg = Config::default();
         cfg.fences = fences;
         let mut app = App::new(cfg, PathBuf::new(), None, None);
         // 测试进程无桌面：注入假的单屏显示器与固定工作区，避免依赖真机分辨率 / 多屏拓扑
-        app.monitors = vec![mono_monitor()];
+        app.monitors = vec![crate::app::test_util::mono_monitor()];
         app.screen = (1920, 1080);
         app.work_area = (0, 0, 1920, 1080);
         crate::config::set_edge_tops(vec![0]);
@@ -1635,5 +1682,38 @@ mod tests {
         let f = app.fence(1).unwrap().clone();
         let scrolled = crate::app::appearance::tint_plate_rects(&f, 91, 91, vw);
         assert_eq!(scrolled, all);
+    }
+
+    /// 右键分层：图标格内实际内容盒算图标（放行 Explorer 原生图标菜单），
+    /// 格子透明边距算围栏空白（弹围栏菜单），不能漏给系统桌面菜单；隐藏围栏不命中
+    #[test]
+    fn right_click_layers_icon_tight_box_vs_fence_blank_area() {
+        let mut app = app_with(vec![fence(1, 100, 100, 324, 300, 1)]);
+        let f = app.fence(1).unwrap().clone();
+        let (ix, iy) = app.icon_cell_positions(&f)[0];
+        let (cw, ch) = app.cell_for(&f);
+        app.icon_screen = vec![("i0".to_string(), ix, iy)];
+        app.rebuild_icon_screen_index();
+        // 内容盒中心：hit_test 放行给图标（None），但紧命中为 true → Explorer 原生图标菜单
+        let center = (ix + cw / 2, iy + ch / 2);
+        assert_eq!(app.hit_test(center), None);
+        assert!(app.icon_tight_hit(center.0, center.1));
+        // 格子的透明边距：hit_test 仍放行，但不算图标 → 归属围栏（弹围栏菜单）
+        let edge = (ix + cw - 1, iy + ch / 2);
+        assert_eq!(app.hit_test(edge), None);
+        assert!(!app.icon_tight_hit(edge.0, edge.1));
+        assert_eq!(app.visible_fence_at(edge.0, edge.1), Some(1));
+        // 围栏外空白：既不是图标也不是围栏
+        assert!(!app.icon_tight_hit(900, 900));
+        assert_eq!(app.visible_fence_at(900, 900), None);
+        // 速隐遮盖：围栏与所有图标都不参与右键判定
+        app.icons_hidden = true;
+        assert!(!app.icon_tight_hit(center.0, center.1));
+        assert_eq!(app.visible_fence_at(edge.0, edge.1), None);
+        app.icons_hidden = false;
+        // 非当前页：围栏与归属图标都不命中
+        app.cfg.active_page = 2;
+        assert!(!app.icon_tight_hit(center.0, center.1));
+        assert_eq!(app.visible_fence_at(edge.0, edge.1), None);
     }
 }

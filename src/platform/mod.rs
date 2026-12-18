@@ -45,11 +45,11 @@ use windows::core::{PCWSTR, w};
 
 
 // ---- 跨职能共享接口（显式 re-export，避免兄弟模块互相私用） ----
-pub(crate) use draft::{
+pub(crate) use overlay::draft::{
     build_draft_snap, hide_selection_overlay, post_refresh_for_drag, preview_count,
     select_proc, snapped_draft, update_selection_overlay,
 };
-pub(crate) use rename::{rename_host_class, rename_host_proc, show_rename};
+pub(crate) use overlay::rename::{rename_host_class, rename_host_proc, show_rename};
 pub(crate) use render::{
     apply_fence_scroll, apply_quick_hide_display, bump_wall_epoch, clear_icon_clipping,
     create_fence_window, ensure_mounted_zorder, forget_fence, finish_fence_drag, refresh_by_id,
@@ -60,71 +60,76 @@ pub(crate) use rollup::{
     apply_rollup_hover, set_edge_cursor, set_move_cursor, tick_rollup_anims, update_rollup, ROLLUP_PIN,
 };
 pub(crate) use reflow::{ensure_reflow_timer, kill_reflow_timer, tick_reflow_anims};
-pub(crate) use hooks::{keyboard_hook, mouse_hook};
-pub(crate) use highlight::{hide_drop_highlight, update_drop_highlight};
-pub(crate) use quickhide::{close_quick_hide_hint, show_quick_hide_hint};
-pub(crate) use tray::{
+pub(crate) use shell::hooks::{keyboard_hook, mouse_hook};
+pub(crate) use overlay::highlight::{hide_drop_highlight, update_drop_highlight};
+pub(crate) use overlay::quickhide::{close_quick_hide_hint, show_quick_hide_hint};
+pub(crate) use shell::tray::{
     autostart_enabled, create_tray_window, exit_app, reattach_desktop, selection_class, set_autostart,
 };
-pub(crate) use menu::{exec_cmd, finish_pending_fence, show_create_menu, show_menu};
-pub(crate) use pages::switch_active_page;
-pub(crate) use tabs::{post_tab_switch, switch_tab};
+pub(crate) use shell::menu::{exec_cmd, finish_pending_fence, show_create_menu, show_menu};
+pub(crate) use shell::pages::switch_active_page;
+pub(crate) use shell::tabs::{post_tab_switch, switch_tab};
 /// Folder Portals 对外接口（菜单 / 其他模块接线用）
 #[allow(unused_imports)]
-pub(crate) use portal::{
+pub(crate) use overlay::portal::{
     bind_dialog, ensure_started, has_portal, portal_context_menu, portal_path, sync_portals, unbind,
 };
 pub(crate) use settings::{
     close_settings_window, open_settings, request_open_settings, set_open_settings_on_start,
     take_open_settings_on_start,
 };
-pub mod monitors;
-pub use monitors::{
+pub use shell::monitors::{
     MonitorInfo, is_monitor_top, is_top_edge, monitor_at, monitor_for_rect, monitors, refresh_monitors,
     snap_top_edge, virtual_screen, virtual_screen_of, work_for_rect,
 };
 
 /// 启动主消息循环：先确保 Folder Portal 宿主窗口与定时器就绪（幂等，无门户时只是空闲巡检）
 pub fn run() -> Result<()> {
-    portal::ensure_started();
-    window::run()
+    overlay::portal::ensure_started();
+    shell::window::run()
 }
 
 // ---- 职能子模块 ----
-mod draft;
-mod highlight;
-mod hooks;
-mod menu;
-mod mouse;
-mod pages;
-mod peek;
-pub(crate) mod portal;
-pub(crate) mod quickhide;
-mod rename;
+mod gdi;
+mod overlay;
 mod render;
 mod reflow;
 mod rollup;
 mod settings;
+mod shell;
 mod state;
-mod tabs;
-mod tray;
-mod window;
+
+// 子模块路径别名：外部仍按 `platform::portal` / `platform::quickhide` / `platform::peek` / `platform::rename` 访问
+pub(crate) use overlay::{peek, quickhide, rename};
 
 // 共享状态（消息 id / 定时器 / 输入快照结构）统一从 state 导出给各子模块
 pub(crate) use state::*;
-pub(crate) use mouse::{
+// GDI 公共工具（颜色 / DIB / 分层贴图 / 字体 / 画刷 / DPI 缩放）统一从 gdi 导出给各子模块
+pub(crate) use gdi::*;
+/// 转成以 0 结尾的 UTF-16：直接复用与 Dock 共用的协议层实现
+pub(crate) use corral_dock_protocol::wide as to_wide;
+pub(crate) use shell::mouse::{
     DRAG_THRESHOLD, apply_drag_step, handle_window_mouse, mouse_down_on_fence, mouse_up_title_click,
     title_mark_moved,
 };
 
-fn class_name() -> PCWSTR {
-    static NAME: OnceLock<Vec<u16>> = OnceLock::new();
-    let v = NAME.get_or_init(|| CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect());
-    PCWSTR(v.as_ptr())
+/// 静态字符串（类名 / 窗口名等）转常驻 UTF-16，同一字符串只分配一次（进程生命周期内有效）
+pub(crate) fn static_wide(s: &'static str) -> &'static [u16] {
+    static CACHE: Mutex<Vec<(&'static str, &'static [u16])>> = Mutex::new(Vec::new());
+    let mut c = match CACHE.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if let Some((_, w)) = c.iter().find(|(k, _)| *k == s) {
+        return w;
+    }
+    let w: &'static [u16] = Box::leak(corral_dock_protocol::wide(s).into_boxed_slice());
+    c.push((s, w));
+    w
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+fn class_name() -> PCWSTR {
+    PCWSTR(static_wide(CLASS_NAME).as_ptr())
 }
 
 fn hwnd_from(v: isize) -> HWND {
@@ -166,7 +171,7 @@ pub fn work_area() -> (i32, i32, i32, i32) {
 /// 只有实时枚举结果与缓存不同才继续；刷新 App.monitors 并把各围栏重新钳制到所在屏工作区，
 /// 再按需重建壁纸并刷新受影响围栏。返回是否真的发生了变化（幂等）。
 pub(crate) fn handle_display_change() -> bool {
-    let Some(fresh) = monitors::refresh_monitors_if_changed() else {
+    let Some(fresh) = shell::monitors::refresh_monitors_if_changed() else {
         return false;
     };
     let (changed_ids, wall_changed) = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
@@ -227,8 +232,9 @@ static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 /// 看门狗上一次看到的光标位置与变化时刻
 static WATCHDOG_STATE: Mutex<(i32, i32, u64)> = Mutex::new((i32::MIN, i32::MIN, 0));
 
-pub(crate) unsafe fn arm_cursor_timer() {
-    if CURSOR_TIMER_ON.load(Ordering::Relaxed) {
+/// 托盘窗口级按需定时器统一启停：`on` 为对应定时器的启停标志，重复调用幂等
+pub(crate) unsafe fn ensure_tray_timer(on: &AtomicBool, id: usize, ms: u32) {
+    if on.load(Ordering::Relaxed) {
         return;
     }
     let tray = TRAY_HWND.load(Ordering::Relaxed);
@@ -236,22 +242,30 @@ pub(crate) unsafe fn arm_cursor_timer() {
         return;
     }
     unsafe {
-        if SetTimer(Some(hwnd_from(tray)), TIMER_CURSOR, 15, None) != 0 {
-            CURSOR_TIMER_ON.store(true, Ordering::Relaxed);
+        if SetTimer(Some(hwnd_from(tray)), id, ms, None) != 0 {
+            on.store(true, Ordering::Relaxed);
         }
     }
 }
 
-pub(crate) unsafe fn kill_cursor_timer() {
-    if !CURSOR_TIMER_ON.swap(false, Ordering::AcqRel) {
+pub(crate) unsafe fn kill_tray_timer(on: &AtomicBool, id: usize) {
+    if !on.swap(false, Ordering::AcqRel) {
         return;
     }
     let tray = TRAY_HWND.load(Ordering::Relaxed);
     if tray != 0 {
         unsafe {
-            let _ = KillTimer(Some(hwnd_from(tray)), TIMER_CURSOR);
+            let _ = KillTimer(Some(hwnd_from(tray)), id);
         }
     }
+}
+
+pub(crate) unsafe fn arm_cursor_timer() {
+    unsafe { ensure_tray_timer(&CURSOR_TIMER_ON, TIMER_CURSOR, 15) };
+}
+
+pub(crate) unsafe fn kill_cursor_timer() {
+    unsafe { kill_tray_timer(&CURSOR_TIMER_ON, TIMER_CURSOR) };
 }
 
 /// 托盘窗口定时器：维持缩放边光标；状态清空后自动停表
@@ -272,30 +286,11 @@ pub(crate) unsafe fn tick_hover_cursor() {
 }
 
 pub(crate) unsafe fn ensure_rollup_timer() {
-    if ROLLUP_TIMER_ON.load(Ordering::Relaxed) {
-        return;
-    }
-    let tray = TRAY_HWND.load(Ordering::Relaxed);
-    if tray == 0 {
-        return;
-    }
-    unsafe {
-        if SetTimer(Some(hwnd_from(tray)), TIMER_ROLLUP, 16, None) != 0 {
-            ROLLUP_TIMER_ON.store(true, Ordering::Relaxed);
-        }
-    }
+    unsafe { ensure_tray_timer(&ROLLUP_TIMER_ON, TIMER_ROLLUP, 16) };
 }
 
 pub(crate) unsafe fn kill_rollup_timer() {
-    if !ROLLUP_TIMER_ON.swap(false, Ordering::AcqRel) {
-        return;
-    }
-    let tray = TRAY_HWND.load(Ordering::Relaxed);
-    if tray != 0 {
-        unsafe {
-            let _ = KillTimer(Some(hwnd_from(tray)), TIMER_ROLLUP);
-        }
-    }
+    unsafe { kill_tray_timer(&ROLLUP_TIMER_ON, TIMER_ROLLUP) };
 }
 
 /// 看门狗：清理钩子漏掉的残留按下态；光标在动但钩子 700ms 无事件 → 系统摘钩，立刻重装
@@ -512,7 +507,9 @@ fn desktop_blank(pt: (i32, i32)) -> bool {
         // 速隐遮盖（非 Peek 预览）时列表视图不可见，点到的是宿主/壁纸层
         return class_matches(h, &["Progman", "WorkerW"]);
     }
-    if !class_matches(h, &["SysListView32"]) {
+    // 不同 Windows 版本桌面上 WindowFromPoint 可能返回 ListView / DefView / Progman / WorkerW，
+    // 只认 SysListView32 会在 Win11 提升桌面上把桌面右键漏给系统菜单
+    if !class_matches(h, &["SysListView32", "SHELLDLL_DefView", "Progman", "WorkerW"]) {
         return false;
     }
     !hit

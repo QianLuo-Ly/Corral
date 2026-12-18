@@ -135,7 +135,7 @@ impl App {
             return false;
         }
         let group = {
-            let Some(f) = self.cfg.fences.iter_mut().find(|f| f.id == fence_id) else {
+            let Some(f) = self.fence_mut(fence_id) else {
                 return false;
             };
             if f.page == page {
@@ -189,7 +189,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn fence(id: u32, x: i32, y: i32, w: i32, h: i32, icons: &[&str], page: u32) -> FenceConfig {
         FenceConfig {
@@ -205,33 +204,8 @@ mod tests {
         }
     }
 
-    /// 每个测试 App 用独立的临时配置路径：save 能成功落盘，不会触发 log_error 去初始化全局日志目录
-    /// （那会让 log 模块的 panic 钩子自检用例受并行执行影响）
-    fn tmp_cfg_path() -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("corral-pages-test-{}-{n}.json", std::process::id()))
-    }
-
     fn app_with(fences: Vec<FenceConfig>) -> App {
-        let mut cfg = Config::default();
-        cfg.fences = fences;
-        let mut app = App::new(cfg, tmp_cfg_path(), None, None);
-        app.monitors = vec![crate::platform::MonitorInfo {
-            rect: (0, 0, 1920, 1080),
-            work: (0, 0, 1920, 1080),
-            primary: true,
-            dpi: 96,
-        }];
-        app.screen = (1920, 1080);
-        app.work_area = (0, 0, 1920, 1080);
-        app.cell_w = 75;
-        app.cell_h = 103;
-        app.fence_cell_w = 91;
-        app.fence_cell_h = 91;
-        crate::config::set_edge_tops(vec![0]);
-        app
+        crate::app::test_util::app_with_env(fences, false)
     }
 
     #[test]

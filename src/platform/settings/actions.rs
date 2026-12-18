@@ -337,7 +337,7 @@ pub(super) fn toggle_setting(_hwnd: HWND, st: &mut SettingsState, id: ToggleId) 
             };
             // 关闭 Peek 时立即收起正在显示的浮空预览（不等下一次鼠标移动自愈）
             if !now {
-                unsafe { super::super::peek::set_peek_showing(false) };
+                unsafe { crate::platform::peek::set_peek_showing(false) };
             }
         }
         ToggleId::Autostart => {
