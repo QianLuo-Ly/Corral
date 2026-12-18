@@ -97,8 +97,28 @@ pub fn regular() -> Option<&'static Font> {
     fonts().map(|f| &f.regular)
 }
 
+/// 字符串级宽度缓存：键 = (字体实例地址, px 位模式) -> (文本 -> 宽度)。
+/// 命中路径只锁一次、按 &str 查找、不分配；避免鼠标移动时 `hit_test` 反复对标题逐字锁 GLYPHS。
+type MeasureCache = HashMap<(usize, u32), HashMap<String, f32>>;
+static MEASURE_CACHE: OnceLock<Mutex<MeasureCache>> = OnceLock::new();
+
 /// 按字体度量估算一行文字宽度（用于给提示胶囊/输入框定宽）
 pub fn measure(text: &str, px: f32, font: &Font) -> f32 {
+    let key = (font as *const Font as usize, px.to_bits());
+    if let Some(cache) = MEASURE_CACHE.get()
+        && let Ok(mut m) = cache.lock()
+    {
+        if let Some(w) = m.get(&key).and_then(|inner| inner.get(text)) {
+            return *w;
+        }
+        let w: f32 = text.chars().map(|ch| glyph(font, ch, px).advance).sum();
+        let inner = m.entry(key).or_default();
+        if inner.len() >= 4096 {
+            inner.clear();
+        }
+        inner.insert(text.to_string(), w);
+        return w;
+    }
     text.chars().map(|ch| glyph(font, ch, px).advance).sum()
 }
 
@@ -182,4 +202,24 @@ pub fn draw_text_stride(
         cx += g.advance;
     }
     cx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measure_caches_and_matches_direct_sum() {
+        let Some(font) = regular() else { return };
+        let text = "Corral 围栏标题";
+        let px = 15.0;
+        let first = measure(text, px, font);
+        let second = measure(text, px, font);
+        assert_eq!(first, second);
+        let direct: f32 = text.chars().map(|ch| glyph(font, ch, px).advance).sum();
+        assert!((first - direct).abs() < 1e-6);
+        // 空串宽度为 0，且不同 px 不串缓存
+        assert_eq!(measure("", px, font), 0.0);
+        assert_ne!(measure("Corral", 15.0, font), measure("Corral", 30.0, font));
+    }
 }

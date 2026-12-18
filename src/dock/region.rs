@@ -61,8 +61,8 @@ pub(super) fn rect_diff(a: RECT, others: &[RECT]) -> Vec<RECT> {
     cur
 }
 
-/// 面板从 `old` 挪到 `new` 后，桌面图标列表里必须重绘的条带：两块的对称差（最多 4 条）。
-/// 让出来的部分要露出壁纸 / 抹掉旧图标，新盖住的部分里可能露出了图标。
+/// 面板从 `old` 挪到 `new` 后，旧面板不再覆盖、必须重绘以露出壁纸的条带（`old - new`，最多 4 条）。
+/// 新面板本身（`new`）由调用方另行加入脏区。
 pub fn xor_strips(old: RECT, new: RECT) -> Vec<RECT> {
     let mut v = Vec::new();
     // 左右两条（全高）
@@ -134,4 +134,115 @@ pub fn pins_bbox(pins: &[(i32, i32, i32)]) -> Option<RECT> {
         });
     }
     r
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn r(l: i32, t: i32, rt: i32, b: i32) -> RECT {
+        RECT { left: l, top: t, right: rt, bottom: b }
+    }
+
+    fn tup(v: &[RECT]) -> Vec<(i32, i32, i32, i32)> {
+        let mut out: Vec<_> = v.iter().map(|x| (x.left, x.top, x.right, x.bottom)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn rect_intersects_is_half_open() {
+        assert!(rect_intersects(&r(0, 0, 10, 10), &r(5, 5, 15, 15)));
+        assert!(!rect_intersects(&r(0, 0, 10, 10), &r(10, 0, 20, 10)));
+        assert!(!rect_intersects(&r(0, 0, 10, 10), &r(0, 10, 10, 20)));
+        assert!(!rect_intersects(&r(0, 0, 10, 10), &r(20, 20, 30, 30)));
+    }
+
+    #[test]
+    fn rect_union_bounds_both() {
+        let u = rect_union(r(0, 0, 10, 10), r(5, -2, 20, 4));
+        assert_eq!((u.left, u.top, u.right, u.bottom), (0, -2, 20, 10));
+    }
+
+    #[test]
+    fn rect_sub_disjoint_returns_input() {
+        let a = r(0, 0, 10, 10);
+        let out = rect_sub(a, r(20, 20, 30, 30));
+        assert_eq!(tup(&out), vec![(0, 0, 10, 10)]);
+    }
+
+    #[test]
+    fn rect_sub_center_carves_four_strips() {
+        // b 完整落在 a 内 → 上、下、左、右四块，互不重叠且并集恰好补齐 a 减 b 的面积
+        let a = r(0, 0, 100, 100);
+        let b = r(20, 30, 60, 70);
+        let out = rect_sub(a, b);
+        assert_eq!(
+            tup(&out),
+            vec![(0, 0, 100, 30), (0, 30, 20, 70), (0, 70, 100, 100), (60, 30, 100, 70)]
+        );
+        // 面积守恒
+        let area = |x: &RECT| (x.right - x.left) as i64 * (x.bottom - x.top) as i64;
+        let covered: i64 = out.iter().map(area).sum();
+        assert_eq!(covered, area(&a) - area(&b));
+    }
+
+    #[test]
+    fn rect_sub_partial_overlap_stays_inside_a() {
+        let a = r(0, 0, 10, 10);
+        for b in [r(-5, -5, 5, 5), r(5, 5, 15, 15), r(-5, 5, 5, 15), r(5, -5, 15, 5)] {
+            let out = rect_sub(a, b);
+            let area = |x: &RECT| (x.right - x.left) as i64 * (x.bottom - x.top) as i64;
+            let covered: i64 = out.iter().map(area).sum();
+            assert_eq!(covered, area(&a) - area(&r(b.left.max(0), b.top.max(0), b.right.min(10), b.bottom.min(10))));
+            for x in &out {
+                assert!(x.left >= a.left && x.top >= a.top && x.right <= a.right && x.bottom <= a.bottom);
+                assert!(x.right > x.left && x.bottom > x.top);
+            }
+        }
+    }
+
+    #[test]
+    fn rect_diff_applies_all_rects() {
+        let a = r(0, 0, 30, 10);
+        let out = rect_diff(a, &[r(0, 0, 10, 10), r(20, 0, 30, 10)]);
+        assert_eq!(tup(&out), vec![(10, 0, 20, 10)]);
+        assert!(rect_diff(a, &[r(-1, -1, 31, 11)]).is_empty());
+    }
+
+    #[test]
+    fn xor_strips_identical_is_empty() {
+        assert!(xor_strips(r(10, 10, 110, 60), r(10, 10, 110, 60)).is_empty());
+    }
+
+    #[test]
+    fn xor_strips_pure_translation_returns_retired_part() {
+        // 等尺寸纯右移：只返回旧面板让出的左侧条带（新盖住的部分由调用方另行加入脏区）
+        let old = r(0, 0, 100, 50);
+        let new = r(40, 0, 140, 50);
+        assert_eq!(tup(&xor_strips(old, new)), vec![(0, 0, 40, 50)]);
+        // 只下移：顶部旧条带只在 x 重叠段内
+        let old = r(0, 0, 100, 50);
+        let new = r(0, 20, 100, 70);
+        assert_eq!(tup(&xor_strips(old, new)), vec![(0, 0, 100, 20)]);
+    }
+
+    #[test]
+    fn xor_strips_fully_disjoint_is_old_only() {
+        let out = xor_strips(r(0, 0, 10, 10), r(20, 20, 30, 30));
+        assert_eq!(tup(&out), vec![(0, 0, 10, 10)]);
+    }
+
+    #[test]
+    fn xor_strips_shrink_inside_old() {
+        // 新的完全在旧的里面（外扩 → 内缩）：四条边各让出一圈，不外溢
+        let old = r(0, 0, 100, 100);
+        let new = r(10, 10, 90, 90);
+        let out = xor_strips(old, new);
+        let area = |x: &RECT| (x.right - x.left) as i64 * (x.bottom - x.top) as i64;
+        let covered: i64 = out.iter().map(area).sum();
+        assert_eq!(covered, area(&old) - area(&new));
+        for x in &out {
+            assert!(x.left >= old.left && x.top >= old.top && x.right <= old.right && x.bottom <= old.bottom);
+        }
+    }
 }

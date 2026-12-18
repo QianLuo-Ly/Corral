@@ -227,9 +227,6 @@ impl App {
         }
         self.known = actual.iter().map(|(_, n, _, _)| n.clone()).collect();
         if !moves.is_empty() {
-            if std::env::var_os("CORRAL_DEBUG").is_some() {
-                eprintln!("[dbg] sync moves drop={:?} moves={moves:?}", drop.as_ref().map(|d| &d.names));
-            }
             // 拖放结束（正常挂载态）：先不提交真实位置，改由 pins 把图标从当前位置平滑滑到
             // 目标格子（180ms ease-out-cubic），动画结束再一次性提交并交给定格像素盖住
             // Explorer 的移动补间——拖入/拖出/跨围栏换位都不会瞬移或空窗闪烁。

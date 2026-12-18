@@ -480,33 +480,66 @@ pub(super) fn press_button(hwnd: HWND, st: &mut SettingsState, b: ButtonId) {
             }
         }
         ButtonId::CheckUpdate => {
-            if matches!(st.update, UpdateStatus::Checking) {
+            if matches!(st.update, UpdateStatus::Checking | UpdateStatus::Downloading { .. }) {
                 return;
             }
-            unsafe { persist_update_url(st) };
-            let url = app::app()
+            unsafe { persist_update_fields(st) };
+            let (url, token) = app::app()
                 .try_borrow()
-                .map(|a| a.cfg.settings.update_url.clone())
+                .map(|a| (a.cfg.settings.update_url.clone(), a.cfg.settings.github_token.clone()))
                 .unwrap_or_default();
-            if url.is_empty() {
-                st.update = UpdateStatus::Failed("请先填写更新清单地址（JSON 格式，包含 version 与 url 字段）。".to_string());
-                return;
-            }
-            if !url.to_ascii_lowercase().starts_with("http://") && !url.to_ascii_lowercase().starts_with("https://") {
-                st.update = UpdateStatus::Failed("更新地址必须以 http:// 或 https:// 开头。".to_string());
+            if url.trim().is_empty() {
+                st.update = UpdateStatus::Failed("请先填写 GitHub 仓库地址（如 https://github.com/owner/repo）或更新清单地址。".to_string());
                 return;
             }
             st.update = UpdateStatus::Checking;
-            update::spawn_check(hwnd, url);
+            update::spawn_check(hwnd, url, token);
+        }
+        ButtonId::DownloadUpdate => {
+            let token = app::app()
+                .try_borrow()
+                .map(|a| a.cfg.settings.github_token.clone())
+                .unwrap_or_default();
+            let Some(update::Asset { name, size, api_url }) = (match &st.update {
+                UpdateStatus::Available { asset: Some(a), .. } => Some(a.clone()),
+                _ => None,
+            }) else {
+                return;
+            };
+            let version = match &st.update {
+                UpdateStatus::Available { version, .. } => version.clone(),
+                _ => String::new(),
+            };
+            st.update = UpdateStatus::Downloading { version: version.clone() };
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            update::spawn_download(hwnd, api_url, name, size, token, version);
+        }
+        ButtonId::RunInstaller => {
+            let path = match &st.update {
+                UpdateStatus::Downloaded { path, .. } => path.clone(),
+                _ => return,
+            };
+            match std::process::Command::new(&path).spawn() {
+                Ok(_) => log_info!("已启动安装程序：{path}"),
+                Err(e) => {
+                    st.update = UpdateStatus::Failed(format!("启动安装程序失败：{e}"));
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                }
+            }
         }
         ButtonId::OpenDownload => {
-            if let UpdateStatus::Available { url, .. } = &st.update {
-                let url = url.clone();
-                if url.trim().is_empty() {
-                    st.update = UpdateStatus::Failed("更新清单里没有提供下载地址（url 字段为空）。".to_string());
-                } else {
-                    open_url(url.trim());
-                }
+            let page_url = match &st.update {
+                UpdateStatus::Available { page_url, .. } => page_url.clone(),
+                _ => String::new(),
+            };
+            if page_url.trim().is_empty() {
+                st.update = UpdateStatus::Failed("没有可打开的下载页地址（仓库未提供 Release 页面或清单 url 字段为空）。".to_string());
+            } else {
+                open_url(page_url.trim());
             }
         }
         ButtonId::OpenConfigDir => {

@@ -391,9 +391,6 @@ pub(crate) unsafe fn tick_hover_watchdog() {
                     // 钩子被系统摘掉期间可能已经松手：清零被吞标志，让下一拍看门狗按真实键状态清理残留
                     LBTN_SWALLOWED.store(false, Ordering::Relaxed);
                     RBTN_SWALLOWED.store(false, Ordering::Relaxed);
-                    if std::env::var_os("CORRAL_DEBUG").is_some() {
-                        eprintln!("[dbg] mouse hook reinstalled");
-                    }
                 }
                 Err(e) => log_error!("重装鼠标钩子失败: {e}"),
             }

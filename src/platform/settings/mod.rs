@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, GetClientRect, GetWindowLongPtrW, GetWindowTextW, MoveWindow,
+    AdjustWindowRectEx, ES_PASSWORD, GetClientRect, GetWindowLongPtrW, GetWindowTextW, MoveWindow,
     GWLP_USERDATA, GWLP_WNDPROC, SetWindowLongPtrW, SetWindowTextW,
 };
 
@@ -35,9 +35,14 @@ pub(super) const RULE_EDIT_Y: i32 = 202;
 pub(super) const RULE_EDIT_W: i32 = 496;
 pub(super) const RULE_EDIT_H: i32 = 34;
 pub(super) const URL_EDIT_X: i32 = 284;
-pub(super) const URL_EDIT_Y: i32 = 300;
+pub(super) const URL_EDIT_Y: i32 = 234;
 pub(super) const URL_EDIT_W: i32 = 496;
-pub(super) const URL_EDIT_H: i32 = 34;
+pub(super) const URL_EDIT_H: i32 = 30;
+/// 更新页：GitHub 访问令牌（私有仓库用，密码框）输入框
+pub(super) const TOKEN_EDIT_X: i32 = 284;
+pub(super) const TOKEN_EDIT_Y: i32 = 298;
+pub(super) const TOKEN_EDIT_W: i32 = 496;
+pub(super) const TOKEN_EDIT_H: i32 = 30;
 /// 页面页「当前页名称」编辑框（逻辑坐标，paint 与命中布局共用）
 pub(super) const PAGE_EDIT_X: i32 = 380;
 pub(super) const PAGE_EDIT_Y: i32 = 540;
@@ -45,6 +50,10 @@ pub(super) const PAGE_EDIT_W: i32 = 300;
 pub(super) const PAGE_EDIT_H: i32 = 34;
 
 const WM_APP_UPDATE_DONE: u32 = WM_APP + 30;
+/// 下载线程节流上报进度（不携带数据，窗口收到后按原子变量重绘进度条）
+const WM_APP_UPDATE_PROGRESS: u32 = WM_APP + 31;
+/// 下载结束（lparam = Box<update::DownloadResult>）
+const WM_APP_UPDATE_DL_DONE: u32 = WM_APP + 32;
 
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 static OPEN_ON_START: AtomicBool = AtomicBool::new(false);
@@ -128,7 +137,7 @@ impl Page {
             Page::Layout => "保存当前全部围栏为一套布局，一键切换；应用前自动备份，可导出 / 导入 JSON。",
             Page::Behavior => "界面主题、吸附、开机自启动、退出行为与配置文件；修改立即生效并写入配置文件。",
             Page::Portals => "Folder Portal 把磁盘文件夹直接显示在围栏里：绑定后内容随文件夹实时刷新。",
-            Page::Update => "配置更新清单地址，检查新版本并打开下载页面。",
+            Page::Update => "读取 GitHub 仓库的最新 Release，检查新版本并下载安装包。",
             Page::About => "Rust 编写的 Windows 桌面围栏工具：卷折 · 规则归类 · 多桌面页 · 文件夹门户。",
         }
     }
@@ -152,6 +161,10 @@ pub(super) enum ButtonId {
     AddRule,
     CheckUpdate,
     OpenDownload,
+    /// 更新页：下载 Release 里的安装包资产
+    DownloadUpdate,
+    /// 更新页：下载完成后运行安装程序
+    RunInstaller,
     OpenConfigDir,
     /// 弹出系统取色对话框写入 custom_color
     PickCustomColor,
@@ -214,7 +227,19 @@ pub(super) enum UpdateStatus {
     Idle,
     Checking,
     UpToDate(String),
-    Available { version: String, notes: String, url: String },
+    Available {
+        version: String,
+        notes: String,
+        page_url: String,
+        asset: Option<update::Asset>,
+    },
+    Downloading {
+        version: String,
+    },
+    Downloaded {
+        version: String,
+        path: String,
+    },
     Failed(String),
 }
 
@@ -233,6 +258,7 @@ pub(super) struct SettingsState {
     pub bright_track: RECT,
     pub rule_edit: isize,
     pub url_edit: isize,
+    pub token_edit: isize,
     /// 页面页「当前页名称」编辑框
     pub page_edit: isize,
     /// 编辑框里当前写入的是哪一页的名称（None = 下次绘制时按当前页刷新）
@@ -416,19 +442,30 @@ pub(super) unsafe fn apply_window_theme(hwnd: HWND) {
             if (*st).url_edit != 0 {
                 let _ = InvalidateRect(Some(hwnd_from((*st).url_edit)), None, true);
             }
+            if (*st).token_edit != 0 {
+                let _ = InvalidateRect(Some(hwnd_from((*st).token_edit)), None, true);
+            }
         }
         let _ = InvalidateRect(Some(hwnd), None, true);
         let _ = UpdateWindow(hwnd);
     }
 }
 
-unsafe fn create_dark_edit(hwnd: HWND, hinst: HINSTANCE, limit: u32, cue: &str, font: HFONT) -> HWND {
+unsafe fn create_dark_edit(
+    hwnd: HWND,
+    hinst: HINSTANCE,
+    limit: u32,
+    cue: &str,
+    font: HFONT,
+    password: bool,
+) -> HWND {
     unsafe {
+        let style = WS_CHILD.0 | ES_AUTOHSCROLL as u32 | if password { ES_PASSWORD as u32 } else { 0 };
         let Ok(edit) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
             w!(""),
-            WINDOW_STYLE((WS_CHILD.0 | ES_AUTOHSCROLL as u32) as u32),
+            WINDOW_STYLE(style),
             0,
             0,
             10,
@@ -477,7 +514,7 @@ unsafe fn has_fences() -> bool {
 unsafe fn layout_edits(_hwnd: HWND, st: &SettingsState) {
     unsafe {
         let show_rule = st.page == Page::Rules && has_fences();
-        let show_url = st.page == Page::Update;
+        let show_update = st.page == Page::Update;
         let show_page = st.page == Page::Pages;
         if st.page_edit != 0 {
             let e = hwnd_from(st.page_edit);
@@ -495,21 +532,40 @@ unsafe fn layout_edits(_hwnd: HWND, st: &SettingsState) {
             let e = hwnd_from(st.url_edit);
             let r = st.srect(URL_EDIT_X, URL_EDIT_Y, URL_EDIT_W, URL_EDIT_H);
             let _ = MoveWindow(e, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
-            let _ = ShowWindow(e, if show_url { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindow(e, if show_update { SW_SHOW } else { SW_HIDE });
+        }
+        if st.token_edit != 0 {
+            let e = hwnd_from(st.token_edit);
+            let r = st.srect(TOKEN_EDIT_X, TOKEN_EDIT_Y, TOKEN_EDIT_W, TOKEN_EDIT_H);
+            let _ = MoveWindow(e, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
+            let _ = ShowWindow(e, if show_update { SW_SHOW } else { SW_HIDE });
         }
     }
 }
 
-/// 把更新地址输入框的内容写回配置（仅在变化时落盘）
-pub(super) unsafe fn persist_update_url(st: &mut SettingsState) {
+/// 把更新地址与访问令牌输入框的内容写回配置（仅在变化时落盘）
+pub(super) unsafe fn persist_update_fields(st: &mut SettingsState) {
     unsafe {
         if st.url_edit == 0 {
             return;
         }
-        let text = read_edit_text(hwnd_from(st.url_edit));
+        let url = read_edit_text(hwnd_from(st.url_edit));
+        let token = if st.token_edit != 0 {
+            read_edit_text(hwnd_from(st.token_edit))
+        } else {
+            String::new()
+        };
         if let Ok(mut a) = app::app().try_borrow_mut() {
-            if a.cfg.settings.update_url != text {
-                a.cfg.settings.update_url = text;
+            let mut dirty = false;
+            if a.cfg.settings.update_url != url {
+                a.cfg.settings.update_url = url;
+                dirty = true;
+            }
+            if a.cfg.settings.github_token != token {
+                a.cfg.settings.github_token = token;
+                dirty = true;
+            }
+            if dirty {
                 a.save();
             }
         }
@@ -534,7 +590,7 @@ pub(super) unsafe fn write_edit_text(edit: HWND, text: &str) {
 unsafe fn switch_page(hwnd: HWND, st: &mut SettingsState, page: Page) {
     unsafe {
         if st.page == Page::Update && page != Page::Update {
-            persist_update_url(st);
+            persist_update_fields(st);
         }
         st.page = page;
         st.hover = None;
@@ -705,6 +761,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     bright_track: RECT::default(),
                     rule_edit: 0,
                     url_edit: 0,
+                    token_edit: 0,
                     page_edit: 0,
                     page_edit_for: None,
                     edit_font: 0,
@@ -725,11 +782,13 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let hinst = HINSTANCE(GetModuleHandleW(None).map(|h| h.0).unwrap_or_default());
                 let font = create_font("Microsoft YaHei UI", st.s(14), 400);
                 st.edit_font = font.0 as isize;
-                let rule = create_dark_edit(hwnd, hinst, 256, "关键词 / *.ext / type:image / !*.tmp，逗号或分号分隔", font);
-                let url = create_dark_edit(hwnd, hinst, 1024, "https://example.com/corral-update.json", font);
-                let page_edit = create_dark_edit(hwnd, hinst, 64, "当前页面名称", font);
+                let rule = create_dark_edit(hwnd, hinst, 256, "关键词 / *.ext / type:image / !*.tmp，逗号或分号分隔", font, false);
+                let url = create_dark_edit(hwnd, hinst, 1024, "https://github.com/QianLuo-Ly/Corral", font, false);
+                let token = create_dark_edit(hwnd, hinst, 512, "私有仓库访问令牌（可留空，或设 GITHUB_TOKEN 环境变量）", font, true);
+                let page_edit = create_dark_edit(hwnd, hinst, 64, "当前页面名称", font, false);
                 st.rule_edit = rule.0 as isize;
                 st.url_edit = url.0 as isize;
+                st.token_edit = token.0 as isize;
                 st.page_edit = page_edit.0 as isize;
                 if !page_edit.0.is_null() {
                     let name = app::app().try_borrow().ok().map(|a| a.page_name(a.cfg.active_page)).unwrap_or_default();
@@ -740,10 +799,13 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let old = SetWindowLongPtrW(rule, GWLP_WNDPROC, rule_edit_proc as *const () as usize as isize);
                     RULE_OLD_PROC.store(old, Ordering::Relaxed);
                 }
-                // 载入已保存的更新地址
+                // 载入已保存的更新地址与访问令牌
                 {
                     let a = app::app().borrow();
                     write_edit_text(url, &a.cfg.settings.update_url);
+                    if !token.0.is_null() {
+                        write_edit_text(token, &a.cfg.settings.github_token);
+                    }
                 }
                 let ptr = Box::into_raw(st);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -916,7 +978,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         UpdateStatus::Available {
                             version: res.version,
                             notes: res.notes,
-                            url: res.url,
+                            page_url: res.page_url,
+                            asset: res.asset,
                         }
                     } else {
                         UpdateStatus::UpToDate(format!("当前已是最新版本（v{}）", res.version))
@@ -925,10 +988,29 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 return LRESULT(0);
             }
+            WM_APP_UPDATE_PROGRESS => {
+                let st = state_of(hwnd);
+                if !st.is_null() && matches!((*st).update, UpdateStatus::Downloading { .. }) {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_APP_UPDATE_DL_DONE => {
+                let st = state_of(hwnd);
+                if !st.is_null() && lparam.0 != 0 {
+                    let res = *Box::from_raw(lparam.0 as *mut update::DownloadResult);
+                    (*st).update = match res.error {
+                        Some(err) => UpdateStatus::Failed(err),
+                        None => UpdateStatus::Downloaded { version: res.version, path: res.path },
+                    };
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+                return LRESULT(0);
+            }
             WM_CLOSE => {
                 let st = state_of(hwnd);
                 if !st.is_null() {
-                    persist_update_url(&mut *st);
+                    persist_update_fields(&mut *st);
                 }
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 return LRESULT(0);
@@ -936,7 +1018,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_DESTROY => {
                 let st = state_of(hwnd);
                 if !st.is_null() {
-                    persist_update_url(&mut *st);
+                    persist_update_fields(&mut *st);
                 }
                 if SETTINGS_HWND.load(Ordering::Relaxed) == hwnd.0 as isize {
                     SETTINGS_HWND.store(0, Ordering::Relaxed);

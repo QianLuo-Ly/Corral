@@ -241,13 +241,6 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     };
                     PressSnapshot { tick: p.tick, name, selected }
                 });
-                if std::env::var_os("CORRAL_DEBUG").is_some() {
-                    if let Some(s) = &snap {
-                        eprintln!("[dbg] press snapshot tick={} name={:?} selected={:?}", s.tick, s.name, s.selected);
-                    } else {
-                        eprintln!("[dbg] press snapshot skipped (no press)");
-                    }
-                }
                 if let Ok(mut g) = PRESS_SNAPSHOT.lock() {
                     *g = snap;
                 }
@@ -315,9 +308,6 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         .map(|a| a.owned_sync_needed())
                         .unwrap_or(false);
                     if need {
-                        if std::env::var_os("CORRAL_DEBUG").is_some() {
-                            eprintln!("[dbg] settle resync left={left}");
-                        }
                         sync_and_redraw(false, None);
                     }
                 }
@@ -496,9 +486,6 @@ fn resolve_desktop_drop(d: DropInfo) -> Option<app::IconDrop> {
         selected.clear();
         vec![press_name]
     };
-    if std::env::var_os("CORRAL_DEBUG").is_some() {
-        eprintln!("[dbg] resolve_drop names={names:?} release={:?} over_desktop={}", d.release, d.over_desktop);
-    }
     Some(app::IconDrop {
         names,
         point: d.release,
@@ -655,11 +642,8 @@ pub(crate) unsafe fn reattach_desktop() -> bool {
         REATTACH_LAST.store(now, Ordering::Relaxed);
         let desk = match crate::desktop::Desktop::open() {
             Ok(d) => d,
-            Err(e) => {
+            Err(_) => {
                 // explorer 刚被拉起时桌面视图可能还没就绪：等下一拍看门狗再试
-                if std::env::var_os("CORRAL_DEBUG").is_some() {
-                    eprintln!("[dbg] reattach Desktop::open failed: {e:#}");
-                }
                 return false;
             }
         };

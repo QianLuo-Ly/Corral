@@ -24,7 +24,6 @@ impl App {
         let target = self.drop_target_index(drop);
         let cw = self.cell_w.max(1);
         let ch = self.cell_h.max(1);
-        let dbg = std::env::var_os("CORRAL_DEBUG").is_some();
         let mut changed = false;
         for name in &drop.names {
             let owner = self
@@ -42,9 +41,6 @@ impl App {
                             self.cfg.fences[t].icons.push(name.clone());
                         }
                         changed = true;
-                        if dbg {
-                            eprintln!("[dbg] drop move {name} fence#{own_id} -> fence#{}", self.cfg.fences[t].id);
-                        }
                     } else if drop.over_desktop && target.is_none() {
                         let still_inside = actual
                             .iter()
@@ -58,9 +54,6 @@ impl App {
                         if !still_inside {
                             self.cfg.fences[idx].icons.retain(|n| n != name);
                             changed = true;
-                            if dbg {
-                                eprintln!("[dbg] drop remove {name} from fence#{own_id}");
-                            }
                         }
                     }
                 }
@@ -70,9 +63,6 @@ impl App {
                             self.cfg.fences[t].icons.push(name.clone());
                         }
                         changed = true;
-                        if dbg {
-                            eprintln!("[dbg] drop add {name} -> fence#{}", self.cfg.fences[t].id);
-                        }
                     }
                 }
             }
@@ -136,10 +126,6 @@ impl App {
         rest.splice(insert..insert, moving);
         if rest == old {
             return false;
-        }
-        let id = self.cfg.fences[t].id;
-        if std::env::var_os("CORRAL_DEBUG").is_some() {
-            eprintln!("[dbg] reorder fence#{id} names={:?} target={target} -> {:?}", drop.names, rest);
         }
         self.cfg.fences[t].icons = rest;
         true
@@ -262,7 +248,6 @@ impl App {
             }
             occupied.insert(Self::grid_cell_of((*x, *y), anchor, cw, ch));
         }
-        let dbg = std::env::var_os("CORRAL_DEBUG").is_some();
         // 桌面范围 = 所有显示器并集（虚拟屏）；无显示器数据时退回主屏 0..screen
         let bounds = self.desktop_bounds();
         for name in &drop.names {
@@ -282,9 +267,6 @@ impl App {
             overrides.insert(name.clone(), (gx, gy));
             if (sx - gx).abs() > 2 || (sy - gy).abs() > 2 {
                 moves.push((idx, gx, gy));
-                if dbg {
-                    eprintln!("[dbg] snap_free {name} ({sx},{sy}) -> ({gx},{gy})");
-                }
             }
         }
     }

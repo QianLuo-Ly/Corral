@@ -169,10 +169,6 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                     Err(_) => return false,
                 },
             };
-            if std::env::var_os("CORRAL_DEBUG").is_some() {
-                let desk = app::app().try_borrow().ok().map(|a| a.desk.is_some());
-                eprintln!("[dbg] down pt={pt:?} hit={hit:?} desk={desk:?} over={} locked={}", unsafe { over_desktop_context(pt) }, LOCKED.load(Ordering::Relaxed));
-            }
             if let Some((id, zone)) = hit {
                 // 标签页签：点击切换标签组激活成员——不启动拖动、不改名、不弹菜单；
                 // 锁定的围栏也允许切标签（锁定只禁移动 / 缩放 / 改名）。钩子内不同步渲染，
@@ -509,12 +505,6 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                         // 松手在别的程序窗口上（例如把图标拖进微信/浏览器）时，不能按屏幕坐标
                         // 把它算进恰好被窗口盖住的围栏——交给主线程按图标真实位置判断。
                         let over_desktop = unsafe { over_desktop_context(pt) };
-                        if std::env::var_os("CORRAL_DEBUG").is_some() {
-                            eprintln!(
-                                "[dbg] desktop_drop press=({},{}) release={pt:?} hint={:?} over_desktop={over_desktop}",
-                                p.x, p.y, p.name
-                            );
-                        }
                         // 松手瞬间按当前显示几何锁定目标围栏：松手后指针移开、贴顶围栏卷起
                         // 会立刻改变实时可见高度，等到 130ms 后的落位判定再解析会漏判下方格子。
                         let target_id = app::try_app()

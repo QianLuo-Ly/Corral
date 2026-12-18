@@ -51,6 +51,9 @@ pub const RADIUS: f32 = 4.0;
 /// 标题栏悬停时左右控件（菜单 / 关闭）的点击宽度
 pub const TITLE_CTRL_W: i32 = 28;
 
+/// 默认的更新来源：本项目 GitHub 仓库（检查最新 Release 并下载安装包）
+pub const DEFAULT_UPDATE_URL: &str = "https://github.com/QianLuo-Ly/Corral";
+
 /// 背景色预设：名称 + RGB。数值偏深、偏灰，叠在模糊壁纸上才是 Fences 那种低饱和深色面板
 pub const PALETTE: &[(&str, [u8; 3])] = &[
     ("石墨", [16, 29, 40]),
@@ -212,8 +215,10 @@ pub struct Settings {
     pub default_color: usize,
     /// 新建围栏的默认不透明度
     pub default_opacity: f32,
-    /// 检查更新用的清单地址（JSON：{"version":"x.y.z","url":"https://..."}）
+    /// 检查更新的来源：GitHub 仓库地址（也兼容自定义更新清单 JSON：{"version","url","notes"}）
     pub update_url: String,
+    /// GitHub 访问令牌（私有仓库读 Release / 下载资产用；留空时回退环境变量 GITHUB_TOKEN / GH_TOKEN）
+    pub github_token: String,
     /// 设置窗口主题（light / dark / system）
     pub theme: ThemeMode,
     /// 「我的图标哪里去了？」首次快速隐藏提示是否已确认（不再提示）
@@ -237,7 +242,8 @@ impl Default for Settings {
             dblclick_hide_icons: true,
             default_color: 0,
             default_opacity: DEFAULT_OPACITY,
-            update_url: String::new(),
+            update_url: DEFAULT_UPDATE_URL.to_string(),
+            github_token: String::new(),
             theme: ThemeMode::default(),
             quick_hide_hint_done: false,
             icon_tinting: false,
@@ -490,6 +496,11 @@ impl Config {
         }
         self.settings.default_opacity = self.settings.default_opacity.clamp(0.25, 1.0);
         self.settings.update_url = self.settings.update_url.trim().to_string();
+        // 旧配置里 update_url 为空（老默认值）时自动指向项目仓库
+        if self.settings.update_url.is_empty() {
+            self.settings.update_url = DEFAULT_UPDATE_URL.to_string();
+        }
+        self.settings.github_token = self.settings.github_token.trim().chars().take(512).collect();
         if self.desktop_folder_flags == Some(0) {
             self.desktop_folder_flags = None;
         }

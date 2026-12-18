@@ -97,10 +97,6 @@ pub(crate) unsafe fn apply_rollup_hover(hovered: u32) {
         if open == hovered {
             return;
         }
-        if std::env::var_os("CORRAL_DEBUG").is_some() {
-            let tick = windows::Win32::System::SystemInformation::GetTickCount64() % 100000;
-            eprintln!("[dbg] rollup {open}->{hovered} tick={tick}");
-        }
         let changed = match app::app().try_borrow_mut() {
             Ok(mut a) => a.refresh_rollup(hovered),
             Err(_) => {
