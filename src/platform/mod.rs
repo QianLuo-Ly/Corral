@@ -480,7 +480,7 @@ pub(crate) fn desktop_drag_pending() -> bool {
 }
 
 /// 光标下是否是桌面空白区域（不是围栏交互区、不是任何图标）：
-/// 用于弹出桌面右键菜单 / 双击隐藏图标。
+/// 用于右键拖框新建围栏 / 双击隐藏图标。
 /// 注意：这里可能被低层鼠标钩子直接调用，只能查内存缓存（`icon_screen`），
 /// **绝不能跨进程 SendMessage 调 LVM_HITTEST**——Explorer 一忙钩子就超时被系统摘掉。
 fn desktop_blank(pt: (i32, i32)) -> bool {
@@ -507,4 +507,22 @@ fn desktop_blank(pt: (i32, i32)) -> bool {
         return false;
     }
     !hit
+}
+
+/// 弹 Explorer 原生桌面右键菜单（查看 / 排序方式 / 刷新 / 新建 / 显示设置…）：
+/// 向桌面视图容器 `SHELLDLL_DefView` 投递 `WM_CONTEXTMENU`（lParam = 光标屏幕坐标）。
+/// 只 `PostMessageW` 不等待：菜单在 Explorer 里是模态循环，`SendMessage` 会把本进程主线程
+/// 卡到菜单关闭为止（菜单期间钩子 / 重绘全停）。
+pub(crate) unsafe fn show_native_desktop_menu() {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let defview = match app::app().try_borrow() {
+            Ok(a) => a.desk.as_ref().map(|d| d.defview),
+            Err(_) => None,
+        };
+        let Some(dv) = defview else { return };
+        let lp = LPARAM(((((pt.y as u32) & 0xFFFF) << 16) | ((pt.x as u32) & 0xFFFF)) as isize);
+        let _ = PostMessageW(Some(dv), WM_CONTEXTMENU, WPARAM(dv.0 as usize), lp);
+    }
 }

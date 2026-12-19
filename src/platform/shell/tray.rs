@@ -75,7 +75,7 @@ unsafe fn tray_notify_add(hwnd: HWND) {
             hIcon: hicon,
             ..Default::default()
         };
-        let tip: Vec<u16> = "Corral (围栏)".encode_utf16().collect();
+        let tip: Vec<u16> = "Corral".encode_utf16().collect();
         let n = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..n].copy_from_slice(&tip[..n]);
         if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
@@ -111,7 +111,12 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             (a.icons_hidden, a.page_list(), a.cfg.active_page)
         };
         let auto = autostart_enabled();
+        let locked = LOCKED.load(Ordering::Relaxed);
         let _ = AppendMenuW(menu, MF_STRING, CMD_NEW, w!("新建围栏"));
+        let lock_label = if locked { "解锁所有围栏" } else { "锁定所有围栏" };
+        let wl = to_wide(lock_label);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_LOCK, PCWSTR(wl.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_ARRANGE, w!("整理桌面图标"));
         let _ = AppendMenuW(
             menu,
@@ -204,7 +209,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 return LRESULT(0);
             }
             WM_APP_DESKTOP_MENU => {
-                show_menu(hwnd, 0);
+                show_native_desktop_menu();
                 return LRESULT(0);
             }
             WM_APP_CREATE_MENU => {

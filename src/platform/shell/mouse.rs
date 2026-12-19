@@ -168,10 +168,9 @@ pub(crate) unsafe fn handle_window_mouse(hwnd: HWND, msg: u32, lparam: LPARAM) {
                 }
             }
             WM_RBUTTONUP => {
-                let hit = { app::app().borrow().hit_test(pt) };
-                if let Some((hid, _)) = hit {
-                    show_menu(hwnd, hid);
-                }
+                // 右键一律 Explorer 原生桌面菜单（挂载态由钩子直接放行到上层 DefView；这里覆盖
+                // 无桌面连接的独立回退路径），不再自绘围栏菜单与系统抢右键
+                show_native_desktop_menu();
             }
             _ => {}
         }

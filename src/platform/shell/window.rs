@@ -151,7 +151,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 return LRESULT(0);
             }
             WM_APP_DESKTOP_MENU => {
-                show_menu(hwnd, 0);
+                show_native_desktop_menu();
                 return LRESULT(0);
             }
             WM_APP_CREATE_MENU => {

@@ -72,7 +72,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                 Ok(a) => match a.hit_test(pt) {
                     Some((id, kind)) => {
                         hover_hit = Some((id, kind));
-                        // 锁定围栏不显示悬停控件（≡ 菜单 / × 删除）：锁定后只能通过右键菜单解锁。
+                        // 锁定围栏不显示悬停控件（≡ 菜单 / × 删除）：锁定后从托盘菜单「解锁所有围栏」解锁。
                         // 标题文字区 / 标签页签也算标题栏悬停，光标移到上面时控件不闪烁消失
                         if matches!(kind, HitKind::Title | HitKind::TitleText | HitKind::Tab(_))
                             && a.fence(id).map(|f| !f.locked).unwrap_or(false)
@@ -112,10 +112,8 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
         unsafe { hide_drop_highlight() };
         return false;
     }
-    // 锁定：按围栏的 `f.locked` 精确拦截（见下方 WM_LBUTTONDOWN / WM_RBUTTONDOWN），
-    // 不再用全局 LOCKED 一刀切 —— 否则单个围栏锁定会误伤其他未锁围栏，
-    // 或者把所有锁定围栏的右键菜单（解锁入口）也一起吞掉。
-    // 全局 LOCKED 只用于「全部锁定 → 禁止拖框新建围栏」（WM_RBUTTONDOWN 桌面分支）。
+    // 锁定：按围栏的 `f.locked` 精确拦截（见下方 WM_LBUTTONDOWN），单个围栏锁定不误伤未锁围栏；
+    // 右键不再被 Corral 接管（一律 Explorer 原生），全局 LOCKED 只用于「全部锁定 → 禁止右键拖框新建围栏」。
         match msg {
             // 溢出滚动：指针所在展开围栏有隐藏行时按整行滚动（只改内存 scroll_row，纯几何夹紧）。
             // 同步真实图标 / 重绘 / 落盘都投递给围栏窗口主线程处理：钩子内不做跨进程搬图标与写盘。
@@ -525,62 +523,42 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
         }
         WM_RBUTTONDOWN => {
             unsafe { hide_drop_highlight() };
-            // 右键目标分层：
-            // 1. 围栏本体（标题栏 / 空白 / 图标格透明边距）→ 我们的围栏菜单；
-            // 2. 真实图标内容盒 → 放行给 Explorer 弹该图标的原生命令菜单；
-            // 3. 桌面空白 → 我们的桌面菜单。
-            // 图标格必须按实际内容盒区分，不能整格放行：右键落在格子边距时 Explorer 会当成
-            // 桌面空白弹系统桌面菜单，表现为「一会系统菜单一会咱们的菜单」。
-            let (menu_id, pass_icon) = match app::app().try_borrow() {
-                Ok(a) => match hover_hit.or_else(|| a.hit_test(pt)) {
-                    Some((id, _)) => (Some(id), false),
-                    None => {
-                        if a.icon_tight_hit(pt.0, pt.1) {
-                            (None, true)
-                        } else {
-                            (a.visible_fence_at(pt.0, pt.1), false)
-                        }
-                    }
-                },
-                Err(_) => (hover_hit.map(|(id, _)| id), false),
-            };
-            if let Some(id) = menu_id {
-                PENDING_MENU.store(id, Ordering::Relaxed);
-                true
-            } else if pass_icon {
-                false
-            } else if desktop_blank(pt) {
-                // 桌面空白处右键：按住拖动 = 拖框创建分区，原地松开 = 弹桌面菜单
-                PENDING_DESKTOP.store(true, Ordering::Relaxed);
-                if LOCKED.load(Ordering::Relaxed) {
-                    // 全部围栏已锁定：不允许拖框新建围栏，但右键单击仍弹出桌面菜单（可在此解锁）
-                    return true;
-                }
-                if let Ok(mut snap) = DRAFT_SNAP.lock() {
-                    *snap = Some(build_draft_snap());
-                }
-                if let Ok(mut rd) = RIGHT_DRAG.lock() {
-                    rd.down = true;
-                    rd.creating = false;
-                    rd.start = pt;
-                    rd.rect = (0, 0, 0, 0);
-                }
-                if let Ok(mut last) = SELECT_LAST.lock() {
-                    *last = None;
-                }
-                true
-            } else {
-                false
+            // 右键统一交还 Explorer 原生：图标 → 图标菜单，围栏本体 / 桌面空白 → Windows 桌面菜单。
+            // 不再自绘「围栏菜单 / 桌面菜单」——同一个右键在不同位置弹不同菜单就是与系统冲突的来源。
+            // 唯一接管：解锁状态下在桌面空白处按住右键拖框新建围栏。为了区分「拖框」和「单击」，
+            // 这里先吞下按下；原地松开时由 WM_RBUTTONUP 补投递原生桌面菜单（见 WM_APP_DESKTOP_MENU）。
+            if LOCKED.load(Ordering::Relaxed) || !desktop_blank(pt) {
+                return false;
             }
+            let over_fence_or_icon = match app::app().try_borrow() {
+                Ok(a) => a.visible_fence_at(pt.0, pt.1).is_some() || a.icon_tight_hit(pt.0, pt.1),
+                Err(_) => return false,
+            };
+            if over_fence_or_icon {
+                return false;
+            }
+            PENDING_DESKTOP.store(true, Ordering::Relaxed);
+            if let Ok(mut snap) = DRAFT_SNAP.lock() {
+                *snap = Some(build_draft_snap());
+            }
+            if let Ok(mut rd) = RIGHT_DRAG.lock() {
+                rd.down = true;
+                rd.creating = false;
+                rd.start = pt;
+                rd.rect = (0, 0, 0, 0);
+            }
+            if let Ok(mut last) = SELECT_LAST.lock() {
+                *last = None;
+            }
+            true
         }
         WM_RBUTTONUP => {
             unsafe { hide_drop_highlight() };
-            let id = PENDING_MENU.swap(0, Ordering::Relaxed);
-            if id != 0 {
-                post_to_fence(id, WM_APP_MENU);
-                return true;
-            }
             let pending = PENDING_DESKTOP.swap(false, Ordering::Relaxed);
+            if !pending {
+                // 未接管的右键（图标 / 围栏 / 其它窗口）：放行给 Explorer 原生菜单
+                return false;
+            }
             let state = RIGHT_DRAG.lock().ok().map(|mut rd| {
                 let s = *rd;
                 rd.down = false;
@@ -588,26 +566,23 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                 s
             });
             unsafe { hide_selection_overlay() };
-            if pending {
-                let (armed, rect) = state.map(|s| (s.creating, s.rect)).unwrap_or((false, (0, 0, 0, 0)));
-                if armed && rect.2 > 0 && rect.3 > 0 {
-                    if let Ok(mut g) = PENDING_RECT.lock() {
-                        *g = Some(rect);
-                    }
-                    post_any(WM_APP_CREATE_MENU);
-                } else {
-                    if let Ok(mut g) = PENDING_RECT.lock() {
-                        *g = None;
-                    }
-                    if let Ok(mut g) = DRAFT_SNAP.lock() {
-                        *g = None;
-                    }
-                    post_any(WM_APP_DESKTOP_MENU);
+            let (armed, rect) = state.map(|s| (s.creating, s.rect)).unwrap_or((false, (0, 0, 0, 0)));
+            if armed && rect.2 > 0 && rect.3 > 0 {
+                if let Ok(mut g) = PENDING_RECT.lock() {
+                    *g = Some(rect);
                 }
-                true
+                post_any(WM_APP_CREATE_MENU);
             } else {
-                false
+                if let Ok(mut g) = PENDING_RECT.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = DRAFT_SNAP.lock() {
+                    *g = None;
+                }
+                // 原地松开：按下被我们吞了，Explorer 不会自己弹，这里补投递原生桌面菜单
+                post_any(WM_APP_DESKTOP_MENU);
             }
+            true
         }
         _ => false,
     }

@@ -118,19 +118,12 @@ pub(crate) unsafe fn finish_pending_fence() {
     }
 }
 
+/// 围栏 ≡ 菜单（左键点标题栏 ≡ 按钮打开；右键一律是 Explorer 原生桌面/图标菜单，不再自绘）
 pub(crate) unsafe fn show_menu(hwnd: HWND, fence_id: u32) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        // fence_id == 0 表示桌面空白处菜单
-        let desktop_mode = fence_id == 0;
-        let icons_hidden = { app::app().borrow().icons_hidden };
-        // 桌面页列表（默认页 + 自定义页）与当前页：菜单构建前一次性取好，不在 TrackPopupMenu 期间持有借用
-        let (pages, active_page) = {
-            let a = app::app().borrow();
-            (a.page_list(), a.cfg.active_page)
-        };
-
-        if !desktop_mode {
+        let pages = { app::app().borrow().page_list() };
+        {
             // 先克隆一份围栏配置做快照：菜单构建期间不持有 App 借用（TrackPopupMenu 会泵消息）
             let Some(f) = ({ app::app().borrow().fence(fence_id).cloned() }) else {
                 let _ = DestroyMenu(menu);
@@ -245,34 +238,6 @@ pub(crate) unsafe fn show_menu(hwnd: HWND, fence_id: u32) {
             add_item(menu, MF_SEPARATOR, 0, "");
             let del_flags = if f.locked { MF_STRING | MF_GRAYED } else { MF_STRING };
             add_item(menu, del_flags, CMD_DELETE, "删除此围栏");
-        } else {
-            // 桌面空白处菜单：保留原项；「锁定围栏」为全局批量锁（所有围栏一起锁定 / 解锁）
-            let _ = AppendMenuW(menu, MF_STRING, CMD_NEW, w!("新建围栏"));
-            let lock_label = if LOCKED.load(Ordering::Relaxed) {
-                w!("✓ 锁定围栏")
-            } else {
-                w!("锁定围栏")
-            };
-            let _ = AppendMenuW(menu, MF_STRING, CMD_LOCK, lock_label);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_ARRANGE, w!("整理桌面图标"));
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_TOGGLE_ICONS,
-                if icons_hidden { w!("退出快速隐藏") } else { w!("快速隐藏桌面") },
-            );
-            let _ = AppendMenuW(menu, MF_STRING, CMD_RESTORE, w!("还原桌面图标位置"));
-            // 桌面页：列出所有页并 ✓ 当前页，点击切换（切换流程见 platform::switch_active_page）
-            if let Ok(sub) = CreatePopupMenu() {
-                for (i, (pid, name)) in pages.iter().enumerate().take(16) {
-                    add_item(sub, MF_STRING, CMD_PAGE_BASE + i, &check(*pid == active_page, name));
-                }
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("桌面页"));
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("设置…"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("退出 Corral"));
         }
 
         let mut pt = POINT::default();
@@ -294,8 +259,7 @@ pub(crate) unsafe fn show_menu(hwnd: HWND, fence_id: u32) {
         let _ = DestroyMenu(menu);
 
         if cmd != 0 {
-            let anchor = if desktop_mode { Some((pt.x, pt.y)) } else { None };
-            exec_cmd(hwnd, fence_id, cmd, anchor);
+            exec_cmd(hwnd, fence_id, cmd, None);
         }
     }
 }
