@@ -62,9 +62,12 @@ pub(crate) struct Snap {
     pub(crate) panels: [PanelDraw; MAX_PANELS],
     pub(crate) keep_count: usize,
     pub(crate) keep: [u32; MAX_KEEP],
-    /// 归属图标格子尺寸（像素，0 = 不裁剪标签）
-    pub(crate) cell_w: i32,
-    pub(crate) cell_h: i32,
+    /// 与 `keep` 平行：每颗归属图标所属围栏的有效格子宽高（0 = 不裁剪标签）
+    pub(crate) keep_cells: [[i32; 2]; MAX_KEEP],
+    /// 与 `keep` 平行：每颗归属图标的标志位（`KEEP_FLAG_HIDDEN` = 非当前页整项隐藏）
+    pub(crate) keep_flags: [u8; MAX_KEEP],
+    /// 是否存在带 `KEEP_FLAG_HIDDEN` 的归属图标（快速路径：没有时命中检查不必多扫）
+    pub(crate) has_hidden_keep: bool,
     pub(crate) cover_count: usize,
     pub(crate) cover: [[i32; 4]; MAX_PANELS],
 }
@@ -80,8 +83,9 @@ impl Snap {
         panels: [PanelDraw::EMPTY; MAX_PANELS],
         keep_count: 0,
         keep: [0; MAX_KEEP],
-        cell_w: 0,
-        cell_h: 0,
+        keep_cells: [[0; 2]; MAX_KEEP],
+        keep_flags: [0; MAX_KEEP],
+        has_hidden_keep: false,
         cover_count: 0,
         cover: [[0; 4]; MAX_PANELS],
     };
@@ -101,6 +105,29 @@ impl Snap {
     /// 该项是否是某个围栏的归属图标（面板之上必须保持可见）
     pub(crate) fn is_kept(&self, index: usize) -> bool {
         self.keep[..self.keep_count].binary_search(&(index as u32)).is_ok()
+    }
+
+    /// 该项所属围栏的有效格子宽高（与 `is_kept` 同一次二分查找）；非归属项返回 None
+    pub(crate) fn keep_cell(&self, index: usize) -> Option<(i32, i32)> {
+        let i = self.keep[..self.keep_count].binary_search(&(index as u32)).ok()?;
+        let c = self.keep_cells[i];
+        Some((c[0], c[1]))
+    }
+
+    /// 该归属图标是否被整体隐藏（非当前桌面页围栏的图标）：不绘制、不参与命中
+    pub(crate) fn is_keep_hidden(&self, index: usize) -> bool {
+        if !self.has_hidden_keep {
+            return false;
+        }
+        match self.keep[..self.keep_count].binary_search(&(index as u32)) {
+            Ok(i) => self.keep_flags[i] & KEEP_FLAG_HIDDEN != 0,
+            Err(_) => false,
+        }
+    }
+
+    /// 第 `ki` 个 keep 项是否带 `KEEP_FLAG_HIDDEN`（按下标遍历时用）
+    pub(crate) fn keep_hidden_at(&self, ki: usize) -> bool {
+        self.keep_flags[ki] & KEEP_FLAG_HIDDEN != 0
     }
 
     /// 该项图标矩形是否完全落在某块面板可见区域里（非归属图标整项不画，由面板盖住）
@@ -400,11 +427,22 @@ pub(crate) unsafe fn build_snap(lv: HWND, s: &SharedState) -> Snap {
         snap.panels[..pn].copy_from_slice(&s.panels[..pn]);
         snap.panel_count = pn;
         let kc = (s.keep_count as usize).min(MAX_KEEP);
-        snap.keep[..kc].copy_from_slice(&s.keep[..kc]);
-        snap.keep[..kc].sort_unstable();
+        // keep / 格子尺寸 / 标志位必须一起按项索引排序，binary_search 才能对上同一颗图标
+        let mut keep_items: Vec<(u32, i32, i32, u8)> = (0..kc)
+            .map(|i| (s.keep[i], s.keep_cell_w[i] as i32, s.keep_cell_h[i] as i32, s.keep_flags[i]))
+            .collect();
+        keep_items.sort_unstable_by_key(|x| x.0);
+        let mut any_hidden = false;
+        for (i, &(idx, cw, ch, fl)) in keep_items.iter().enumerate() {
+            snap.keep[i] = idx;
+            snap.keep_cells[i] = [cw, ch];
+            snap.keep_flags[i] = fl;
+            if fl & KEEP_FLAG_HIDDEN != 0 {
+                any_hidden = true;
+            }
+        }
         snap.keep_count = kc;
-        snap.cell_w = s.keep_cell_w;
-        snap.cell_h = s.keep_cell_h;
+        snap.has_hidden_keep = any_hidden;
         // 面板可见区域（屏幕坐标 -> ListView 客户区坐标）：盖住不归属任何围栏的桌面图标
         let mut cc = 0usize;
         for p in &s.panels[..pn] {
@@ -559,5 +597,34 @@ pub(crate) unsafe fn open_shared() {
             SHARED.store(p.Value as isize, Ordering::Release);
         }
         // 句柄故意不关：映射要一直活到 explorer 退出，Corral 重启后可以直接复用
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_keep_hidden_flag_only_matches_marked_items() {
+        let mut snap = Snap::EMPTY;
+        snap.version = 2;
+        snap.keep_count = 3;
+        snap.keep[0] = 10;
+        snap.keep[1] = 20;
+        snap.keep[2] = 30;
+        snap.keep_flags[0] = 0;
+        snap.keep_flags[1] = KEEP_FLAG_HIDDEN;
+        snap.keep_flags[2] = 0;
+        snap.has_hidden_keep = true;
+        // 只有带标志的项整项隐藏；未标记与不存在的项都返回 false
+        assert!(!snap.is_keep_hidden(10));
+        assert!(snap.is_keep_hidden(20));
+        assert!(!snap.is_keep_hidden(30));
+        assert!(!snap.is_keep_hidden(99));
+        assert!(snap.keep_hidden_at(1));
+        assert!(!snap.keep_hidden_at(0));
+        // 没有任何隐藏标志时走快速路径，结果恒为 false
+        snap.has_hidden_keep = false;
+        assert!(!snap.is_keep_hidden(20));
     }
 }

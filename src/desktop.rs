@@ -486,7 +486,9 @@ impl Desktop {
                 )
                 .is_err()
                 {
-                    continue;
+                    // 单项读写失败说明这拍数据残缺，整轮作废（返回 None 让调用方跳过同步），
+                    // 不能拿残缺列表继续比对归属
+                    return None;
                 }
                 send_timeout(
                     self.lv,
@@ -504,12 +506,12 @@ impl Desktop {
                 )
                 .is_err()
                 {
-                    continue;
+                    return None;
                 }
                 let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                 let name = String::from_utf16_lossy(&buf[..len]);
                 if name.is_empty() {
-                    continue;
+                    return None;
                 }
 
                 send_timeout(

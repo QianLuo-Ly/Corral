@@ -16,6 +16,8 @@ pub(crate) fn build_draft_snap() -> DraftSnap {
     let a = app::app().borrow();
     let cw = a.cell_w.max(1);
     let ch = a.cell_h.max(1);
+    let vis_w = crate::app::appearance::icon_visual_w(cw);
+    let icon_cx = crate::app::appearance::icon_center_offset(vis_w);
     let mut snap = DraftSnap {
         free_centers: Vec::new(),
         xs: vec![vx, vx + vw],
@@ -28,13 +30,15 @@ pub(crate) fn build_draft_snap() -> DraftSnap {
         snap.ys.push(f.y + f.display_h());
     }
     for (name, sx, sy) in &a.icon_screen {
-        snap.xs.push(*sx);
-        snap.xs.push(*sx + cw);
+        let (x0, x1) = crate::app::appearance::icon_item_x_range(*sx, cw, vis_w);
+        snap.xs.push(x0);
+        snap.xs.push(x1);
         snap.ys.push(*sy);
         snap.ys.push(*sy + ch);
         let owned = a.cfg.fences.iter().any(|f| f.icons.iter().any(|n| n == name));
         if !owned {
-            snap.free_centers.push((*sx + cw / 2, *sy + ch / 2));
+            // 图标中心：项坐标 + 图标盒半宽（100% DPI +24），不是桌面格步进的一半（+38，右偏 14px）
+            snap.free_centers.push((*sx + icon_cx, *sy + ch / 2));
         }
     }
     snap

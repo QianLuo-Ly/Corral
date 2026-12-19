@@ -31,14 +31,14 @@ pub fn names_for(stem: &str) -> Names {
     let stem = stem.to_ascii_lowercase();
     if stem == "corral_dock" || stem == "libcorral_dock" {
         return Names {
-            shared: "Local\\CorralDockShared4".to_string(),
+            shared: "Local\\CorralDockShared6".to_string(),
             wnd: WND_SUFFIX.to_string(),
             msg: MSG_SUFFIX.to_string(),
             ack: format!("{MSG_SUFFIX}{ACK_SUFFIX}"),
         };
     }
     Names {
-        shared: format!("Local\\CorralDockShared4_{stem}"),
+        shared: format!("Local\\CorralDockShared6_{stem}"),
         wnd: format!("{WND_SUFFIX}_{stem}"),
         msg: format!("{MSG_SUFFIX}_{stem}"),
         ack: format!("{MSG_SUFFIX}_{ACK_SUFFIX}_{stem}"),
@@ -58,8 +58,10 @@ pub const MAX_PINS: usize = 64;
 pub const MAX_KEEP: usize = 256;
 /// 一次重绘请求最多带多少块脏矩形
 pub const MAX_DIRTY: usize = 32;
-/// `"CRL4"`（布局版本 4：新增面板图像发布，DLL 在桌面列表视图里和图标同一遍绘制）
-pub const MAGIC: u32 = 0x4352_4C34;
+/// `"CRL6"`（布局版本 6：keep 新增逐项标志位 `keep_flags`，标记非当前页整项隐藏的归属图标）
+pub const MAGIC: u32 = 0x4352_4C36;
+/// `keep_flags` 标志位：该项属于非当前桌面页的围栏，整项隐藏（不绘制、不参与命中）
+pub const KEEP_FLAG_HIDDEN: u8 = 1;
 /// 最多同时绘制多少个围栏面板
 pub const MAX_PANELS: usize = 12;
 /// 共享内存里留给面板图像（壁纸背景 + 双缓冲面板帧）的字节数（虚拟保留，按需提交）
@@ -151,11 +153,14 @@ pub struct SharedState {
     /// Corral 主进程可执行文件路径（UTF-16，0 结尾）：Corral 被强杀/IDE 停止后，
     /// 钩子据此拉起 `corral --arrange` 帮桌面图标自动整理回左侧（优雅退出时置空，避免重复整理）
     pub owner_exe: [u16; 260],
-    /// 围栏图标格子宽高（像素）。归属图标的标签由 Explorer 自己绘制，长文件名会换很多行、
-    /// 超出格子高度盖住下一行图标；钩子按这个格子尺寸把该项绘制裁剪到格内（标签只保留
-    /// 能完整放下的行数）。0 = 不裁剪。放在结构末尾，旧 DLL 即便还驻留在 explorer 里也读不到越界。
-    pub keep_cell_w: i32,
-    pub keep_cell_h: i32,
+    /// 每个归属图标所属围栏的有效格子宽高（像素，与 `keep` 下标一一对应；0 = 该项不裁剪标签）。
+    /// `spacing_scale` 是逐围栏设置，单个全局格子尺寸表达不了，所以逐项携带。
+    pub keep_cell_w: [i16; MAX_KEEP],
+    pub keep_cell_h: [i16; MAX_KEEP],
+    /// 每个归属图标的标志位（与 `keep` 下标一一对应，位定义见 `KEEP_FLAG_*`）。
+    /// 非当前页围栏的归属图标用 `KEEP_FLAG_HIDDEN` 单独标记，不再依赖几何隐藏矩形
+    /// （避免跨页围栏位置重叠时把当前页围栏的图标一并裁掉）
+    pub keep_flags: [u8; MAX_KEEP],
     /// 非 0 = 隐藏桌面快捷方式箭头：DLL 把桌面 ListView 项状态里的 overlay 位（0xF00，
     /// 索引等于 SHGetIconOverlayIndexW(NULL, IDO_SHGIOI_LINK)）清零，关闭 / 退出时写回。
     pub hide_arrows: u32,

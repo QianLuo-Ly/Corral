@@ -22,8 +22,7 @@ impl App {
         actual: &[(i32, String, i32, i32)],
     ) -> bool {
         let target = self.drop_target_index(drop);
-        let cw = self.cell_w.max(1);
-        let ch = self.cell_h.max(1);
+        let vw = super::appearance::icon_visual_w(self.cell_w);
         let mut changed = false;
         for name in &drop.names {
             let owner = self
@@ -46,8 +45,7 @@ impl App {
                             .iter()
                             .find(|(_, n, _, _)| n == name)
                             .map(|&(_, _, ax, ay)| {
-                                let cx = ax + cw / 2;
-                                let cy = ay + ch / 2;
+                                let (cx, cy) = super::appearance::icon_center(ax, ay, vw);
                                 self.point_in_fence_visible(&self.cfg.fences[idx], cx, cy)
                             })
                             .unwrap_or(false);

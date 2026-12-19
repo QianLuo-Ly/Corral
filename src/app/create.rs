@@ -118,9 +118,13 @@ impl App {
         let mut icons: Vec<String> = Vec::new();
         if let Some(d) = self.desk.as_ref() {
             let lv_o = d.lv_origin;
+            let vw = super::appearance::icon_visual_w(self.cell_w);
+            let icon_cx = super::appearance::icon_center_offset(vw);
+            let row_h = self.cell_h.max(1);
             for ic in d.read_icons().unwrap_or_default() {
-                let cx = ic.x + lv_o.0 + self.cell_w / 2;
-                let cy = ic.y + lv_o.1 + self.cell_h / 2;
+                let (ix, iy) = (ic.x + lv_o.0, ic.y + lv_o.1);
+                let cx = ix + icon_cx;
+                let cy = iy + row_h / 2;
                 let in_rect = cx >= x0 && cx < x0 + w && cy >= y0 && cy < y0 + h;
                 let owned = self
                     .cfg

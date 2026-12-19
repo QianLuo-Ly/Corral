@@ -226,13 +226,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
             // 这里只按 Fences `HitTestedItem` 记下按下点 + 内存快照里命中的图标名；
             // 真正的归属判定在松手后由主线程完成（见 resolve_desktop_drop）。
             let hint = match app::app().try_borrow() {
-                Ok(a) => {
-                    let (cw, ch) = (a.cell_w.max(1), a.cell_h.max(1));
-                    a.icon_screen
-                        .iter()
-                        .find(|(_, x, y)| pt.0 >= *x && pt.0 < *x + cw && pt.1 >= *y && pt.1 < *y + ch)
-                        .map(|(n, _, _)| n.clone())
-                }
+                Ok(a) => a.icon_cached_at(pt.0, pt.1).map(str::to_string),
                 Err(_) => None,
             };
             if let Ok(mut d) = DRAG_ICON.lock() {

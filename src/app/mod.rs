@@ -282,6 +282,9 @@ pub struct App {
     pub drag_cursor: (i32, i32),
     /// 最近一次开始的拖动类型（松手时仅移动拖动参与 Tab 合并；运行时）
     pub drag_kind_last: Option<DragKind>,
+    /// 上一拍同步里没读到、但还没确认消失的归属图标名：连续两拍都缺失才移除归属，
+    /// 避免 Explorer 刷新 / 重建桌面视图瞬间读到空或残缺图标列表时一次性清空所有围栏归属
+    pub ownership_missing: HashSet<String>,
 }
 
 
@@ -336,6 +339,7 @@ impl App {
             tab_active: HashMap::new(),
             drag_cursor: (0, 0),
             drag_kind_last: None,
+            ownership_missing: HashSet::new(),
         };
         app.apply_desktop(desk);
         app

@@ -226,8 +226,6 @@ pub fn init() {
                 hidden: Vec::new(),
                 pins: Vec::new(),
                 keep: Vec::new(),
-                cell_w: 0,
-                cell_h: 0,
                 hide_arrows,
                 prev_pins: Vec::new(),
                 pending_dirty: Vec::new(),

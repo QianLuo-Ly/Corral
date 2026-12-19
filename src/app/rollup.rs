@@ -67,8 +67,8 @@ impl App {
     /// 绘制裁剪（DLL）、点击数命中（`icon_hit_cached`）共用这一份矩区，避免两边算法漂移。
     /// 单块版（点击命中热路径用：不分配 Vec）；语义见 `icon_hidden_rects`
     pub fn icon_hidden_rect(&self, f: &FenceConfig) -> Option<(i32, i32, i32, i32)> {
-        // 非当前页围栏整体隐藏：返回覆盖整个围栏（图标格 + 标签余量）的隐藏矩形，
-        // 归属图标保留在 keep 里但整项落在隐藏区内 → 绘制钩子整项跳过、不绘制也不可命中。
+        // 非当前页围栏整体隐藏：返回覆盖整个围栏（图标格 + 标签余量）的隐藏矩形；
+        // 绘制钩子路径用 keep 标志位逐项隐藏，这里主要给 region 降级路径与几何测试使用。
         if self.fence_page_hidden(f) {
             return Some(self.page_hidden_rect(f));
         }
@@ -91,9 +91,10 @@ impl App {
         }
     }
 
-    /// 非当前页围栏的整块隐藏矩形（屏幕坐标）：覆盖整块围栏面板，并在底部 / 右侧多留一个图标格，
-    /// 保证 ListView 项矩形（按桌面网格步进，可能比围栏格子高、长标签会溢出格子）完整落在隐藏区内，
-    /// 这样 `fully_hidden` 才成立、归属图标才会被整项跳过。
+    /// 非当前页围栏的整块隐藏矩形（屏幕坐标）：覆盖整块围栏面板，并在底部多留一个图标格，
+    /// 供 region 裁剪降级路径（`SetWindowRgn`）整块挖掉；钩子路径下非当前页归属图标改由
+    /// keep 标志位 `KEEP_FLAG_HIDDEN` 逐项隐藏，不再依赖该几何矩形（避免跨页围栏位置重叠时
+    /// 把当前页围栏的图标一并裁掉）。
     pub fn page_hidden_rect(&self, f: &FenceConfig) -> (i32, i32, i32, i32) {
         let extra_y = self.cell_h.max(1).max(self.fence_cell_h.max(1));
         (f.x, f.y, f.w.max(1), f.h.max(1).saturating_add(extra_y))

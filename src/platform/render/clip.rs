@@ -22,10 +22,7 @@ pub(crate) fn reset_caches() {
         *m = vec![(i32::MIN, 0, 0, 0)];
     }
     if let Ok(mut m) = ICON_KEEP.lock() {
-        *m = vec![u32::MAX];
-    }
-    if let Ok(mut m) = ICON_KEEP_CELL.lock() {
-        *m = (0, 0);
+        m.clear();
     }
     // Explorer 重启 / 渲染缓存整体作废：残留的拖放落点高亮一并隐藏，等下一次拖动重新指向
     unsafe { hide_drop_highlight() };
@@ -135,38 +132,47 @@ fn compact_rects(rects: &mut Vec<(i32, i32, i32, i32)>, max: usize) {
 
 /// 上次提交给绘制钩子的隐藏矩形（去重，动画停住后不再重复通知 explorer）
 static ICON_VISUAL: Mutex<Vec<(i32, i32, i32, i32)>> = Mutex::new(Vec::new());
-/// 上次提交给绘制钩子的归属图标索引
-static ICON_KEEP: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-/// 上次提交给绘制钩子的围栏格子尺寸（用于把归属图标的长标签裁在格内）
-static ICON_KEEP_CELL: Mutex<(i32, i32)> = Mutex::new((0, 0));
-
-/// 图标裁剪输入快照：(隐藏矩区, 归属项索引, 格子宽, 格子高)
-type ClipInput = (Vec<(i32, i32, i32, i32)>, Vec<u32>, i32, i32);
+/// 上次提交给绘制钩子的归属图标：(项索引, 所属围栏有效格子宽, 高, 标志位)
+/// 标志位 `KEEP_FLAG_HIDDEN` = 非当前桌面页围栏的图标（钩子整项跳过并让点击穿透）
+type KeepItem = (u32, i32, i32, u8);
+static ICON_KEEP: Mutex<Vec<KeepItem>> = Mutex::new(Vec::new());
 
 /// 计算并提交「图标应被面板盖住的区域」（逐帧，跟随卷帘 / 拖动 / 缩放后的实时几何）。
 /// 贴顶围栏当前可见高度 vis_h：标题条占 [vis_h-TITLE_H, vis_h]，其下是尚未展开的部分，
 /// 所以图标只允许画在 [0, vis_h-TITLE_H] 内 —— 面板往下走，图标一行一行被「放出来」，
 /// 而不是等动画结束才整块冒出。
 pub(crate) fn push_visual_clip() {
-    let (visual, keep, cell_w, cell_h): ClipInput =
+    let (visual, keep): (Vec<(i32, i32, i32, i32)>, Vec<KeepItem>) =
         match app::app().try_borrow() {
         Ok(a) => {
-            // 隐藏矩区统一由 App::icon_hidden_rects 计算（与点击命中 icon_hit_cached 共用同一份）；
-            // 非当前页围栏会贡献一块整块隐藏矩形，归属图标保留在 keep 里但整项落在隐藏区内被跳过
+            // 隐藏矩区统一由 App::icon_hidden_rects 计算（与点击命中 icon_hit_cached 共用同一份）。
+            // 非当前页围栏不用几何隐藏矩形：它的归属图标改由 keep 的标志位整项隐藏，
+            // 否则跨页围栏位置重叠时整块矩形会把当前页围栏的图标一并裁掉。
             let mut visual: Vec<(i32, i32, i32, i32)> = a
                 .cfg
                 .fences
                 .iter()
+                .filter(|f| !a.fence_page_hidden(f))
                 .flat_map(|f| a.icon_hidden_rects(f))
                 .collect();
             compact_rects(&mut visual, corral_dock_protocol::MAX_RECTS);
             // 归属图标：允许画在面板之上的真实列表项（面板会盖住其余不归属任何围栏的图标）。
             // 溢出滚动时被滚出可见区的行（停放点）不列入 keep：它们停在围栏左上角面板可见区内，
             // 由面板 cover 规则整项跳过绘制与命中，绝不露到桌面上。
-            let mut keep: Vec<u32> = Vec::new();
+            let mut keep: Vec<KeepItem> = Vec::new();
             for f in &a.cfg.fences {
                 // Tab 组非激活成员：图标已停放到虚拟桌面之外，不列入 keep（避免参与面板裁切 / 重画）
                 if a.fence_tab_hidden(f) {
+                    continue;
+                }
+                // 非当前页围栏：图标仍停在围栏真实格子（不搬动，切页无需搬图标），
+                // 用隐藏标志让钩子整项不画、点击穿透
+                if a.fence_page_hidden(f) {
+                    for n in &f.icons {
+                        if let Some(idx) = a.icon_indices.get(n) {
+                            keep.push((*idx as u32, 0, 0, corral_dock_protocol::KEEP_FLAG_HIDDEN));
+                        }
+                    }
                     continue;
                 }
                 let (cw, ch) = a.cell_for(f);
@@ -185,24 +191,25 @@ pub(crate) fn push_visual_clip() {
                         continue;
                     }
                     if let Some(idx) = a.icon_indices.get(n) {
-                        keep.push(*idx as u32);
+                        // 逐项带上该围栏的有效格子尺寸（含 spacing_scale）：
+                        // 钩子用它把每颗归属图标的长标签裁在自己的格子里
+                        keep.push((*idx as u32, cw, ch, 0));
                     }
                 }
             }
             // 正在拖放滑动补间的图标（尤其是刚拖出围栏、正滑向桌面格子的那颗）也要保留
-            // 在面板之上，否则滑过围栏面板时会突然被盖住消失
-            keep.extend(a.sliding_indices());
-            keep.sort_unstable();
-            keep.dedup();
-            (
-                visual,
-                keep,
-                // 传给 DLL 的 keep cell 用基础矩形步进（不放 spacing_scale）：它只用于把归属图标
-                // 的长标签裁在格内，统一按基础步进保守裁剪即可；真实格子位置由 App 的
-                // cell_for（含 spacing_scale）决定 pins / 图标摆放
-                a.fence_cell_w.max(1),
-                a.fence_cell_h.max(1),
-            )
+            // 在面板之上，否则滑过围栏面板时会突然被盖住消失；按基础步进做标签裁剪。
+            // 已归属目标围栏的图标已经在 keep 里带了自己的有效格子，不重复追加
+            //（重复项排序去重会随机丢掉正确格子尺寸）。
+            let (base_cw, base_ch) = (a.fence_cell_w.max(1), a.fence_cell_h.max(1));
+            for idx in a.sliding_indices() {
+                if !keep.iter().any(|k| k.0 == idx) {
+                    keep.push((idx, base_cw, base_ch, 0));
+                }
+            }
+            keep.sort_unstable_by_key(|x| x.0);
+            keep.dedup_by_key(|x| x.0);
+            (visual, keep)
         }
         Err(_) => return,
     };
@@ -223,28 +230,26 @@ pub(crate) fn push_visual_clip() {
     // 归属集合变化时只重画「归属状态真的变了」的那几个项（拖入/拖出只影响被拖的图标），
     // 不能把整块面板标脏——拖入时那会触发整面围栏在 Explorer 移动补间期间重绘闪烁。
     // 未变化时直接返回：不克隆旧集合、不重建脏矩形，静止时每次刷新几乎零开销。
-    let (keep_changed, changed_idx): (bool, Vec<u32>) = match ICON_KEEP.lock() {
+    let (keep_changed, changed_items): (bool, Vec<KeepItem>) = match ICON_KEEP.lock() {
         Ok(mut last) => {
-            let old_eff: &[u32] = if last.len() == 1 && last[0] == u32::MAX {
-                &[]
-            } else {
-                &last[..]
-            };
-            if old_eff == &keep[..] {
+            if *last == keep {
                 (false, Vec::new())
             } else {
-                let mut c: Vec<u32> = Vec::new();
-                for &idx in &keep {
-                    if old_eff.binary_search(&idx).is_err() {
-                        c.push(idx);
+                let mut c: Vec<KeepItem> = Vec::new();
+                for &(idx, cw, ch, fl) in &keep {
+                    match last.iter().find(|x| x.0 == idx) {
+                        Some(&old) if old == (idx, cw, ch, fl) => {}
+                        _ => c.push((idx, cw, ch, fl)),
                     }
                 }
-                for &idx in old_eff {
-                    if keep.binary_search(&idx).is_err() {
-                        c.push(idx);
+                for &(idx, cw, ch, fl) in last.iter() {
+                    if !keep.iter().any(|x| x.0 == idx) {
+                        // 被移出 keep 的项没有新格子尺寸：按旧尺寸算它的重画脏区
+                        c.push((idx, cw, ch, fl));
                     }
                 }
-                c.sort_unstable();
+                c.sort_unstable_by_key(|x| x.0);
+                c.dedup_by_key(|x| x.0);
                 *last = keep.clone();
                 (true, c)
             }
@@ -252,42 +257,35 @@ pub(crate) fn push_visual_clip() {
         Err(_) => (false, Vec::new()),
     };
     if !keep_changed {
-        let cell_changed = match ICON_KEEP_CELL.lock() {
-            Ok(mut last) => {
-                if *last == (cell_w, cell_h) {
-                    false
-                } else {
-                    *last = (cell_w, cell_h);
-                    true
-                }
-            }
-            Err(_) => false,
-        };
-        if !cell_changed {
-            return;
-        }
-        // 格子尺寸变了（DPI / 桌面重建 / 首帧）：整屏重画，让钩子按新格子裁剪归属图标标签
-        crate::dock::set_keep(&keep, cell_w, cell_h);
-        let _ = crate::dock::request_redraw(crate::dock::Dirty::Full);
         return;
     }
-    if let Ok(mut last) = ICON_KEEP_CELL.lock() {
-        *last = (cell_w, cell_h);
-    }
-    crate::dock::set_keep(&keep, cell_w, cell_h);
+    crate::dock::set_keep(&keep);
+    let changed_idx: Vec<u32> = changed_items.iter().map(|x| x.0).collect();
     let mut rects: Vec<RECT> = Vec::new();
     let mut all_found = false;
     if let Ok(a) = app::app().try_borrow() {
-        let (cw, ch) = (a.fence_cell_w.max(1), a.fence_cell_h.max(1));
+        // 回退高度取桌面图标格高（项矩形实际高度）与基础围栏格高的较大值
+        let base_ch = a.cell_h.max(a.fence_cell_h).max(1);
+        let vw = crate::app::appearance::icon_visual_w(a.cell_w.max(1));
+        let dw = a.cell_w.max(1);
         let mut found = 0usize;
         for (name, x, y) in &a.icon_screen {
             if let Some(&idx) = a.icon_indices.get(name)
                 && changed_idx.binary_search(&(idx as u32)).is_ok() {
                     found += 1;
+                    // 脏区高度按该项所属围栏的有效格子高（含 spacing_scale），不能只用基础步进；
+                    // 优先取正尺寸（隐藏项切回可见时新尺寸为正；可见切隐藏时回退旧尺寸）
+                    let ch = keep
+                        .iter()
+                        .find(|k| k.0 == idx as u32 && k.2 > 0)
+                        .or_else(|| changed_items.iter().find(|k| k.0 == idx as u32 && k.2 > 0))
+                        .map(|k| k.2)
+                        .unwrap_or(base_ch);
+                    let (ix0, ix1) = crate::app::appearance::icon_item_x_range(*x, dw, vw);
                     rects.push(RECT {
-                        left: *x - 8,
+                        left: ix0 - 8,
                         top: *y - 4,
-                        right: *x + cw + 8,
+                        right: ix1 + 8,
                         bottom: *y + ch + 4,
                     });
                 }
@@ -311,10 +309,7 @@ pub(crate) unsafe fn republish_panels() {
         *last = vec![(i32::MIN, 0, 0, 0)];
     }
     if let Ok(mut last) = ICON_KEEP.lock() {
-        *last = vec![u32::MAX];
-    }
-    if let Ok(mut last) = ICON_KEEP_CELL.lock() {
-        *last = (0, 0);
+        last.clear();
     }
     if let Ok(mut prev) = PANEL_PREV.lock() {
         prev.clear();
@@ -345,17 +340,14 @@ pub(crate) unsafe fn clear_icon_clipping() {
         *last = vec![(i32::MIN, 0, 0, 0)];
     }
     if let Ok(mut last) = ICON_KEEP.lock() {
-        *last = vec![u32::MAX];
-    }
-    if let Ok(mut last) = ICON_KEEP_CELL.lock() {
-        *last = (0, 0);
+        last.clear();
     }
     if let Ok(mut prev) = PANEL_PREV.lock() {
         prev.clear();
     }
     crate::dock::set_hidden(&[]);
     crate::dock::set_pins(&[]);
-    crate::dock::set_keep(&[], 0, 0);
+    crate::dock::set_keep(&[]);
     crate::dock::clear_panels();
     // 退出后 explorer 里不留任何裁剪 / 钉子 / 面板，并把图标按正常样子画回来
     let _ = crate::dock::request_redraw(crate::dock::Dirty::Full);

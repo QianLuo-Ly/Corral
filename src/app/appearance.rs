@@ -103,6 +103,38 @@ pub fn icon_center_offset(visual_w: i32) -> i32 {
     (((visual_w.max(1) as f32) * 0.4).round() as i32).max(1)
 }
 
+/// Explorer 项在屏幕上的水平真实命中/选中框 `[x0, x1)`：
+/// - `item_x` 是项坐标（48px 图标盒左上角）；
+/// - 框以图标中心 `item_x + icon_center_offset(vw)` 居中，宽 = 桌面网格列宽 `desktop_cell_w`
+///   （100% DPI：76px → 项坐标 -14 .. +62，正好落在原桌面网格单元内）。
+///
+/// 不能直接拿 `[item_x, item_x + cell_w)` 当命中框：那会整体右偏约 `(cell_w - 48)/2`
+/// （100% DPI 14px），左侧标签/图标边缘漏命中、右侧一截空白又盖到邻格。
+pub fn icon_item_x_range(item_x: i32, desktop_cell_w: i32, visual_w: i32) -> (i32, i32) {
+    let w = desktop_cell_w.max(1);
+    let cx = item_x + icon_center_offset(visual_w);
+    (cx - w / 2, cx + w - w / 2)
+}
+
+/// 图标本体中心（屏幕坐标）：项坐标 + `icon_center_offset`（100% DPI 为 +24，横纵同值，
+/// 因为 48px 图标盒在 60×76 的可视/网格换算下中心偏移一致）。
+pub fn icon_center(item_x: i32, item_y: i32, visual_w: i32) -> (i32, i32) {
+    let off = icon_center_offset(visual_w);
+    (item_x + off, item_y + off)
+}
+
+/// 图标网格原点（围栏局部 x）：按整排图标的**实际可视范围**水平居中，左右留白相等。
+/// 项坐标是 Explorer 图标盒左上角，可视内容中心在 `icon_center_offset(vw)`（100% DPI 为 +24），
+/// 而不是 `vw/2`（+30）：可视范围是 `[cell_x + cx - vw/2, cell_x + cx + vw - vw/2]`。
+/// 直接拿 `(fence_w - span)/2` 当网格原点会把整排往左偏 `vw/2 - cx`（100% DPI 6px），
+/// 左边贴得近、右边空一截；这里把该偏移补回去。
+pub fn grid_left_offset(fence_w: i32, cols: i32, cell_w: i32, visual_w: i32) -> i32 {
+    let vw = visual_w.max(1);
+    let span = (cols.max(1) - 1) * cell_w.max(1) + vw;
+    let margin = (fence_w - span).max(0) / 2;
+    margin + vw / 2 - icon_center_offset(vw)
+}
+
 /// 每颗归属图标着色底板的几何（围栏局部坐标），与 `icon_cell_positions` 同一套网格布局。
 /// 返回 (x, y, w, h)：底板比图标可视盒略宽、占满一格高度并留间隙，圆角矩形托住图标 + 标签。
 pub fn tint_plate_rects(cfg: &FenceConfig, cell_w: i32, cell_h: i32, visual_w: i32) -> Vec<(i32, i32, i32, i32)> {
@@ -113,8 +145,7 @@ pub fn tint_plate_rects(cfg: &FenceConfig, cell_w: i32, cell_h: i32, visual_w: i
     // 与 icon_cell_positions 同一套溢出滚动几何：只给当前可见行画底板，滚出可见区的行不画
     let (cols, total_rows, vis_rows, _max_scroll) = super::scroll_metrics(cfg, cw, ch);
     let scroll = super::clamp_scroll_row(cfg.scroll_row, total_rows, vis_rows);
-    let span = (cols - 1) * cw + vw;
-    let gx = (cfg.w - span).max(0) / 2;
+    let gx = grid_left_offset(cfg.w, cols, cw, vw);
     let top = cfg.content_top_offset() + CELL_PAD_TOP;
     let pw = (vw + 16).min(cw.saturating_sub(2)).max(1).min(cfg.w.max(1));
     let ph = (ch - 8).max(1).min(cfg.h.max(1));

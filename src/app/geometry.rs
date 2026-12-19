@@ -78,8 +78,7 @@ pub fn plan_fence_layout(f: &FenceConfig, cell_w: i32, cell_h: i32, visual_w: i3
     let ch = cell_h.max(1);
     let (cols, total_rows, vis_rows, _max_scroll) = scroll_metrics(f, cw, ch);
     let scroll = clamp_scroll_row(f.scroll_row, total_rows, vis_rows);
-    let span = (cols - 1) * cw + visual_w.max(1);
-    let gx = f.x + (f.w - span).max(0) / 2;
+    let gx = f.x + super::appearance::grid_left_offset(f.w, cols, cw, visual_w);
     let top = f.y + f.content_top_offset() + CELL_PAD_TOP;
     let park = icon_park_pos(f);
     (0..f.icons.len())
@@ -125,13 +124,13 @@ impl App {
     }
 
     /// 图标网格的左边缘（第一颗图标的项左上角，也即其可视盒左边缘）：
-    /// 按列数把整排图标的内容盒整体水平居中，左右留白相等。
-    /// 注意整排占宽是 `(cols-1) * 格距 + 可视宽`，不是 `cols * 格距`。
+    /// 按列数把整排图标的**实际可视范围**整体水平居中，左右留白相等。
+    /// 实际可视范围以 `icon_center_offset` 为中心（100% DPI 项坐标 +24，不是可视宽 60 的中点 +30），
+    /// 所以网格原点要按 `appearance::grid_left_offset` 补偿半宽差，不能直接取 `(w - span)/2`。
     pub fn grid_left(&self, f: &FenceConfig) -> i32 {
         let cols = self.cols_for(f);
         let (cw, _) = self.cell_for(f);
-        let span = (cols - 1) * cw + self.icon_visual_w();
-        f.x + (f.w - span).max(0) / 2
+        f.x + super::appearance::grid_left_offset(f.w, cols, cw, self.icon_visual_w())
     }
 
     /// 围栏当前可见高度：折叠态只剩标题条，卷起/展开动画期间用动画实时高度
@@ -200,15 +199,26 @@ impl App {
     /// 专供鼠标钩子回调使用：绝不能在这里做跨进程 SendMessage（钩子超时会被系统摘掉）。
     /// 已被面板盖住/裁剪掉的已归属图标不算命中，否则会挡住折叠标题条和桌面空白双击。
     pub fn icon_hit_cached(&self, px: i32, py: i32) -> bool {
+        self.icon_cached_hit(px, py, false)
+    }
+
+    /// 图标命中核心：`tight=false` 按 Explorer 真实项框（宽 = 桌面列宽，以图标中心居中，
+    /// 项坐标 -14..+62 @100% DPI）；`tight=true` 再收紧到实际可视宽 `vw`（项坐标 -6..+54）。
+    fn icon_cached_hit(&self, px: i32, py: i32, tight: bool) -> bool {
         let free_w = self.cell_w.max(1);
         let free_h = self.cell_h.max(1);
-        // 先用两种格子尺寸里较大的那个做几何粗筛：绝大多数图标坐标上就不命中，
-        // 不必每次都遍历所有围栏去判断归属（低层鼠标钩子每次移动都会走到这里）。
-        // 围栏格子可能被 spacing_scale 放大（最大 1.8x），粗筛上界要留出余量
-        let probe_w = free_w.max(self.fence_cell_w.max(1).saturating_mul(2));
+        let vw = self.icon_visual_w();
+        let cx_off = super::appearance::icon_center_offset(vw);
+        // 垂直粗筛留出 spacing_scale 的放大上界（最大 1.8x）
         let probe_h = free_h.max(self.fence_cell_h.max(1).saturating_mul(2));
         for (name, x, y) in &self.icon_screen {
-            if px < *x || px >= *x + probe_w || py < *y || py >= *y + probe_h {
+            let (hx0, hx1) = if tight {
+                let left = *x + cx_off - vw / 2;
+                (left, left + vw)
+            } else {
+                super::appearance::icon_item_x_range(*x, free_w, vw)
+            };
+            if px < hx0 || px >= hx1 || py < *y || py >= *y + probe_h {
                 continue;
             }
             let owner = self
@@ -216,12 +226,19 @@ impl App {
                 .fences
                 .iter()
                 .find(|f| f.icons.iter().any(|n| n == name));
-            // 归属图标按围栏格子判定（含 spacing_scale），自由图标按桌面网格判定
-            let (cw, ch) = match owner {
-                Some(f) => self.cell_for(f),
-                None => (free_w, free_h),
-            };
-            if px < *x || px >= *x + cw || py < *y || py >= *y + ch {
+            // 纵向：归属图标按围栏行高（含 spacing_scale），自由图标按桌面行高
+            let ch = match owner {
+                Some(f) => self.cell_for(f).1,
+                None => free_h,
+            }
+            .max(1);
+            if tight {
+                let mt = (ch / 14).max(2);
+                let mb = (ch / 10).max(2);
+                if py < *y + mt || py >= *y + ch - mb {
+                    continue;
+                }
+            } else if py >= *y + ch {
                 continue;
             }
             if let Some(f) = owner {
@@ -251,42 +268,37 @@ impl App {
         if self.quick_hide_covering() {
             return false;
         }
+        self.icon_cached_hit(px, py, true)
+    }
+
+    /// 按 `icon_screen` 缓存命中屏幕点上的图标名（按 Explorer 真实项框，含归属与自由图标，
+    /// 不做可见性过滤）。钩子按下时锁定「拖的是哪颗图标」的轻量兜底。
+    pub fn icon_cached_at(&self, px: i32, py: i32) -> Option<&str> {
         let free_w = self.cell_w.max(1);
         let free_h = self.cell_h.max(1);
-        let probe_w = free_w.max(self.fence_cell_w.max(1).saturating_mul(2));
+        let vw = self.icon_visual_w();
         let probe_h = free_h.max(self.fence_cell_h.max(1).saturating_mul(2));
         for (name, x, y) in &self.icon_screen {
-            if px < *x || px >= *x + probe_w || py < *y || py >= *y + probe_h {
+            let (hx0, hx1) = super::appearance::icon_item_x_range(*x, free_w, vw);
+            if px < hx0 || px >= hx1 || py < *y || py >= *y + probe_h {
                 continue;
             }
-            let owner = self.cfg.fences.iter().find(|f| f.icons.iter().any(|n| n == name));
-            let (cw, ch) = match owner {
-                Some(f) => self.cell_for(f),
-                None => (free_w, free_h),
-            };
-            let (cw, ch) = (cw.max(1), ch.max(1));
-            // 图标实际绘制内容盒（水平约 60/76 格宽，上下留出格子内边距）
-            let mx = (cw / 10).max(2);
-            let mt = (ch / 14).max(2);
-            let mb = (ch / 10).max(2);
-            if px < *x + mx || px >= *x + cw - mx || py < *y + mt || py >= *y + ch - mb {
+            let owner = self
+                .cfg
+                .fences
+                .iter()
+                .find(|f| f.icons.iter().any(|n| n == name));
+            let ch = match owner {
+                Some(f) => self.cell_for(f).1,
+                None => free_h,
+            }
+            .max(1);
+            if py >= *y + ch {
                 continue;
             }
-            if let Some(f) = owner {
-                if self.fence_page_hidden(f) || self.fence_tab_hidden(f) {
-                    continue;
-                }
-                if self.icon_scroll_hidden(f, name) {
-                    continue;
-                }
-                if let Some((hx, hy, hw, hh)) = self.icon_hidden_rect(f)
-                    && px >= hx && px < hx + hw && py >= hy && py < hy + hh {
-                        continue;
-                    }
-            }
-            return true;
+            return Some(name.as_str());
         }
-        false
+        None
     }
 
     /// 屏幕点命中的可见围栏 id（只看可见外框，不管是否落在标题栏 / 图标格 / 空白）。
@@ -404,14 +416,15 @@ impl App {
             if px < f.x || px >= f.x + f.w || py < f.y + content_top || py >= f.y + content_bottom {
                 continue;
             }
-            let cols = self.cols_for(f).max(1);
             let gx = self.grid_left(f);
             let (cw, ch) = self.cell_for(f);
             let (cw, ch) = (cw.max(1), ch.max(1));
             let n = f.icons.len() as i32;
-            // 滚动偏移按总行数夹紧（滚动核心未实现 / 配置被改写时也不会把网格甩出围栏外）
-            let total_rows = if n > 0 { (n + cols - 1) / cols } else { 0 };
-            let scr = f.scroll_row.clamp(0, (total_rows - 1).max(0));
+            let (cols, total_rows, vis_rows, _max_scroll) = scroll_metrics(f, cw, ch);
+            let cols = cols.max(1);
+            // 滚动行与 `plan_fence_layout` / `icon_cell_positions` 同一套夹紧规则（按可见行数限制），
+            // 否则 scroll_row 越界时高亮格会与实际显示的图标整体错开
+            let scr = clamp_scroll_row(f.scroll_row, total_rows, vis_rows);
             // 网格顶部（屏幕坐标）：滚动 scr 行后内容整体上移 scr 个行高
             let top = f.y + f.content_top_offset() + CELL_PAD_TOP - scr * ch;
             let col = ((px - gx) / cw).clamp(0, cols - 1);
@@ -490,7 +503,8 @@ impl App {
             // 图标格子放行给 Explorer。不能只放行已归属图标：
             // 用户正要把一个未归属快捷方式拖进围栏时，它视觉上已经落在围栏范围内，
             // 但归属还没写进配置；如果这里不放行，按下会被当成拖动面板，永远无法收编。
-            // 直接按行列算格子坐标，不分配临时 Vec（钩子每次鼠标移动都会调用 hit_test）
+            // 直接按行列算格子坐标，不分配临时 Vec（钩子每次鼠标移动都会调用 hit_test）；
+            // 命中框用 Explorer 真实项框（宽 = 桌面列宽、围绕图标中心），并按溢出滚动窗口只认可见行。
             if !f.collapsed && !f.icons.is_empty() {
                 let cols = self.cols_for(f).max(1);
                 let gx = self.grid_left(f);
@@ -498,11 +512,20 @@ impl App {
                 let (cw, chh) = self.cell_for(f);
                 let cw = cw.max(1);
                 let chh = chh.max(1);
+                let (_, total_rows, vis_rows, _max_scroll) = scroll_metrics(f, cw, chh);
+                let scroll = clamp_scroll_row(f.scroll_row, total_rows, vis_rows);
+                let dw = self.cell_w.max(1);
+                let vw = self.icon_visual_w();
                 let n = f.icons.len() as i32;
                 for k in 0..n {
+                    let row = k / cols;
+                    if row < scroll || row >= scroll + vis_rows {
+                        continue;
+                    }
                     let cx = gx + (k % cols) * cw;
-                    let cy = top + (k / cols) * chh;
-                    if pt.0 >= cx && pt.0 < cx + cw && pt.1 >= cy && pt.1 < cy + chh {
+                    let cy = top + (row - scroll) * chh;
+                    let (ix0, ix1) = super::appearance::icon_item_x_range(cx, dw, vw);
+                    if pt.0 >= ix0 && pt.0 < ix1 && pt.1 >= cy && pt.1 < cy + chh {
                         return None;
                     }
                 }
@@ -510,10 +533,14 @@ impl App {
             // 只放行「未归属围栏的自由图标」（可能恰好落在围栏矩形里；用户正把它们拖进围栏）。
             // 已归属图标由上面格子循环覆盖；折叠态围栏里的已归属图标被裁剪不可见，
             // 绝不能因为 icon_screen 里有它就把标题条上的点击放给 Explorer —— 否则折叠条拖不动。
+            let dw = self.cell_w.max(1);
+            let dh = self.cell_h.max(1);
+            let vw = self.icon_visual_w();
             for (name, sx, sy) in &self.icon_screen {
                 // 先做几何判断再查归属：尤其低层钩子每帧都会调 hit_test，不能对每颗图标
                 // 都遍历全部围栏的图标名
-                if pt.0 < *sx || pt.0 >= *sx + self.cell_w.max(1) || pt.1 < *sy || pt.1 >= *sy + self.cell_h.max(1) {
+                let (ix0, ix1) = super::appearance::icon_item_x_range(*sx, dw, vw);
+                if pt.0 < ix0 || pt.0 >= ix1 || pt.1 < *sy || pt.1 >= *sy + dh {
                     continue;
                 }
                 let owned = self.cfg.fences.iter().any(|of| of.icons.iter().any(|n| n == name));
@@ -1062,10 +1089,14 @@ mod tests {
         let f = app.fence(1).unwrap().clone();
         let first = app.icon_cell_positions(&f)[0].0 - f.x;
         let last = first + 4 * app.fence_cell_w;
-        let iw = (((app.cell_w as f32) * (60.0 / 76.0)).round() as i32).max(1);
-        let left = first;
-        let right = f.w - (last + iw);
+        let vw = app.icon_visual_w();
+        // 可视范围中心在项坐标 + icon_center_offset（100% DPI +24），不是项坐标本身
+        let cx = crate::app::appearance::icon_center_offset(vw);
+        let left = first + cx - vw / 2;
+        let right = f.w - (last + cx + vw - vw / 2);
         assert!((right - left).abs() <= 1, "left={left} right={right}");
+        // 显式钉住视觉留白相等（旧实现按项坐标起算，右边比左边多 vw/2-cx = 6px）
+        assert_eq!((left, right), (27, 28));
     }
 
     #[test]
@@ -1504,17 +1535,20 @@ mod tests {
     }
 
     /// 溢出滚动偏移 scroll_row 按整行移动网格：同一屏幕位置高亮到下一行图标，
-    /// 目标格矩形仍贴在当前可见位置（不跑到围栏外）；scroll_row 超出总行数时夹紧
+    /// 目标格矩形仍贴在当前可见位置（不跑到围栏外）；scroll_row 与图标布局共用同一套
+    /// `clamp_scroll_row` 夹紧（超出 max_scroll 不会错位，放得下的围栏滚动行恒为 0）
     #[test]
     fn drop_hover_applies_scroll_row_offset() {
-        // 9 颗 3 列 3 行：高度 340 刚好三行全放下（不触发溢出隐藏），专测高亮下标随滚动偏移
-        let mut app = app_with(vec![fence(1, 100, 100, 324, 340, 9)]);
+        // 9 颗 3 列 3 行、高 300 只放得下 2 行 → 可滚动 1 行
+        let mut app = app_with(vec![fence(1, 100, 100, 324, 300, 9)]);
         let f = app.fence(1).unwrap().clone();
         let (cw, ch) = app.cell_for(&f);
-        let cells = app.icon_cell_positions(&f);
         let vw = app.icon_visual_w();
         let cols = app.cols_for(&f);
         assert_eq!(cols, 3);
+        let gx = app.grid_left(&f);
+        let top = f.y + f.content_top_offset() + CELL_PAD_TOP;
+        let cells = app.icon_cell_positions(&f);
         // 未滚动：第一可见行是图标 0..2
         let probe_x = cells[1].0 + cw / 2;
         let probe_y = cells[1].1 + ch / 2;
@@ -1526,18 +1560,29 @@ mod tests {
         let h1 = app.drop_hover_at(probe_x, probe_y).unwrap();
         assert_eq!(h1.index, 1 + cols);
         assert_eq!(h1.rect, card1);
-        // 滚动 2 行：指向原第 2 行位置的指针高亮最后一行图标 6..8（第 3 列 → 下标 8）
-        let card8 = drop_card_rect(cells[8].0, cells[1].1, cw, ch, vw);
-        for sr in [2, 99] {
-            app.cfg.fences[0].scroll_row = sr;
-            let h = app.drop_hover_at(cells[3].0 + cw / 2, cells[3].1 + ch / 2).unwrap();
-            assert_eq!(h.index, 8, "scroll_row={sr}");
-            assert_eq!(h.rect, card8, "scroll_row={sr}");
-        }
+        // 越界 scroll_row（99）夹紧到 max_scroll=1，不能继续上移错位
+        app.cfg.fences[0].scroll_row = 99;
+        let h99 = app.drop_hover_at(probe_x, probe_y).unwrap();
+        assert_eq!((h99.index, h99.rect), (h1.index, h1.rect));
+        // 最后一行最右格（图标 8）落在可见区第 2 行第 3 列
+        let cell8 = (gx + 2 * cw, top + ch);
+        let h8 = app
+            .drop_hover_at(cell8.0 + cw / 2, cell8.1 + ch / 2)
+            .unwrap();
+        assert_eq!(h8.index, 8);
+        assert_eq!(h8.rect, drop_card_rect(cell8.0, cell8.1, cw, ch, vw));
         // 目标格始终在可见内容区内，不越出面板
         let f = app.fence(1).unwrap().clone();
         let h = app.drop_hover_at(f.x + 5, f.y + TITLE_H + 5).unwrap();
         assert!(h.rect.1 >= f.y + TITLE_H && h.rect.1 + h.rect.3 <= f.y + f.h);
+        // 放得下的围栏（高 340，3 行全放得下）：scroll_row 无论多大都不该错位高亮
+        let mut fits = app_with(vec![fence(1, 100, 100, 324, 340, 9)]);
+        fits.cfg.fences[0].scroll_row = 99;
+        let ff = fits.fence(1).unwrap().clone();
+        let fc = fits.icon_cell_positions(&ff);
+        let probe = (fc[1].0 + cw / 2, fc[1].1 + ch / 2);
+        let hf = fits.drop_hover_at(probe.0, probe.1).unwrap();
+        assert_eq!(hf.index, 1);
     }
 
     /// 重叠围栏取最上层（后加入）的；上层折叠后回落到下层；spacing_scale 改变步进与列数时
@@ -1608,7 +1653,7 @@ mod tests {
         let gx = app.grid_left(&f);
         let top = f.y + f.content_top_offset() + CELL_PAD_TOP;
         assert_eq!((cw, ch), (91, 91));
-        assert_eq!(gx, 141);
+        assert_eq!(gx, 146);
         assert_eq!(top, 146);
         // 未滚动：前两行可见（0..6），第三行 6..8 停放到左上角并隐藏
         let cells0 = app.icon_cell_positions(&f);
@@ -1762,8 +1807,8 @@ mod tests {
         assert_eq!(scrolled, all);
     }
 
-    /// 右键分层：图标格内实际内容盒算图标（放行 Explorer 原生图标菜单），
-    /// 格子透明边距算围栏空白（弹围栏菜单），不能漏给系统桌面菜单；隐藏围栏不命中
+    /// 右键分层：图标真实项框内算图标（放行 Explorer 原生图标菜单），
+    /// 项框外的空白 / 边距算围栏本体（可拖围栏），不能漏给系统桌面菜单；隐藏围栏不命中
     #[test]
     fn right_click_layers_icon_tight_box_vs_fence_blank_area() {
         let mut app = app_with(vec![fence(1, 100, 100, 324, 300, 1)]);
@@ -1772,26 +1817,62 @@ mod tests {
         let (cw, ch) = app.cell_for(&f);
         app.icon_screen = vec![("i0".to_string(), ix, iy)];
         app.rebuild_icon_screen_index();
-        // 内容盒中心：hit_test 放行给图标（None），但紧命中为 true → Explorer 原生图标菜单
+        // 图标中心：hit_test 放行给 Explorer（None），紧命中为 true
         let center = (ix + cw / 2, iy + ch / 2);
         assert_eq!(app.hit_test(center), None);
         assert!(app.icon_tight_hit(center.0, center.1));
-        // 格子的透明边距：hit_test 仍放行，但不算图标 → 归属围栏（弹围栏菜单）
-        let edge = (ix + cw - 1, iy + ch / 2);
-        assert_eq!(app.hit_test(edge), None);
-        assert!(!app.icon_tight_hit(edge.0, edge.1));
-        assert_eq!(app.visible_fence_at(edge.0, edge.1), Some(1));
+        // 真实项框内、可视线条外（左侧标签边）：hit_test 仍放行 Explorer，但不算紧命中
+        let item_edge = (ix - 10, iy + ch / 2);
+        assert_eq!(app.hit_test(item_edge), None);
+        assert!(!app.icon_tight_hit(item_edge.0, item_edge.1));
+        assert_eq!(app.visible_fence_at(item_edge.0, item_edge.1), Some(1));
+        // 项框右侧之外（旧实现把整格 91 宽都当图标）：不再是图标，落回围栏本体
+        let blank = (ix + 70, iy + ch / 2);
+        assert_eq!(app.hit_test(blank), Some((1, HitKind::Body)));
+        assert!(!app.icon_tight_hit(blank.0, blank.1));
+        assert_eq!(app.visible_fence_at(blank.0, blank.1), Some(1));
         // 围栏外空白：既不是图标也不是围栏
         assert!(!app.icon_tight_hit(900, 900));
         assert_eq!(app.visible_fence_at(900, 900), None);
         // 速隐遮盖：围栏与所有图标都不参与右键判定
         app.icons_hidden = true;
         assert!(!app.icon_tight_hit(center.0, center.1));
-        assert_eq!(app.visible_fence_at(edge.0, edge.1), None);
+        assert_eq!(app.visible_fence_at(item_edge.0, item_edge.1), None);
         app.icons_hidden = false;
         // 非当前页：围栏与归属图标都不命中
         app.cfg.active_page = 2;
         assert!(!app.icon_tight_hit(center.0, center.1));
-        assert_eq!(app.visible_fence_at(edge.0, edge.1), None);
+        assert_eq!(app.visible_fence_at(item_edge.0, item_edge.1), None);
+    }
+
+    /// 图标项框水平以「位图中心（项坐标 + icon_center_offset）」居中、宽 = 桌面列宽：
+    /// 自由图标项坐标 (14,2)、桌面格 76×100 时真实格是 [0,76)，不是 [14,90)
+    #[test]
+    fn icon_item_hit_box_is_centered_on_icon_center_not_item_left() {
+        let mut app = app_with(vec![]);
+        app.cell_w = 76;
+        app.cell_h = 100;
+        app.icon_screen = vec![("a".to_string(), 14, 2)];
+        app.rebuild_icon_screen_index();
+        assert!(app.icon_hit_cached(0, 50), "真实格左边缘应命中");
+        assert!(app.icon_hit_cached(75, 50), "真实格右边缘应命中");
+        assert!(!app.icon_hit_cached(76, 50), "下一列起点不属于该图标");
+        // 图标本体 60 宽围绕中心 38：8..68
+        assert!(app.icon_tight_hit(8, 50));
+        assert!(app.icon_tight_hit(67, 50));
+        assert!(!app.icon_tight_hit(7, 50));
+        assert!(!app.icon_tight_hit(68, 50));
+        assert_eq!(app.icon_cached_at(0, 50), Some("a"));
+        assert_eq!(app.icon_cached_at(76, 50), None);
+        // 归属图标同样用桌面列宽包围图标中心，而不是围栏格步进 91 从项坐标起算
+        let mut f = fence(1, 100, 100, 324, 300, 1);
+        f.icons = vec!["a".to_string()];
+        app.cfg.fences = vec![f.clone()];
+        let (ix, iy) = app.icon_cell_positions(&f)[0];
+        app.icon_screen = vec![("a".to_string(), ix, iy)];
+        app.rebuild_icon_screen_index();
+        assert!(app.icon_hit_cached(ix - 14, iy + 10));
+        assert!(!app.icon_hit_cached(ix + 62, iy + 10));
+        assert_eq!(app.icon_cached_at(ix - 14, iy + 10), Some("a"));
     }
 }

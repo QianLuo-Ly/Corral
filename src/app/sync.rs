@@ -5,6 +5,69 @@ use super::*;
 /// 同目标图标移动提交后的宽限期（毫秒）：Explorer 的移动补间还没走完时不要重复提交
 const MOVE_GRACE_MS: u64 = 900;
 
+/// 把一次拖放要提交的图标移动拆成两组：
+/// - `slides`：需要 180ms 滑行补间的（从桌面当前位置滑到目标格）；
+/// - `direct`：直接落位提交的（溢出隐藏行的停放点不做滑行，以及实际位置缺失/已到位的保守项）。
+/// 关键：即使有图标在滑行，直接落位的那部分也必须立刻提交，不能跟着补间一起丢到下一拍轮询。
+fn split_slide_moves(
+    moves: &[(i32, i32, i32)],
+    actual: &[(i32, String, i32, i32)],
+    is_park: impl Fn(i32, i32) -> bool,
+    now: Instant,
+) -> (Vec<SlideItem>, Vec<(i32, i32, i32)>) {
+    let mut slides: Vec<SlideItem> = Vec::new();
+    let mut direct: Vec<(i32, i32, i32)> = Vec::new();
+    for &(idx, hx, hy) in moves {
+        // 停放点在围栏左上角：直接从桌面当前位置提交，不做滑行补间（从桌面滑到角落很怪）
+        if is_park(hx, hy) {
+            direct.push((idx, hx, hy));
+            continue;
+        }
+        match actual.iter().find(|(i, _, _, _)| *i == idx) {
+            Some(&(_, _, ax, ay)) if (ax - hx).abs() > 2 || (ay - hy).abs() > 2 => {
+                slides.push(SlideItem { idx, from: (ax, ay), to: (hx, hy), start: now });
+            }
+            _ => direct.push((idx, hx, hy)),
+        }
+    }
+    (slides, direct)
+}
+
+/// 清理桌面已不存在的归属图标。
+/// - `actual` 为空（Explorer 刷新 / 重建桌面视图瞬间偶发读到 0 项）直接跳过，绝不清归属；
+/// - 某颗图标这一拍没读到先记入 `pending` 保留归属，连续两拍都缺失才真正移除；
+/// - 重新读到则从 `pending` 移出。返回是否真的移除了图标。
+fn prune_missing_icons(
+    fences: &mut [FenceConfig],
+    actual: &[(i32, String, i32, i32)],
+    pending: &mut HashSet<String>,
+) -> bool {
+    if actual.is_empty() {
+        pending.clear();
+        return false;
+    }
+    let mut still_pending = HashSet::new();
+    let mut changed = false;
+    for f in fences.iter_mut() {
+        let before = f.icons.len();
+        f.icons.retain(|n| {
+            if actual.iter().any(|(_, name, _, _)| name == n) {
+                return true;
+            }
+            if pending.contains(n) {
+                return false;
+            }
+            still_pending.insert(n.clone());
+            true
+        });
+        if f.icons.len() != before {
+            changed = true;
+        }
+    }
+    *pending = still_pending;
+    changed
+}
+
 impl App {
     /// 把真实桌面图标与围栏布局对齐。返回 (需要重绘/改尺寸的围栏 id, 配置是否变化)
     /// drop 只在用户把桌面图标拖放结束时传入：(按下时锁定的图标名, 松手屏幕坐标)。
@@ -67,14 +130,10 @@ impl App {
         // 变化后设置了自动排序的围栏需要立刻重排
         let mut ownership_changed = false;
 
-        // 1. 清理已经不存在的图标
-        for f in &mut self.cfg.fences {
-            let before = f.icons.len();
-            f.icons.retain(|n| actual.iter().any(|(_, name, _, _)| name == n));
-            if f.icons.len() != before {
-                changed = true;
-                ownership_changed = true;
-            }
+        // 1. 清理已经不存在的图标（空列表 / 残缺读取不清归属，缺失项连续两拍确认才移除）
+        if prune_missing_icons(&mut self.cfg.fences, &actual, &mut self.ownership_missing) {
+            changed = true;
+            ownership_changed = true;
         }
 
         // 2. 首次接管：备份原始布局
@@ -235,28 +294,21 @@ impl App {
             let mut started = false;
             if can_slide {
                 let now = Instant::now();
-                let mut slides: Vec<SlideItem> = Vec::new();
-                for &(idx, hx, hy) in &moves {
-                    // 溢出隐藏行停在停放点：直接落位提交，不做滑行补间（从桌面滑到角落会很怪）
-                    if self.cfg.fences.iter().any(|ff| (hx, hy) == icon_park_pos(ff)) {
-                        continue;
-                    }
-                    if let Some((_, _, ax, ay)) = actual.iter().find(|(i, _, _, _)| *i == idx)
-                        && ((ax - hx).abs() > 2 || (ay - hy).abs() > 2) {
-                            slides.push(SlideItem {
-                                idx,
-                                from: (*ax, *ay),
-                                to: (hx, hy),
-                                start: now,
-                            });
-                        }
-                }
+                let (slides, direct) = split_slide_moves(&moves, &actual, |x, y| {
+                    self.cfg.fences.iter().any(|ff| (x, y) == icon_park_pos(ff))
+                }, now);
                 if !slides.is_empty() {
                     self.slides = slides;
                     self.slides_hold = None;
                     self.publish_slide_pins(now);
                     unsafe { crate::platform::ensure_reflow_timer() };
                     started = true;
+                    // 不滑行的项（如被挤到停放点的隐藏行图标）必须立即落位：
+                    // 不能因为别的图标在滑行就丢给 1500ms 轮询，那会让它停在旧位置一会儿
+                    if !direct.is_empty()
+                        && let Some(d) = self.desk.as_ref() {
+                            d.apply_moves(&direct);
+                        }
                 }
             }
             if !started
@@ -356,8 +408,7 @@ impl App {
             None => return,
         };
         let visual_w = (((self.cell_w.max(1) as f32) * (60.0 / 76.0)).round() as i32).max(1);
-        let span = (cols - 1) * cell_w + visual_w;
-        let gx = (fw - span).max(0) / 2;
+        let gx = super::appearance::grid_left_offset(fw, cols, cell_w, visual_w);
         let top = content_top + CELL_PAD_TOP;
         // 格子局部坐标（相对围栏原点）：可见行按滚动行上移，隐藏行停在左上角停放点
         let locals: Vec<(i32, i32)> = (0..n_icons)
@@ -532,22 +583,28 @@ impl App {
         true
     }
 
-    /// 把桌面图标移回首次接管前的快照位置并清空所有归属（右键菜单「还原桌面图标位置」/ --restore）
+    /// 把桌面图标移回首次接管前的快照位置并清空所有归属（右键菜单「还原桌面图标位置」/ --restore）。
+    /// 只有确实读到了桌面图标并提交了位置还原才清归属；桌面读取失败时保留归属，
+    /// 否则会出现「图标没动、围栏归属全丢」的状态。
     pub fn restore_desktop(&mut self) {
-        self.restore_positions_only();
+        if !self.restore_positions_only() {
+            log_warn!("桌面图标读取失败，取消还原并保留围栏归属");
+            return;
+        }
         for f in &mut self.cfg.fences {
             f.icons.clear();
         }
         self.save();
     }
 
-    /// 只把图标移回快照位置、保留围栏归属（退出时收拾桌面用，下次启动还能恢复原样）
-    pub fn restore_positions_only(&mut self) {
+    /// 只把图标移回快照位置、保留围栏归属（退出时收拾桌面用，下次启动还能恢复原样）。
+    /// 读不到桌面图标或没有快照时返回 false 且不做任何改动。
+    pub fn restore_positions_only(&mut self) -> bool {
         let Some(backup) = self.cfg.desktop_backup.clone() else {
-            return;
+            return false;
         };
         if let Some(d) = self.desk.as_ref() {
-            let Some(actual) = d.read_icons() else { return };
+            let Some(actual) = d.read_icons() else { return false };
             let mut moves: Vec<(i32, i32, i32)> = Vec::new();
             for b in &backup {
                 if let Some(ic) = actual.iter().find(|i| i.name == b.name) {
@@ -560,5 +617,77 @@ impl App {
         self.expected = backup.iter().map(|b| (b.name.clone(), (b.x, b.y))).collect();
         self.icon_screen = backup.iter().map(|b| (b.name.clone(), b.x, b.y)).collect();
         self.rebuild_icon_screen_index();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actual(names: &[&str]) -> Vec<(i32, String, i32, i32)> {
+        names.iter().enumerate().map(|(i, n)| (i as i32, n.to_string(), 0, 0)).collect()
+    }
+
+    fn fence_with(icons: &[&str]) -> FenceConfig {
+        FenceConfig { id: 1, icons: icons.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn prune_missing_icons_ignores_empty_actual_snapshot() {
+        let mut fences = vec![fence_with(&["a", "b"])];
+        let mut pending = HashSet::new();
+        assert!(!prune_missing_icons(&mut fences, &[], &mut pending));
+        assert_eq!(fences[0].icons, vec!["a", "b"], "空列表（Explorer 刷新瞬间）绝不能清空归属");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn prune_missing_icons_requires_two_consecutive_missing_polls() {
+        let mut fences = vec![fence_with(&["a", "b"])];
+        let mut pending = HashSet::new();
+        // 第一拍 b 缺失：先保留归属并登记待确认
+        assert!(!prune_missing_icons(&mut fences, &actual(&["a"]), &mut pending));
+        assert_eq!(fences[0].icons, vec!["a", "b"]);
+        assert!(pending.contains("b"));
+        // 第二拍仍缺失：确认删除
+        assert!(prune_missing_icons(&mut fences, &actual(&["a"]), &mut pending));
+        assert_eq!(fences[0].icons, vec!["a"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn park_moves_apply_directly_while_cell_moves_slide() {
+        let actual = vec![
+            (0, "a".to_string(), 100, 100),
+            (1, "b".to_string(), 300, 300),
+        ];
+        // a 滑到格子里；b 是溢出隐藏行 → 应直接提交到停放点 (fx+2, fy+2)
+        let moves = vec![(0, 140, 120), (1, 502, 302)];
+        let (slides, direct) = split_slide_moves(&moves, &actual, |x, y| (x, y) == (502, 302), Instant::now());
+        assert_eq!(slides.len(), 1);
+        assert_eq!((slides[0].idx, slides[0].to), (0, (140, 120)));
+        assert_eq!(direct, vec![(1, 502, 302)]);
+        // 没有可滑行的项（只有停放点）→ 全部直接提交
+        let (slides, direct) =
+            split_slide_moves(&[(1, 502, 302)], &actual, |x, y| (x, y) == (502, 302), Instant::now());
+        assert!(slides.is_empty());
+        assert_eq!(direct, vec![(1, 502, 302)]);
+        // 已到位的项（delta <= 2）不启动滑行，直接提交
+        let (slides, direct) = split_slide_moves(&[(0, 101, 101)], &actual, |_, _| false, Instant::now());
+        assert!(slides.is_empty());
+        assert_eq!(direct, vec![(0, 101, 101)]);
+    }
+
+    #[test]
+    fn prune_missing_icons_clears_pending_when_icon_reappears() {
+        let mut fences = vec![fence_with(&["a", "b"])];
+        let mut pending = HashSet::new();
+        assert!(!prune_missing_icons(&mut fences, &actual(&["a"]), &mut pending));
+        assert!(pending.contains("b"));
+        // 下一拍又读到了 b（上一拍只是瞬时残缺）：归属保留、待确认清空
+        assert!(!prune_missing_icons(&mut fences, &actual(&["a", "b"]), &mut pending));
+        assert_eq!(fences[0].icons, vec!["a", "b"]);
+        assert!(pending.is_empty());
     }
 }

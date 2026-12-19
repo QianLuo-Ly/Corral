@@ -153,6 +153,10 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                     let tmp_rgn = CreateRectRgn(0, 0, 0, 0);
                     if !keep_rgn.0.is_null() {
                         for ki in 0..snap.keep_count {
+                            if snap.keep_hidden_at(ki) {
+                                // 非当前页围栏的归属图标不可见，不能从面板覆盖区里给它们挖洞
+                                continue;
+                            }
                             let idx = snap.keep[ki] as usize;
                             let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                             let ok = SendMessageW(
@@ -262,6 +266,11 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                 return ret;
             }
             let spec = cd.nmcd.dwItemSpec;
+            // 非当前桌面页围栏的归属图标：整项不画（靠逐项标志位隐藏，不再依赖几何隐藏矩形，
+            // 这样跨页围栏位置重叠时不会把当前页围栏的图标一并裁掉）
+            if snap.is_keep_hidden(spec) {
+                return LRESULT(ret.0 | CDRF_SKIPDEFAULT as isize);
+            }
             // 这一项马上会被重画（无论是否钉住）：先撤掉它的旧定格像素，避免拖拽期间
             // 某一帧该图标被裁掉（完全藏进折叠条 / 面板下）后，旧像素还被 WM_PAINT 补回屏幕上。
             // 若钉住且可见，下面的 FRAME_TARGETS 会在 POSTPAINT 用这一帧的新像素重新登记。
@@ -337,8 +346,11 @@ pub(crate) unsafe extern "system" fn defview_subclass(
             // 把该项绘制裁剪到自己的格子里，标签只保留能完整放下的行数（对标 Fences 逐项裁剪
             // rcIconClipped），避免长名字压住邻居。
             let mut cell_clip: Option<RECT> = None;
-            if snap.is_kept(spec) && snap.cell_w > 0 && snap.cell_h > 0 {
-                let cell_bottom = item.top + snap.cell_h;
+            if let Some((cw, ch)) = snap.keep_cell(spec)
+                && cw > 0
+                && ch > 0
+            {
+                let cell_bottom = item.top + ch;
                 if item.bottom > cell_bottom {
                     let line_h = icon_title_line_h().max(1);
                     let label_top = item_label_top(lv, spec)
@@ -346,10 +358,14 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                         .unwrap_or(cell_bottom - 2 * line_h);
                     let lines = ((cell_bottom - label_top) / line_h).max(0);
                     let bottom = (label_top + lines * line_h).min(cell_bottom).max(item.top);
+                    // 水平以项矩形中心（= 图标本体水平中心）对称裁到格子宽度：
+                    // item.left 是 Explorer 项矩形左边，不等于围栏格子左边，直接用
+                    // item.left + cell_w 会随 spacing_scale 左右偏移
+                    let cx = (item.left + item.right) / 2;
                     cell_clip = Some(RECT {
-                        left: item.left,
+                        left: cx - cw / 2,
                         top: item.top,
-                        right: item.left + snap.cell_w,
+                        right: cx + cw - cw / 2,
                         bottom,
                     });
                 }
@@ -451,7 +467,8 @@ pub(crate) unsafe fn point_hidden(x: i32, y: i32) -> bool {
         if !ScreenToClient(lv, &mut cpt).as_bool() {
             return false;
         }
-        // 只有落在某块面板实际可见区域里才可能被遮挡（折叠态面板只有标题条）
+        // 只有落在某块面板实际可见区域里才可能被遮挡（折叠态面板只有标题条）；
+        // 非当前页围栏没有面板，但其归属图标带隐藏标志仍要整项让点击穿透
         let mut in_panel = false;
         for c in &snap.cover[..snap.cover_count] {
             if cpt.x >= c[0] && cpt.x < c[0] + c[2] && cpt.y >= c[1] && cpt.y < c[1] + c[3] {
@@ -459,13 +476,15 @@ pub(crate) unsafe fn point_hidden(x: i32, y: i32) -> bool {
                 break;
             }
         }
-        if !in_panel {
+        if !in_panel && !snap.has_hidden_keep {
             return false;
         }
-        // 面板矩形内的归属图标仍然可点：按它的真实（或钉住后的）项矩形把点排除出隐藏区
         if snap.keep_count == 0 {
-            return true;
+            return in_panel;
         }
+        // 面板矩形内的归属图标仍然可点：按它的真实（或钉住后的）项矩形把点排除出隐藏区；
+        // 带隐藏标志（非当前页）的项反过来让点击穿透，但当前可见的归属图标优先
+        let mut hidden_item_hit = false;
         for ki in 0..snap.keep_count {
             let idx = snap.keep[ki] as usize;
             let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -495,14 +514,21 @@ pub(crate) unsafe fn point_hidden(x: i32, y: i32) -> bool {
                 }
             }
             let r = shift_rect(rc, dx, dy);
+            let inside = cpt.x >= r.left && cpt.x < r.right && cpt.y >= r.top && cpt.y < r.bottom;
+            if snap.keep_hidden_at(ki) {
+                if inside {
+                    hidden_item_hit = true;
+                }
+                continue;
+            }
             if snap.fully_hidden(&r) {
                 continue;
             }
-            if cpt.x >= r.left && cpt.x < r.right && cpt.y >= r.top && cpt.y < r.bottom {
+            if inside {
                 return false;
             }
         }
-        true
+        hidden_item_hit || in_panel
     }
 }
 

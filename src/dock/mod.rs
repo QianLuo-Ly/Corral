@@ -94,11 +94,8 @@ struct Dock {
     /// 当前提交给钩子的隐藏矩形与钉住项（内容变化才整体重写）
     hidden: Vec<(i32, i32, i32, i32)>,
     pins: Vec<(i32, i32, i32)>,
-    /// 归属图标项索引（允许画在面板之上的图标）
-    keep: Vec<u32>,
-    /// 围栏图标格子宽高（像素）：钩子用它把归属图标的长标签裁剪在格子内
-    cell_w: i32,
-    cell_h: i32,
+    /// 归属图标项索引与所属围栏的有效格子宽高（允许画在面板之上的图标），末项为标志位
+    keep: Vec<(u32, i32, i32, u8)>,
     /// 是否隐藏桌面快捷方式箭头（写入共享内存由 DLL 清 overlay 位）
     hide_arrows: bool,
     /// 上一次提交的钉子（重绘时把它们的旧位置一并算进脏矩形）
@@ -198,11 +195,12 @@ unsafe fn write_shared(d: &mut Dock) {
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).panel_count), pn as u32);
         let kc = d.keep.len().min(MAX_KEEP);
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).keep_count), kc as u32);
-        for (i, k) in d.keep.iter().take(kc).enumerate() {
-            (*s).keep[i] = *k;
+        for (i, &(idx, cw, ch, fl)) in d.keep.iter().take(kc).enumerate() {
+            (*s).keep[i] = idx;
+            (*s).keep_cell_w[i] = cw.clamp(0, i16::MAX as i32) as i16;
+            (*s).keep_cell_h[i] = ch.clamp(0, i16::MAX as i32) as i16;
+            (*s).keep_flags[i] = fl;
         }
-        (*s).keep_cell_w = d.cell_w;
-        (*s).keep_cell_h = d.cell_h;
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).hide_arrows), d.hide_arrows as u32);
         (*s).ack_hwnd = ACK_HWND.load(Ordering::Relaxed);
         let nv = d.version.wrapping_add(2) & !1;
@@ -247,10 +245,12 @@ pub fn set_pins(pins: &[(i32, i32, i32)]) {
     publish(None, Some(pins), None);
 }
 
-/// 更新「归属图标」集合：(ListView 项索引) 与围栏格子尺寸（像素，用于把长文件名标签裁在格内）。
-/// 面板会盖住不归属任何围栏的桌面图标，这些归属图标必须留在面板之上。
-pub fn set_keep(keep: &[u32], cell_w: i32, cell_h: i32) {
-    publish(None, None, Some((keep, cell_w, cell_h)));
+/// 更新「归属图标」集合：每项 = (ListView 项索引, 所属围栏有效格子宽, 有效格子高, 标志位)。
+/// 面板会盖住不归属任何围栏的桌面图标，这些归属图标必须留在面板之上；格子尺寸逐项携带，
+/// 因为 `spacing_scale` 逐围栏不同，钩子按各自格子把长文件名标签裁在格内。
+/// 非当前桌面页围栏的归属图标带 `KEEP_FLAG_HIDDEN`：钩子整项跳过绘制并让点击穿透。
+pub fn set_keep(keep: &[(u32, i32, i32, u8)]) {
+    publish(None, None, Some(keep));
 }
 
 /// 更新「隐藏桌面快捷方式箭头」开关：写进共享内存并立刻通知钩子同步（不等下一次重绘）。
@@ -425,7 +425,7 @@ pub fn panel_busy() -> bool {
 fn publish(
     hidden: Option<&[(i32, i32, i32, i32)]>,
     pins: Option<&[(i32, i32, i32)]>,
-    keep: Option<(&[u32], i32, i32)>,
+    keep: Option<&[(u32, i32, i32, u8)]>,
 ) {
     let Ok(mut guard) = DOCK.lock() else { return };
     let Some(d) = guard.as_mut() else { return };
@@ -467,11 +467,9 @@ fn publish(
             d.pins = p.to_vec();
             changed = true;
         }
-    if let Some((k, cw, ch)) = keep
-        && (d.keep != k || d.cell_w != cw || d.cell_h != ch) {
+    if let Some(k) = keep
+        && d.keep != k {
             d.keep = k.to_vec();
-            d.cell_w = cw;
-            d.cell_h = ch;
             changed = true;
             // 归属变化只需要重画「归属状态真正变了的那几个图标」，由调用方
             // （push_visual_clip）按变化的项提交精确脏矩形；这里绝不把整块面板标脏——
