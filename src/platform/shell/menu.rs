@@ -118,8 +118,6 @@ pub(crate) unsafe fn finish_pending_fence() {
     }
 }
 
-/// 悬停/拖拽缩放边角时切系统缩放光标，返回光标句柄供定时器持续维持
-
 pub(crate) unsafe fn show_menu(hwnd: HWND, fence_id: u32) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -473,11 +471,10 @@ pub(crate) unsafe fn exec_cmd(hwnd: HWND, fence_id: u32, cmd: usize, anchor: Opt
                     brightness: f.brightness,
                     opacity: f.opacity,
                 });
-                if let Some(c) = snap {
-                    if let Ok(mut g) = COLOR_CLIP.lock() {
+                if let Some(c) = snap
+                    && let Ok(mut g) = COLOR_CLIP.lock() {
                         *g = Some(c);
                     }
-                }
             }
             CMD_PASTE_COLOR => {
                 let clip = COLOR_CLIP.lock().ok().and_then(|g| *g);
@@ -688,7 +685,7 @@ pub(crate) unsafe fn exec_cmd(hwnd: HWND, fence_id: u32, cmd: usize, anchor: Opt
             CMD_PORTAL_UNBIND => {
                 crate::platform::unbind(fence_id);
             }
-            c if c >= CMD_PAGE_BASE && c < CMD_PAGE_BASE + 16 => {
+            c if (CMD_PAGE_BASE..CMD_PAGE_BASE + 16).contains(&c) => {
                 // 桌面页切换（托盘 / 桌面菜单）
                 let idx = c - CMD_PAGE_BASE;
                 let pid = app::app().try_borrow().ok().and_then(|a| a.page_list().get(idx).map(|(id, _)| *id));
@@ -696,7 +693,7 @@ pub(crate) unsafe fn exec_cmd(hwnd: HWND, fence_id: u32, cmd: usize, anchor: Opt
                     switch_active_page(pid);
                 }
             }
-            c if c >= CMD_MOVE_PAGE_BASE && c < CMD_MOVE_PAGE_BASE + 16 => {
+            c if (CMD_MOVE_PAGE_BASE..CMD_MOVE_PAGE_BASE + 16).contains(&c) => {
                 // 围栏右键「移动到页面」：改归属页并立即刷新显隐 / 裁剪
                 let idx = c - CMD_MOVE_PAGE_BASE;
                 let pid = app::app().try_borrow().ok().and_then(|a| a.page_list().get(idx).map(|(id, _)| *id));

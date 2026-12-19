@@ -239,7 +239,6 @@ pub(crate) fn sync_portals() {
 }
 
 /// 读取围栏绑定文件夹的路径（主线菜单据此决定显示「绑定文件夹…」还是「解除 Folder Portal」）
-#[allow(dead_code)]
 pub(crate) fn portal_path(fence_id: u32) -> Option<String> {
     let c = app::try_app()?;
     let a = c.try_borrow().ok()?;
@@ -247,7 +246,6 @@ pub(crate) fn portal_path(fence_id: u32) -> Option<String> {
 }
 
 /// 该围栏是否已绑定 Folder Portal
-#[allow(dead_code)]
 pub(crate) fn has_portal(fence_id: u32) -> bool {
     portal_path(fence_id).is_some()
 }
@@ -255,7 +253,6 @@ pub(crate) fn has_portal(fence_id: u32) -> bool {
 /// 弹出「选择文件夹」对话框，把选中的文件夹绑定为该围栏的 Folder Portal：
 /// 写 `portal_path`、清空原有桌面图标归属（让图标回到桌面空闲网格）、保存并同步。
 /// 返回是否成功绑定。
-#[allow(dead_code)]
 pub(crate) fn bind_dialog(fence_id: u32) -> bool {
     let prev = portal_path(fence_id);
     if app::try_app()
@@ -287,7 +284,6 @@ pub(crate) fn bind_dialog(fence_id: u32) -> bool {
 }
 
 /// 解除围栏的 Folder Portal（清空 `portal_path`、销毁门户窗口、保存）
-#[allow(dead_code)]
 pub(crate) fn unbind(fence_id: u32) {
     let changed = {
         let Some(c) = app::try_app() else { return };
@@ -312,7 +308,6 @@ pub(crate) fn unbind(fence_id: u32) {
 
 /// 围栏标题菜单里的 Folder Portal 子菜单入口（绑定后可用）：在光标处弹出
 /// 「打开文件夹 / 在资源管理器中打开 / 刷新 / 解除 Folder Portal」
-#[allow(dead_code)]
 pub(crate) fn portal_context_menu(fence_id: u32) {
     if portal_path(fence_id).is_none() {
         return;
@@ -392,8 +387,8 @@ unsafe fn sync_once() {
         // App 正被可变借用（跨进程同步 / 长操作中）时读不到状态：这一拍直接跳过，
         // 绝不能把「读不到」当成「所有围栏都解绑了」去销毁门户窗口
         let mut state_ok = false;
-        if let Some(c) = app::try_app() {
-            if let Ok(a) = c.try_borrow() {
+        if let Some(c) = app::try_app()
+            && let Ok(a) = c.try_borrow() {
                 state_ok = true;
                 dragging = a.drag.is_some();
                 let active_page = a.cfg.active_page;
@@ -425,7 +420,6 @@ unsafe fn sync_once() {
                     snaps.push(Snap { id: f.id, path: path.to_string(), rect });
                 }
             }
-        }
         if !state_ok {
             return;
         }
@@ -458,7 +452,7 @@ unsafe fn sync_once() {
             }
             // 2. 新建 / 定位 / 显示隐藏
             for s in &snaps {
-                if !g.portals.contains_key(&s.id) {
+                if let std::collections::hash_map::Entry::Vacant(e) = g.portals.entry(s.id) {
                     let Ok(hm) = GetModuleHandleW(None) else { continue };
                     let hinst = HINSTANCE(hm.0);
                     let title = to_wide(&format!("Corral Portal - {}", s.path));
@@ -477,25 +471,22 @@ unsafe fn sync_once() {
                         None,
                     ) {
                         Ok(hwnd) => {
-                            g.portals.insert(
-                                s.id,
-                                Portal {
-                                    hwnd: hwnd.0 as isize,
-                                    path: s.path.clone(),
-                                    entries: Vec::new(),
-                                    readable: true,
-                                    stamp: None,
-                                    read_once: false,
-                                    last_poll: 0,
-                                    shown: false,
-                                    rect: (0, 0, 0, 0),
-                                    scroll: 0,
-                                    selected: None,
-                                    hover: None,
-                                    tracking: false,
-                                    bg: None,
-                                },
-                            );
+                            e.insert(Portal {
+                                hwnd: hwnd.0 as isize,
+                                path: s.path.clone(),
+                                entries: Vec::new(),
+                                readable: true,
+                                stamp: None,
+                                read_once: false,
+                                last_poll: 0,
+                                shown: false,
+                                rect: (0, 0, 0, 0),
+                                scroll: 0,
+                                selected: None,
+                                hover: None,
+                                tracking: false,
+                                bg: None,
+                            });
                         }
                         Err(e) => {
                             log_warn!("创建 Folder Portal 窗口失败: {e}");
@@ -627,16 +618,14 @@ fn poll_dir(p: &mut Portal) {
     if changed {
         p.entries = entries;
         p.readable = readable;
-        if let Some(sel) = p.selected {
-            if sel >= p.entries.len() {
+        if let Some(sel) = p.selected
+            && sel >= p.entries.len() {
                 p.selected = None;
             }
-        }
-        if let Some(h) = p.hover {
-            if h >= p.entries.len() {
+        if let Some(h) = p.hover
+            && h >= p.entries.len() {
                 p.hover = None;
             }
-        }
         invalidate_portal(p);
     }
 }
@@ -696,15 +685,11 @@ unsafe fn load_icon_handle(key: &str, full_path: &str, is_dir: bool) -> isize {
                 size_of::<SHFILEINFOW>() as u32,
                 SHGFI_SYSICONINDEX,
             ) != 0
-            {
-                if let Ok(list) = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32) {
-                    if let Ok(hicon) = list.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0 as u32) {
-                        if !hicon.0.is_null() {
+                && let Ok(list) = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32)
+                    && let Ok(hicon) = list.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0)
+                        && !hicon.0.is_null() {
                             return hicon.0 as isize;
                         }
-                    }
-                }
-            }
         } else {
             let mut flags = SHGFI_SYSICONINDEX;
             if !sys_only {
@@ -717,15 +702,11 @@ unsafe fn load_icon_handle(key: &str, full_path: &str, is_dir: bool) -> isize {
                 size_of::<SHFILEINFOW>() as u32,
                 flags,
             ) != 0
-            {
-                if let Ok(list) = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32) {
-                    if let Ok(hicon) = list.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0 as u32) {
-                        if !hicon.0.is_null() {
+                && let Ok(list) = SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32)
+                    && let Ok(hicon) = list.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0)
+                        && !hicon.0.is_null() {
                             return hicon.0 as isize;
                         }
-                    }
-                }
-            }
         }
         // 回退：直接取图标句柄（32px 系统大图标）
         let mut sfi2 = SHFILEINFOW::default();

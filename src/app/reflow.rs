@@ -30,11 +30,10 @@ impl App {
                 list.retain(|r| &r.name != name);
                 // 起点：进行中补间的当前位置 > 上次目标位置 > 无（新图标不补间）
                 let from = cur_pos.or_else(|| self.drawn_local.get(name).copied());
-                if let Some(from) = from {
-                    if from != *to {
+                if let Some(from) = from
+                    && from != *to {
                         list.push(ReflowItem { name: name.clone(), from, to: *to, start: now });
                     }
-                }
             }
             self.drawn_local.insert(name.clone(), *to);
             let pos = if keep_running {
@@ -109,7 +108,7 @@ impl App {
                 // 钩子在这一帧截下的定格像素才是最终排布画面（直接撤钉子的话截到的是
                 // 补间中途的位置，会叠在真实图标上形成重影）
                 self.publish_slide_pins(now);
-                let _ = crate::dock::flush();
+                crate::dock::flush();
                 let cur = crate::dock::current_version();
                 let (ver, started) = match self.slides_hold {
                     Some((v, t)) if v == cur => (v, t),
@@ -188,17 +187,19 @@ mod tests {
     use std::path::PathBuf;
 
     fn app_with_icons() -> App {
-        let mut cfg = Config::default();
-        cfg.fences = vec![FenceConfig {
-            id: 1,
-            title: "f1".into(),
-            x: 100,
-            y: 100,
-            w: 324,
-            h: 161,
-            icons: (0..4).map(|i| format!("i{i}")).collect(),
+        let cfg = Config {
+            fences: vec![FenceConfig {
+                id: 1,
+                title: "f1".into(),
+                x: 100,
+                y: 100,
+                w: 324,
+                h: 161,
+                icons: (0..4).map(|i| format!("i{i}")).collect(),
+                ..Default::default()
+            }],
             ..Default::default()
-        }];
+        };
         App::new(cfg, PathBuf::new(), None, None)
     }
 

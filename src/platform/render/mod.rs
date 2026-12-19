@@ -115,7 +115,8 @@ fn tab_signature(active: u32, tabs: &[app::tabs::TabRect]) -> u64 {
     }
     h.finish()
 }
-static FRAME_CACHE: LazyLock<Mutex<HashMap<u32, (FrameKey, Arc<paint::Frame>)>>> =
+type FrameCache = HashMap<u32, (FrameKey, Arc<paint::Frame>)>;
+static FRAME_CACHE: LazyLock<Mutex<FrameCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// 每个围栏最近一次的标题 `Arc<str>`：每帧刷新构造帧键时标题没变就复用同一份，避免每次分配
 static TITLE_CACHE: LazyLock<Mutex<HashMap<u32, Arc<str>>>> =
@@ -124,11 +125,10 @@ static TITLE_CACHE: LazyLock<Mutex<HashMap<u32, Arc<str>>>> =
 fn title_arc(id: u32, title: &str) -> Arc<str> {
     let t = title.trim();
     if let Ok(mut m) = TITLE_CACHE.lock() {
-        if let Some(cur) = m.get(&id) {
-            if &**cur == t {
+        if let Some(cur) = m.get(&id)
+            && &**cur == t {
                 return cur.clone();
             }
-        }
         let a: Arc<str> = Arc::from(t);
         m.insert(id, a.clone());
         return a;
@@ -147,7 +147,8 @@ struct BaseKey {
     opacity: u32,
     tint_sig: u64,
 }
-static BASE_CACHE: LazyLock<Mutex<HashMap<u32, (BaseKey, Arc<paint::Frame>)>>> =
+type BaseCache = HashMap<u32, (BaseKey, Arc<paint::Frame>)>;
+static BASE_CACHE: LazyLock<Mutex<BaseCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn cached_base_frame<F: FnOnce() -> paint::Frame>(
@@ -156,11 +157,10 @@ fn cached_base_frame<F: FnOnce() -> paint::Frame>(
     make: F,
 ) -> Arc<paint::Frame> {
     if let Ok(mut cache) = BASE_CACHE.lock() {
-        if let Some((k, fr)) = cache.get(&id) {
-            if k == key {
+        if let Some((k, fr)) = cache.get(&id)
+            && k == key {
                 return fr.clone();
             }
-        }
         let frame = Arc::new(make());
         cache.insert(id, (key.clone(), frame.clone()));
         return frame;
@@ -170,11 +170,10 @@ fn cached_base_frame<F: FnOnce() -> paint::Frame>(
 
 fn cached_frame<F: FnOnce() -> paint::Frame>(id: u32, key: &FrameKey, make: F) -> Arc<paint::Frame> {
     if let Ok(mut cache) = FRAME_CACHE.lock() {
-        if let Some((k, fr)) = cache.get(&id) {
-            if k == key {
+        if let Some((k, fr)) = cache.get(&id)
+            && k == key {
                 return fr.clone();
             }
-        }
         let frame = Arc::new(make());
         cache.insert(id, (key.clone(), frame.clone()));
         return frame;
@@ -227,13 +226,11 @@ fn body_composite<F: FnOnce() -> Vec<u32>>(
     wall: Option<&Wallpaper>,
     make: F,
 ) -> Arc<Vec<u32>> {
-    if let Ok(cache) = BODY_CACHE.lock() {
-        if let Some(c) = cache.get(&id) {
-            if &c.key == key {
+    if let Ok(cache) = BODY_CACHE.lock()
+        && let Some(c) = cache.get(&id)
+            && &c.key == key {
                 return c.data.clone();
             }
-        }
-    }
     let data = Arc::new(match wall {
         Some(_) => make(),
         None => vec![0xFF20_2028u32; (key.w.max(1) * key.h.max(1)) as usize],
@@ -311,11 +308,10 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
     // 斜切撕裂，在标题栏两侧闪出白色细线（快速拖动缩放宽度时最容易触发）。
     // 这一帧先记账推迟，等钩子回执或重试定时器到达时重新投递。
     if mounted_now && crate::dock::panel_busy() {
-        if let Ok(mut v) = PENDING_REFRESH.lock() {
-            if !v.contains(&id) {
+        if let Ok(mut v) = PENDING_REFRESH.lock()
+            && !v.contains(&id) {
                 v.push(id);
             }
-        }
         unsafe { arm_refresh_retry() };
         return;
     }
@@ -604,11 +600,10 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
             // 行用同一帧的壁纸底图补满（底图本来就要写，不必再逐像素重建一遍）
             let n = w as usize * h as usize;
             let mut full = vec![0u32; n];
-            if vis_h < h {
-                if let Some(b) = bg.as_ref() {
+            if vis_h < h
+                && let Some(b) = bg.as_ref() {
                     full.copy_from_slice(b);
                 }
-            }
             full[..composed.len()].copy_from_slice(&composed);
             // 自绘分支不经过绘制钩子：把之前发布给钩子的面板槽位撤掉，恢复时再重新发布
             crate::dock::remove_panel(id);

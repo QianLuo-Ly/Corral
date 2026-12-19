@@ -87,23 +87,22 @@ pub fn xor_strips(old: RECT, new: RECT) -> Vec<RECT> {
 
 /// 桌面图标列表的客户区原点（屏幕坐标）；App 正在被借用时退回缓存值
 pub(super) fn lv_origin() -> (i32, i32) {
-    if let Some(a) = crate::app::try_app() {
-        if let Ok(a) = a.try_borrow() {
-            if let Some(d) = a.desk.as_ref() {
+    if let Some(a) = crate::app::try_app()
+        && let Ok(a) = a.try_borrow()
+            && let Some(d) = a.desk.as_ref() {
                 if let Ok(mut o) = LAST_LV_ORIGIN.lock() {
                     *o = d.lv_origin;
                 }
                 return d.lv_origin;
             }
-        }
-    }
     LAST_LV_ORIGIN.lock().ok().map(|g| *g).unwrap_or((0, 0))
 }
 
 /// 把「图标钉住位置」集合的包围盒（图标 + 标签）并进脏矩形
 pub fn pins_bbox(pins: &[(i32, i32, i32)]) -> Option<RECT> {
     let (cw, ch) = {
-        let cached = match crate::app::try_app().and_then(|a| {
+
+        match crate::app::try_app().and_then(|a| {
             a.try_borrow()
                 .ok()
                 .map(|a| (a.cell_w.max(a.fence_cell_w), a.cell_h.max(a.fence_cell_h)))
@@ -115,8 +114,7 @@ pub fn pins_bbox(pins: &[(i32, i32, i32)]) -> Option<RECT> {
                 (w.max(1), h.max(1))
             }
             None => LAST_CELL.lock().ok().map(|g| *g).unwrap_or((76, 100)),
-        };
-        cached
+        }
     };
     let (ox, oy) = lv_origin();
     let mut r: Option<RECT> = None;

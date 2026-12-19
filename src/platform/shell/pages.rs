@@ -10,6 +10,7 @@ use crate::platform::*;
 /// 3. 平台层：逐围栏 `refresh_by_id`（非当前页的隐藏窗口并撤掉面板；当前页的恢复可见并重新发布面板），
 ///    挂载态校正 Z 序（DefView 正下方），重算图标裁剪（非当前页归属图标立即隐藏 / 切回后立即恢复），
 ///    同步图标落位并 flush，最后同步 Folder Portal 门户显隐。
+///
 /// 返回是否切换成功（目标页不存在返回 false）。
 pub(crate) unsafe fn switch_active_page(page_id: u32) -> bool {
     unsafe {

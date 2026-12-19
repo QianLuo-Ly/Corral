@@ -89,12 +89,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::System::Threading::{CreateThread, THREAD_CREATION_FLAGS};
 
+mod arrows;
 mod ghost;
 mod hook;
 mod paint;
 mod redraw;
 mod state;
 
+pub(crate) use arrows::*;
 pub(crate) use ghost::*;
 pub(crate) use hook::*;
 pub(crate) use paint::*;
@@ -105,20 +107,20 @@ pub(crate) use state::*;
 unsafe extern "system" fn dock_thread(_p: *mut c_void) -> u32 {
     unsafe {
         open_shared();
-        MSG_ID.store(RegisterWindowMessageW(PCWSTR(names().2.as_ptr())), Ordering::Release);
-        ACK_MSG_ID.store(RegisterWindowMessageW(PCWSTR(names().3.as_ptr())), Ordering::Release);
+        MSG_ID.store(RegisterWindowMessageW(PCWSTR(names().msg.as_ptr())), Ordering::Release);
+        ACK_MSG_ID.store(RegisterWindowMessageW(PCWSTR(names().ack.as_ptr())), Ordering::Release);
         let hinst = HINSTANCE(HINST.load(Ordering::Acquire) as *mut c_void);
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(msg_proc),
             hInstance: hinst,
-            lpszClassName: PCWSTR(names().1.as_ptr()),
+            lpszClassName: PCWSTR(names().wnd.as_ptr()),
             ..Default::default()
         };
         RegisterClassExW(&wc);
         {
             let nm = names();
-            let base = &nm.1;
+            let base = &nm.wnd;
             let stem = String::from_utf16_lossy(&base[..base.len().saturating_sub(1)]);
             let ghost_name = wide(&format!("{stem}-Ghost"));
             let wc2 = WNDCLASSEXW {
@@ -133,7 +135,7 @@ unsafe extern "system" fn dock_thread(_p: *mut c_void) -> u32 {
         }
         let dock = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            PCWSTR(names().1.as_ptr()),
+            PCWSTR(names().wnd.as_ptr()),
             w!("CorralDock"),
             WINDOW_STYLE(0),
             0,

@@ -490,11 +490,10 @@ fn get_text(url: &str, token: Option<&str>, accept: Option<&str>, max_body: usiz
                 headers.push_str("X-GitHub-Api-Version: 2022-11-28\r\n");
             }
         }
-        if let Some(t) = token.as_deref() {
-            if github_host(&url) {
+        if let Some(t) = token.as_deref()
+            && github_host(&url) {
                 headers.push_str(&format!("Authorization: Bearer {t}\r\n"));
             }
-        }
         let resp = unsafe { send_get(&url, &headers, 20000)? };
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             let Some(loc) = resp.location.as_deref() else {
@@ -724,11 +723,10 @@ fn download(
             "User-Agent: Corral/{}\r\nAccept: application/octet-stream\r\n",
             env!("CARGO_PKG_VERSION")
         );
-        if let Some(t) = token.as_deref() {
-            if github_host(&url) {
+        if let Some(t) = token.as_deref()
+            && github_host(&url) {
                 headers.push_str(&format!("Authorization: Bearer {t}\r\n"));
             }
-        }
         let resp = unsafe { send_get(&url, &headers, 30000)? };
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             let Some(loc) = resp.location.as_deref() else {

@@ -61,11 +61,10 @@ pub fn resolve_active(group: u32, fences: &[FenceConfig], active: &HashMap<u32, 
     let Some(&first) = members.first() else {
         return 0;
     };
-    if let Some(&aid) = active.get(&group) {
-        if members.iter().any(|&i| fences[i].id == aid) {
+    if let Some(&aid) = active.get(&group)
+        && members.iter().any(|&i| fences[i].id == aid) {
             return aid;
         }
-    }
     fences[first].id
 }
 
@@ -175,6 +174,7 @@ pub fn pick_merge_target(
 /// - 目标已有有效标签组 → 并入目标组；否则源已有有效标签组 → 沿用源组 id；两边都未成组 → 用 `new_group`；
 /// - 合并后所有成员 `tab_group` 相同，几何 (x, y, w, h) 与折叠态取 `shared`（被拖动围栏松手后的状态）；
 /// - 至少要把 source 与 target 两个围栏纳入（成员数 < 2 或跨页 / 锁定 / 同组无变化返回 None）。
+///
 /// 返回 `(最终 group id, 成员 id 列表)`；成员的 `tab_active` 由调用方维护。
 pub fn merge_groups(
     fences: &mut [FenceConfig],
@@ -290,7 +290,7 @@ pub fn layout_tabs(w: i32, labels: &[(u32, String)], measure: &dyn Fn(&str) -> f
     let mut want: Vec<i32> = Vec::with_capacity(n);
     for (_, title) in labels {
         let t = title.trim();
-        let natural_text = measure(t).min(TAB_MAX_TEXT_PX).max(0.0);
+        let natural_text = measure(t).clamp(0.0, TAB_MAX_TEXT_PX);
         let w = (natural_text.ceil() as i32) + 2 * TAB_PAD_X;
         want.push(w.max(TAB_MIN_W));
     }
@@ -432,11 +432,10 @@ impl App {
         let mut need_max = h0;
         for &i in &idxs {
             let f = &self.cfg.fences[i];
-            if let Some(m) = only_member {
-                if f.id != m {
+            if let Some(m) = only_member
+                && f.id != m {
                     continue;
                 }
-            }
             let (cw, ch) = self.cell_for(f);
             let (cw, ch) = (cw.max(1), ch.max(1));
             let cols = ((w - 2 * CELL_PAD_X) / cw).max(1);
@@ -554,6 +553,14 @@ impl App {
             .collect();
         let tabs = layout_tabs(f.w, &labels, &|s| crate::paint::title_text_width(s));
         (tabs, active)
+    }
+}
+
+/// 测试辅助：取围栏的标签组 id（仅测试使用）
+#[cfg(test)]
+impl Config {
+    fn fence_group(&self, id: u32) -> u32 {
+        self.fences.iter().find(|f| f.id == id).map(|f| f.tab_group).unwrap_or(0)
     }
 }
 
@@ -892,13 +899,5 @@ mod tests {
         assert!(app.cfg.fences.iter().all(|f| f.tab_group == 0));
         assert!(app.tab_active.is_empty());
         assert_eq!((app.fence(1).unwrap().x, app.fence(1).unwrap().y), (f1.x, f1.y));
-    }
-}
-
-/// 测试辅助：取围栏的标签组 id（仅测试使用）
-#[cfg(test)]
-impl Config {
-    fn fence_group(&self, id: u32) -> u32 {
-        self.fences.iter().find(|f| f.id == id).map(|f| f.tab_group).unwrap_or(0)
     }
 }

@@ -29,8 +29,8 @@ pub(crate) unsafe fn add_pinned_items_to_rgn(lv: HWND, s: &SharedState, rgn: HRG
     unsafe {
         let tmp = CreateRectRgn(0, 0, 0, 0);
         let pc = (s.pin_count as usize).min(MAX_PINS);
-        for i in 0..pc {
-            let idx = s.pins[i][0];
+        for pin in &s.pins[..pc] {
+            let idx = pin[0];
             if idx < 0 {
                 continue;
             }
@@ -56,8 +56,8 @@ pub(crate) unsafe fn add_pinned_items_to_rgn(lv: HWND, s: &SharedState, rgn: HRG
             )
             .0 != 0;
             if got_pos {
-                let dx = s.pins[i][1] - pt.x;
-                let dy = s.pins[i][2] - pt.y;
+                let dx = pin[1] - pt.x;
+                let dy = pin[2] - pt.y;
                 if dx != 0 || dy != 0 {
                     add_rect_rgn_reuse(
                         rgn,
@@ -126,8 +126,7 @@ pub(crate) unsafe fn redraw_now(lv: HWND, s: &SharedState) -> bool {
             return true;
         }
         let tmp_rgn = CreateRectRgn(0, 0, 0, 0);
-        for i in 0..count {
-            let r = s.dirty[i];
+        for r in &s.dirty[..count] {
             if r[2] > r[0] && r[3] > r[1] {
                 add_rect_rgn_reuse(
                     rgn,
@@ -212,6 +211,13 @@ pub(crate) unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wparam: WPAR
             arm_owner_watch(hwnd);
             if !INSTALLED.load(Ordering::Acquire) {
                 install_on_ui_thread();
+            }
+            // 隐藏箭头开关翻转（开始隐藏 / 恢复显示、退出清理）时整面无效化桌面列表
+            {
+                let lv_raw = LV.load(Ordering::Acquire);
+                if lv_raw != 0 {
+                    sync_hide_state(HWND(lv_raw as *mut c_void));
+                }
             }
             // wparam = 1 心跳 / 2 仅状态更新：只刷新时间戳，不重绘（重绘由随后带脏区的请求触发）
             if !force_redraw {

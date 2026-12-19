@@ -252,8 +252,8 @@ pub(super) unsafe fn restore_portal_z(owner: HWND) {
         if !IsWindow(Some(owner)).as_bool() || fence_of_hwnd(owner).is_none() {
             return;
         }
-        if let Some(anchor) = desktop_anchor() {
-            if IsWindow(Some(anchor)).as_bool() {
+        if let Some(anchor) = desktop_anchor()
+            && IsWindow(Some(anchor)).as_bool() {
                 let _ = SetWindowPos(
                     owner,
                     Some(anchor),
@@ -264,7 +264,6 @@ pub(super) unsafe fn restore_portal_z(owner: HWND) {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 );
             }
-        }
     }
 }
 
@@ -294,18 +293,16 @@ pub(super) unsafe fn show_portal_menu(owner: HWND, fid: u32, with_open_entry: bo
         if !owner.0.is_null() {
             let _ = SetForegroundWindow(owner);
         }
-        if let Some(c) = app::try_app() {
-            if let Ok(mut a) = c.try_borrow_mut() {
+        if let Some(c) = app::try_app()
+            && let Ok(mut a) = c.try_borrow_mut() {
                 a.menu_open = true;
             }
-        }
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, owner, None).0
             as usize;
-        if let Some(c) = app::try_app() {
-            if let Ok(mut a) = c.try_borrow_mut() {
+        if let Some(c) = app::try_app()
+            && let Ok(mut a) = c.try_borrow_mut() {
                 a.menu_open = false;
             }
-        }
         if !owner.0.is_null() {
             let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         }

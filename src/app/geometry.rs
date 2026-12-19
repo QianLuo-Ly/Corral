@@ -8,7 +8,7 @@ pub struct DropHover {
     pub fence_id: u32,
     /// 目标格在围栏 `icons` 列表里的下标（0-based，与围栏内拖拽排序的落点下标一致）
     pub index: i32,
-    /// 目标格屏幕矩形 (x, y, w, h)，已与围栏可见内容区求交（不会盖住标题栏或伸出面板）
+    /// 目标格内高亮卡片的屏幕矩形 (x, y, w, h)（围绕图标可视盒居中），已与围栏可见内容区求交
     pub rect: (i32, i32, i32, i32),
     /// 所在围栏有效底色（custom_color / 预设色经色相/饱和度/亮度调整后的结果）
     pub color: [u8; 3],
@@ -52,6 +52,21 @@ pub fn scroll_for_wheel(scroll: i32, delta: i32, total_rows: i32, vis_rows: i32)
 /// 停在面板覆盖区域内，既不参与可见格子排布，也不会落到桌面上露出来。
 pub fn icon_park_pos(f: &FenceConfig) -> (i32, i32) {
     (f.x + ICON_PARK_OFFSET.0, f.y + ICON_PARK_OFFSET.1)
+}
+
+/// 落点高亮卡片在目标格内的屏幕矩形（x, y, w, h）：尺寸对齐 Explorer 的项选框——
+/// 宽 `min(vw+16, cw-2)`（实测 76px @100% DPI）、高 `ch-2`（盖住图标 + 两行标签）；
+/// 水平以图标本体盒中心（`cell_x + icon_center_offset(vw)`，100% DPI 为 +24）居中，
+/// 垂直以格中心居中。不能拿整格或按可视宽中点（+30）居中：列步进比 48px 图标盒宽得多，
+/// 卡片会偏右 6px；高度 `ch-8` 还会切掉第二行标签。
+pub fn drop_card_rect(cell_x: i32, cell_y: i32, cw: i32, ch: i32, vw: i32) -> (i32, i32, i32, i32) {
+    let cw = cw.max(1);
+    let ch = ch.max(1);
+    let vw = vw.max(1);
+    let pw = (vw + 16).min(cw.saturating_sub(2)).max(1);
+    let ph = (ch - 2).max(1);
+    let icon_cx = super::appearance::icon_center_offset(vw);
+    (cell_x + icon_cx - pw / 2, cell_y + (ch - ph) / 2, pw, ph)
 }
 
 /// 按溢出滚动规划每颗归属图标的屏幕坐标（与 `icon_cell_positions` 同一套网格）：
@@ -219,11 +234,10 @@ impl App {
                     continue;
                 }
                 // 落在围栏隐藏区里的归属图标不可见，不参与命中（与绘制裁剪同一套矩区）
-                if let Some((hx, hy, hw, hh)) = self.icon_hidden_rect(f) {
-                    if px >= hx && px < hx + hw && py >= hy && py < hy + hh {
+                if let Some((hx, hy, hw, hh)) = self.icon_hidden_rect(f)
+                    && px >= hx && px < hx + hw && py >= hy && py < hy + hh {
                         continue;
                     }
-                }
             }
             return true;
         }
@@ -265,11 +279,10 @@ impl App {
                 if self.icon_scroll_hidden(f, name) {
                     continue;
                 }
-                if let Some((hx, hy, hw, hh)) = self.icon_hidden_rect(f) {
-                    if px >= hx && px < hx + hw && py >= hy && py < hy + hh {
+                if let Some((hx, hy, hw, hh)) = self.icon_hidden_rect(f)
+                    && px >= hx && px < hx + hw && py >= hy && py < hy + hh {
                         continue;
                     }
-                }
             }
             return true;
         }
@@ -365,6 +378,9 @@ impl App {
     /// - 指针在内容区但落在网格留白或已有图标之外时，取「指针所在行列」的格子；行/列越界
     ///   夹到最后一个合法图标格（与围栏内拖拽排序 `apply_internal_reorder` 的落点下标一致）；
     ///   空围栏给出第 0 格，绝不返回到标题带或围栏外；
+    /// - 返回的是目标格内围绕图标本体居中的卡片矩形（`drop_card_rect`）：尺寸对齐 Explorer 项选框
+    ///   （76×89 @100% DPI），水平以项坐标 + 图标盒半宽（+24，不是可视宽中点 +30）居中、
+    ///   垂直以格中心居中并盖满两行标签；不能按整格高亮，会偏右且切掉第二行标签；
     /// - 返回矩形再与可见内容区求交：卷帘动画中途 / 标题栏在底部时都不会盖住标题带。
     pub fn drop_hover_at(&self, px: i32, py: i32) -> Option<DropHover> {
         for f in self.cfg.fences.iter().rev() {
@@ -403,11 +419,12 @@ impl App {
             let index = if n > 0 { (row * cols + col).min(n - 1) } else { 0 };
             let cx = gx + (index % cols) * cw;
             let cy = top + (index / cols) * ch;
+            let (card_x, card_y, card_w, card_h) = drop_card_rect(cx, cy, cw, ch, self.icon_visual_w());
             // 裁剪到可见内容区：绝不盖住标题带或越出面板
-            let x0 = cx.max(f.x);
-            let y0 = cy.max(f.y + content_top);
-            let x1 = (cx + cw).min(f.x + f.w);
-            let y1 = (cy + ch).min(f.y + content_bottom);
+            let x0 = card_x.max(f.x);
+            let y0 = card_y.max(f.y + content_top);
+            let x1 = (card_x + card_w).min(f.x + f.w);
+            let y1 = (card_y + card_h).min(f.y + content_bottom);
             if x1 <= x0 || y1 <= y0 {
                 continue;
             }
@@ -447,8 +464,9 @@ impl App {
             }
             // 标题栏在底部 = 贴顶自动 / 强制底部；其余标题栏在顶部
             let title_top = if f.titlebar_at_bottom() { disp - TITLE_H } else { 0 };
-            // 四边/四角缩放热区优先（贴边 RESIZE_BORDER 像素内）
-            // 标题栏在底部的围栏底边是标题栏，不让底边缩放抢走单击改名
+            // 四边/四角缩放热区优先（贴边 RESIZE_BORDER 像素内）。
+            // 标题栏在底部（贴顶 / 强制底部）也认底边：否则居顶围栏没有可抓的底边，高度根本调不了；
+            // 标题带高 TITLE_H=36，底边 8px 让给缩放后仍剩 28px 可点文字改名 / 拖空白移动。
             let mut edges = 0u8;
             if lx < RESIZE_BORDER {
                 edges |= EDGE_L;
@@ -458,7 +476,7 @@ impl App {
             if ly < RESIZE_BORDER {
                 edges |= EDGE_T;
             }
-            if !f.titlebar_at_bottom() && ly >= disp - RESIZE_BORDER {
+            if ly >= disp - RESIZE_BORDER {
                 edges |= EDGE_B;
             }
             if edges != 0 {
@@ -538,17 +556,16 @@ impl App {
     /// 标题带命中细分：落在居中标题文字矩形内 = `TitleText`（单击改名前不拖动），
     /// 其余标题带（含两端悬停控件区） = `Title`（空白区拖动）。lx/ly 为围栏局部坐标。
     fn title_hit_kind(&self, f: &FenceConfig, disp: i32, lx: i32, ly: i32) -> HitKind {
-        if let Some((rx, ry, rw, rh)) = crate::paint::title_text_hit_rect(f, disp) {
-            if lx >= rx && lx < rx + rw && ly >= ry && ly < ry + rh {
+        if let Some((rx, ry, rw, rh)) = crate::paint::title_text_hit_rect(f, disp)
+            && lx >= rx && lx < rx + rw && ly >= ry && ly < ry + rh {
                 return HitKind::TitleText;
             }
-        }
         HitKind::Title
     }
 
-    /// 图标交互一律交还 Explorer：图标是 SysListView32 的真实项，选中 / 双击打开 /
-    /// 拖出 / 跨栏转移都是 Explorer 原生行为。`icon_cells` 在这里只用于 `hit_test`
-    /// 判断「这个点落在图标格子上，不要当成拖动面板」，不再为自绘图标做命中查询。
+    // 图标交互一律交还 Explorer：图标是 SysListView32 的真实项，选中 / 双击打开 /
+    // 拖出 / 跨栏转移都是 Explorer 原生行为。`icon_cells` 在这里只用于 `hit_test`
+    // 判断「这个点落在图标格子上，不要当成拖动面板」，不再为自绘图标做命中查询。
 
     /// 标题栏悬停控件命中：1 = 左侧菜单，2 = 右侧关闭。
     pub fn title_control_at(&self, f: &FenceConfig, px: i32, py: i32) -> Option<u8> {
@@ -914,13 +931,12 @@ fn magnet_pull(
     let target = (base + n * step).max(min_val);
     let cap = (step * 3) / 10;
     let hold = (step * 45) / 100;
-    if let Some(t) = latched {
-        if (raw - t).abs() <= hold {
+    if let Some(t) = latched
+        && (raw - t).abs() <= hold {
             return (t, Some(t));
         }
-    }
     // 快速拖动一帧跨过磁吸值：按「本次移动区间内包含 target」也吸住
-    let crossed = prev_raw.map_or(false, |p| {
+    let crossed = prev_raw.is_some_and(|p| {
         p != raw && p.min(raw) <= target && target <= p.max(raw)
     });
     if (raw - target).abs() <= cap || crossed {
@@ -949,8 +965,7 @@ mod tests {
     }
 
     fn app_with(fences: Vec<FenceConfig>) -> App {
-        let mut cfg = Config::default();
-        cfg.fences = fences;
+        let cfg = Config { fences, ..Default::default() };
         let mut app = App::new(cfg, PathBuf::new(), None, None);
         // 测试进程无桌面：注入假的单屏显示器与固定工作区，避免依赖真机分辨率 / 多屏拓扑
         app.monitors = vec![crate::app::test_util::mono_monitor()];
@@ -1291,8 +1306,57 @@ mod tests {
         assert_eq!(app.hit_test((f1.x + f1.w / 2, f1.y + TITLE_H / 2)), Some((2, HitKind::Body)));
     }
 
-    /// 落点高亮格与 icon_cell_positions 同一套网格：格内指针返回该格完整矩形；
-    /// 网格留白 / 图标下方的内容区空白夹到指针所在行列的合法格（越界夹到最后一格）
+    /// 标题栏在底部（贴顶 / 强制底部）时底边仍可拖拽调高度：底边 8px = Resize(EDGE_B)，
+    /// 标题文字区上半部仍单击改名、标题空白上半部仍可拖动；折叠态只剩标题条不触发底边缩放
+    #[test]
+    fn bottom_titlebar_bottom_edge_resizes_fence_height() {
+        let mut app = app_with(vec![fence(1, 100, 100, 388, 264, 4)]);
+        app.cfg.fences[0].title_pos = crate::config::TitlebarPos::Bottom;
+        let f = app.fence(1).unwrap().clone();
+        let cx = f.x + f.w / 2;
+        let bottom = (cx, f.y + f.h - 4);
+        // 底边 8px 内 → 底边缩放；紧贴底边 1px 同样命中
+        assert_eq!(app.hit_test(bottom), Some((1, HitKind::Resize(EDGE_B))));
+        assert_eq!(app.hit_test((cx, f.y + f.h - 1)), Some((1, HitKind::Resize(EDGE_B))));
+        // 往上离开底边热区 → 回到标题文字 / 标题空白命中
+        assert_eq!(
+            app.hit_test((cx, f.y + f.h - RESIZE_BORDER - 1)),
+            Some((1, HitKind::TitleText))
+        );
+        assert_eq!(
+            app.hit_test((f.x + TITLE_CTRL_W + 4, f.y + f.h - TITLE_H / 2)),
+            Some((1, HitKind::Title))
+        );
+        // 折叠态（只剩标题条）：整条都是标题拖动，不做底边缩放
+        app.cfg.fences[0].collapsed = true;
+        assert_eq!(
+            app.hit_test((f.x + TITLE_CTRL_W + 4, f.y + TITLE_H - 2)),
+            Some((1, HitKind::Title))
+        );
+        // 展开后从底边起拖下拉：高度变大、顶边不动（仍贴顶）
+        app.cfg.fences[0].collapsed = false;
+        app.begin_drag(1, DragKind::Resize(EDGE_B), bottom);
+        app.apply_drag((bottom.0, bottom.1 + 60), false);
+        let f2 = app.fence(1).unwrap().clone();
+        assert_eq!(f2.y, f.y, "底边缩放不应移动顶边");
+        assert!(f2.h > f.h, "底边下拉应撑高：{} -> {}", f.h, f2.h);
+    }
+
+    /// 落点卡片 @100% DPI（桌面步进 76、围栏格 91）：对齐 Explorer 项选框——
+    /// 宽 76 高 89，中心水平落在项坐标 + 24（48px 图标盒中心），垂直落在格中心
+    #[test]
+    fn drop_card_matches_explorer_item_box() {
+        assert_eq!(crate::app::appearance::icon_visual_w(76), 60);
+        assert_eq!(crate::app::appearance::icon_center_offset(60), 24);
+        assert_eq!(drop_card_rect(209, 101, 91, 91, 60), (209 - 14, 102, 76, 89));
+        // 中心 = (项坐标+24, 格中心)
+        let (x, y, w, h) = drop_card_rect(209, 101, 91, 91, 60);
+        assert_eq!((x + w / 2, y + h / 2), (209 + 24, 101 + 91 / 2));
+    }
+
+    /// 落点高亮卡片与 icon_cell_positions 同一套网格：指针落在格内时返回该格内的图标卡片
+    /// （围绕图标本体盒中心居中、左右留白对称）；网格留白 / 图标下方的内容区空白夹到指针
+    /// 所在行列的合法格（越界夹到最后一格）
     #[test]
     fn drop_hover_matches_icon_cells_and_clamps_to_grid() {
         let app = app_with(vec![fence(1, 100, 100, 324, 400, 5)]);
@@ -1301,22 +1365,30 @@ mod tests {
         let cols = app.cols_for(&f);
         assert_eq!(cols, 3, "5 icons in 3 cols => 2 rows");
         let cells = app.icon_cell_positions(&f);
+        let vw = app.icon_visual_w();
+        let card = |k: usize| drop_card_rect(cells[k].0, cells[k].1, cw, ch, vw);
         for (k, &(cx, cy)) in cells.iter().enumerate() {
             let h = app.drop_hover_at(cx + cw / 2, cy + ch / 2).expect("格子中心应命中原格");
             assert_eq!(h.fence_id, 1);
             assert_eq!(h.index, k as i32);
-            assert_eq!(h.rect, (cx, cy, cw, ch));
+            assert_eq!(h.rect, card(k));
+            // 卡片以图标本体中心居中共左右留白对称，高度盖满整格（不切第二行标签）
+            let (x, y, w, hh) = h.rect;
+            let icon_cx = cx + crate::app::appearance::icon_center_offset(vw);
+            let (left, right) = (icon_cx - x, (x + w) - icon_cx);
+            assert!((left - right).abs() <= 1, "卡片左右留白应对称: left={left} right={right}");
+            assert_eq!((y, hh), (cy + 1, ch - 2), "卡片垂直居中且盖满整格");
             assert_eq!(h.color, crate::app::appearance::effective_base(&f));
         }
-        // 网格左侧留白（仍在围栏内容区）：夹到第 0 列，矩形 = 第 0 格
+        // 网格左侧留白（仍在围栏内容区）：夹到第 0 列，矩形 = 第 0 格卡片
         let h = app.drop_hover_at(f.x + 2, cells[0].1 + ch / 2).unwrap();
-        assert_eq!((h.index, h.rect), (0, (cells[0].0, cells[0].1, cw, ch)));
+        assert_eq!((h.index, h.rect), (0, card(0)));
         // 网格右侧留白：夹到最后一列（第 2 格）
         let h = app.drop_hover_at(f.x + f.w - 2, cells[0].1 + ch / 2).unwrap();
-        assert_eq!((h.index, h.rect), (2, (cells[2].0, cells[2].1, cw, ch)));
+        assert_eq!((h.index, h.rect), (2, card(2)));
         // 已有图标下方的大片内容区空白：夹到最后一个合法图标格，不返回 None
         let h = app.drop_hover_at(cells[4].0 + cw / 2, f.y + f.h - 20).unwrap();
-        assert_eq!((h.index, h.rect), (4, (cells[4].0, cells[4].1, cw, ch)));
+        assert_eq!((h.index, h.rect), (4, card(4)));
         // 空围栏：给出第 0 格（新图标将落的位置）
         let app2 = app_with(vec![fence(2, 100, 100, 324, 200, 0)]);
         let f2 = app2.fence(2).unwrap().clone();
@@ -1325,7 +1397,10 @@ mod tests {
         let h = app2.drop_hover_at(150, 200).unwrap();
         assert_eq!(h.fence_id, 2);
         assert_eq!(h.index, 0);
-        assert_eq!(h.rect, (gx, 100 + TITLE_H + CELL_PAD_TOP, cw, ch));
+        assert_eq!(
+            h.rect,
+            drop_card_rect(gx, 100 + TITLE_H + CELL_PAD_TOP, cw, ch, app2.icon_visual_w())
+        );
     }
 
     /// 标题带 / 围栏外都不显示落点高亮
@@ -1416,7 +1491,7 @@ mod tests {
         let cells = app.icon_cell_positions(&f);
         assert_eq!(cells[0].1, f.y + CELL_PAD_TOP, "底部标题栏时首行格子紧贴面板顶部留白");
         let h = app.drop_hover_at(cells[0].0 + cw / 2, cells[0].1 + ch / 2).unwrap();
-        assert_eq!(h.rect, (cells[0].0, cells[0].1, cw, ch));
+        assert_eq!(h.rect, drop_card_rect(cells[0].0, cells[0].1, cw, ch, app.icon_visual_w()));
         // 底部标题带（面板最下方 TITLE_H）不高亮；标题带上方 1px 仍是内容区
         assert!(app.drop_hover_at(f.x + f.w / 2, f.y + f.h - TITLE_H / 2).is_none());
         assert!(app.drop_hover_at(f.x + f.w / 2, f.y + f.h - TITLE_H - 1).is_some());
@@ -1437,24 +1512,27 @@ mod tests {
         let f = app.fence(1).unwrap().clone();
         let (cw, ch) = app.cell_for(&f);
         let cells = app.icon_cell_positions(&f);
+        let vw = app.icon_visual_w();
         let cols = app.cols_for(&f);
         assert_eq!(cols, 3);
         // 未滚动：第一可见行是图标 0..2
         let probe_x = cells[1].0 + cw / 2;
         let probe_y = cells[1].1 + ch / 2;
+        let card1 = drop_card_rect(cells[1].0, cells[1].1, cw, ch, vw);
         let h0 = app.drop_hover_at(probe_x, probe_y).unwrap();
-        assert_eq!((h0.index, h0.rect), (1, (cells[1].0, cells[1].1, cw, ch)));
+        assert_eq!((h0.index, h0.rect), (1, card1));
         // 滚动 1 行：同一屏幕位置高亮图标 4（第 1 行第 1 列），矩形位置不变
         app.cfg.fences[0].scroll_row = 1;
         let h1 = app.drop_hover_at(probe_x, probe_y).unwrap();
         assert_eq!(h1.index, 1 + cols);
-        assert_eq!(h1.rect, (cells[1].0, cells[1].1, cw, ch));
+        assert_eq!(h1.rect, card1);
         // 滚动 2 行：指向原第 2 行位置的指针高亮最后一行图标 6..8（第 3 列 → 下标 8）
+        let card8 = drop_card_rect(cells[8].0, cells[1].1, cw, ch, vw);
         for sr in [2, 99] {
             app.cfg.fences[0].scroll_row = sr;
             let h = app.drop_hover_at(cells[3].0 + cw / 2, cells[3].1 + ch / 2).unwrap();
             assert_eq!(h.index, 8, "scroll_row={sr}");
-            assert_eq!(h.rect, (cells[8].0, cells[1].1, cw, ch), "scroll_row={sr}");
+            assert_eq!(h.rect, card8, "scroll_row={sr}");
         }
         // 目标格始终在可见内容区内，不越出面板
         let f = app.fence(1).unwrap().clone();
@@ -1489,7 +1567,7 @@ mod tests {
         let scaled = app.icon_cell_positions(&f);
         let h = app.drop_hover_at(scaled[1].0 + cw / 2, scaled[1].1 + ch / 2).unwrap();
         assert_eq!(h.fence_id, 2);
-        assert_eq!(h.rect, (scaled[1].0, scaled[1].1, cw, ch));
+        assert_eq!(h.rect, drop_card_rect(scaled[1].0, scaled[1].1, cw, ch, app.icon_visual_w()));
     }
     /// 溢出度量与钳制：可见行按高度扣标题带与上下留白整行取整；放得下时 max_scroll=0；
     /// 滚轮向下加行、向上减行，到头夹紧
@@ -1538,16 +1616,16 @@ mod tests {
             assert_eq!((x, y), (gx + (k as i32 % 3) * cw, top + (k as i32 / 3) * ch));
             assert!(!app.icon_scroll_hidden(&f, &format!("i{k}")));
         }
-        for k in 6..9 {
-            assert_eq!(cells0[k], (102, 102), "滚出可见区的图标停放在围栏左上角");
+        for (k, cell) in cells0.iter().enumerate().skip(6).take(3) {
+            assert_eq!(*cell, (102, 102), "滚出可见区的图标停放在围栏左上角");
             assert!(app.icon_scroll_hidden(&f, &format!("i{k}")));
         }
         // 滚动 1 行：下标 3..8 上移到可见区，第 0 行停放隐藏
         app.cfg.fences[0].scroll_row = 1;
         let f = app.fence(1).unwrap().clone();
         let cells1 = app.icon_cell_positions(&f);
-        for k in 0..3 {
-            assert_eq!(cells1[k], (102, 102));
+        for (k, cell) in cells1.iter().enumerate().take(3) {
+            assert_eq!(*cell, (102, 102));
             assert!(app.icon_scroll_hidden(&f, &format!("i{k}")));
         }
         for (k, &(x, y)) in cells1.iter().enumerate().skip(3) {
@@ -1625,8 +1703,8 @@ mod tests {
         assert_eq!(cells[3], (gx, top));
         assert_eq!(cells[6], (gx, top + ch));
         assert_eq!(cells[8], (gx + 2 * cw, top + ch));
-        for k in 0..3 {
-            assert_eq!(cells[k], (102, 102));
+        for (k, cell) in cells.iter().enumerate().take(3) {
+            assert_eq!(*cell, (102, 102));
             assert!(app.icon_scroll_hidden(&f, &format!("i{k}")));
         }
         app.cfg.fences[0].scroll_row = 50;

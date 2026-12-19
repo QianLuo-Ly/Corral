@@ -209,7 +209,7 @@ impl App {
                 }
                 let (ddx, ddy) = ((x0 - pos.0) as i64, (y0 - pos.1) as i64);
                 let d = ddx * ddx + ddy * ddy;
-                if best.map_or(true, |(_, bd)| d < bd) {
+                if best.is_none_or(|(_, bd)| d < bd) {
                     best = Some(((x0, y0), d));
                 }
             }
@@ -292,8 +292,7 @@ mod tests {
     }
 
     fn app_with(fences: Vec<FenceConfig>) -> App {
-        let mut cfg = Config::default();
-        cfg.fences = fences;
+        let cfg = Config { fences, ..Default::default() };
         let mut app = App::new(cfg, PathBuf::new(), None, None);
         // 测试进程无桌面：清空真实显示器快照，桌面范围退回测试里固定的主屏尺寸 a.screen
         app.monitors.clear();

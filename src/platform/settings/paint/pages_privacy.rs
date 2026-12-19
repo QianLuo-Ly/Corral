@@ -11,17 +11,16 @@ pub(super) fn exclude_summary(total: usize, excluded: usize) -> String {
     format!("从速隐排除的围栏（{excluded}/{total}）")
 }
 
+/// 隐私页围栏开关行：(围栏 id, 显示名, 是否从速隐排除)
+type PrivacyFence = (u32, String, bool);
+/// 隐私页渲染状态：(速隐开关, Peek 开关, 首次提示已读, 图标当前速隐中, 围栏列表)
+type PrivacyState = (bool, bool, bool, bool, Vec<PrivacyFence>);
+
 /// 隐私页：速隐（双击桌面空白隐藏 / 显示图标）+ Peek 浮空 + 首次速隐提示重置 +
 /// 逐围栏「从速隐排除」开关列表。
 pub(super) fn draw_privacy(st: &mut SettingsState, hdc: HDC) {
     let th = st.theme;
-    let (dbl, peek, hint_done, quick_hidden, fences): (
-        bool,
-        bool,
-        bool,
-        bool,
-        Vec<(u32, String, bool)>,
-    ) = match app::app().try_borrow() {
+    let (dbl, peek, hint_done, quick_hidden, fences): PrivacyState = match app::app().try_borrow() {
         Ok(a) => (
             a.cfg.settings.dblclick_hide_icons,
             a.cfg.settings.peek_enabled,

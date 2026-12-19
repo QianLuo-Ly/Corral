@@ -52,7 +52,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     if let Some((fw, fh, data)) = frame {
                         blit_frame(hdc, fw, fh, &data);
                     }
-                    let _ = EndPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
                     return LRESULT(0);
                 }
             }
@@ -77,7 +77,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // 光标必须跟钩子算出的当前悬停/拖动光标保持一致：DefWindowProc 默认按窗口类光标
             // （箭头）处理，会把钩子与定时器设好的缩放 / 移动光标每帧顶回去，造成箭头↔十字闪烁
             WM_SETCURSOR => {
-                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT as u32 {
+                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
                     let cur = HOVER_CURSOR.load(Ordering::Relaxed);
                     if cur != 0 {
                         SetCursor(Some(HCURSOR(cur as *mut c_void)));
@@ -331,7 +331,7 @@ pub fn run() -> Result<()> {
                     // 每 4 拍（约 6s）低频检查一次显示器拓扑 / 分辨率 / 工作区变化（WM_DISPLAYCHANGE 之外兜底），
                     // 以及壁纸是否更换；两者都要读注册表 / 枚举显示器，不必每 1.5s 都做
                     let mut wall_changed = false;
-                    if wall_poll % 4 == 0 {
+                    if wall_poll.is_multiple_of(4) {
                         crate::platform::handle_display_change();
                         let mut a = app::app().borrow_mut();
                         wall_changed = match a.wallpaper.as_mut() {

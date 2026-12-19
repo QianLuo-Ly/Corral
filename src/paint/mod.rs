@@ -65,6 +65,7 @@ fn cov(d: f32) -> f32 {
 }
 
 /// 在预乘缓冲上画一条细线（标题栏悬停控件用），Bresenham + 1px 宽度。
+#[allow(clippy::too_many_arguments)]
 pub fn draw_line(
     buf: &mut [u32],
     bw: usize,

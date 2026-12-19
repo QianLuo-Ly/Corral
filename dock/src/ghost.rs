@@ -60,7 +60,7 @@ pub(crate) unsafe fn ghost_window_create() -> HWND {
         let hinst = HINSTANCE(HINST.load(Ordering::Acquire) as *mut c_void);
         // WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST
         let ex = WINDOW_EX_STYLE(0x0008_0000 | 0x0000_0080 | 0x0000_0020 | 0x0800_0000 | 0x0000_0008);
-        match CreateWindowExW(
+        CreateWindowExW(
             ex,
             PCWSTR(cls.as_ptr()),
             w!("CorralGhost"),
@@ -73,10 +73,8 @@ pub(crate) unsafe fn ghost_window_create() -> HWND {
             None,
             Some(hinst),
             None,
-        ) {
-            Ok(h) => h,
-            Err(_) => HWND::default(),
-        }
+        )
+        .unwrap_or_default()
     }
 }
 
@@ -262,8 +260,8 @@ pub(crate) static CAPTURE_SCRATCH: Mutex<Option<CaptureScratch>> = Mutex::new(No
 pub(crate) unsafe fn capture_scratch_release() {
     unsafe {
         let Ok(mut guard) = CAPTURE_SCRATCH.lock() else { return };
-        if let Some(s) = guard.take() {
-            if s.dc != 0 {
+        if let Some(s) = guard.take()
+            && s.dc != 0 {
                 let dc = HDC(s.dc as *mut c_void);
                 if s.old != 0 {
                     SelectObject(dc, HGDIOBJ(s.old as *mut c_void));
@@ -273,7 +271,6 @@ pub(crate) unsafe fn capture_scratch_release() {
                 }
                 let _ = DeleteDC(dc);
             }
-        }
     }
 }
 
@@ -295,8 +292,8 @@ pub(crate) unsafe fn capture_hdc_rect(hdc: HDC, rc: RECT, out: &mut Vec<u32>) ->
             None => true,
         };
         if need_new {
-            if let Some(old) = guard.take() {
-                if old.dc != 0 {
+            if let Some(old) = guard.take()
+                && old.dc != 0 {
                     let dc = HDC(old.dc as *mut c_void);
                     if old.old != 0 {
                         SelectObject(dc, HGDIOBJ(old.old as *mut c_void));
@@ -306,7 +303,6 @@ pub(crate) unsafe fn capture_hdc_rect(hdc: HDC, rc: RECT, out: &mut Vec<u32>) ->
                     }
                     let _ = DeleteDC(dc);
                 }
-            }
             // 尺寸取「本次需求」与旧尺寸较大者：不同大小的图标交替截取时也只重建一次
             let mem = CreateCompatibleDC(Some(hdc));
             if mem.0.is_null() {
@@ -395,8 +391,7 @@ pub(crate) unsafe fn draw_panels(lv: HWND, hdc: HDC, snap: &Snap) {
         if GetClipBox(hdc, &mut clip).0 <= 0 {
             return;
         }
-        for i in 0..snap.panel_count {
-            let p = &snap.panels[i];
+        for p in &snap.panels[..snap.panel_count] {
             if p.flags & 1 == 0 || p.w <= 0 || p.h <= 0 || p.vis_h <= 0 {
                 continue;
             }

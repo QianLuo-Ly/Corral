@@ -13,7 +13,9 @@ struct Glyph {
     advance: f32,
     bitmap: Vec<u8>,
 }
-static GLYPHS: OnceLock<Mutex<HashMap<(usize, char, u32), Arc<Glyph>>>> = OnceLock::new();
+/// 字形缓存键：(字体实例地址, 字符, px 位模式)
+type GlyphKey = (usize, char, u32);
+static GLYPHS: OnceLock<Mutex<HashMap<GlyphKey, Arc<Glyph>>>> = OnceLock::new();
 
 fn glyph(font: &Font, ch: char, px: f32) -> Arc<Glyph> {
     let key = (font as *const Font as usize, ch, px.to_bits());

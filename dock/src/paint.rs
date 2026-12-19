@@ -13,8 +13,7 @@ pub(crate) unsafe fn cover_region(snap: &Snap, out_wo: POINT) -> HRGN {
         }
         // 复用一个临时 region 做并集：不每块覆盖矩形都 CreateRectRgn / DeleteObject 一次
         let tmp = CreateRectRgn(0, 0, 0, 0);
-        for i in 0..snap.cover_count {
-            let c = snap.cover[i];
+        for c in &snap.cover[..snap.cover_count] {
             let l = c[0] - out_wo.x;
             let t = c[1] - out_wo.y;
             if !tmp.0.is_null() {
@@ -43,8 +42,7 @@ pub(crate) unsafe fn hidden_region(snap: &Snap, out_wo: POINT) -> HRGN {
             return rgn;
         }
         let tmp = CreateRectRgn(0, 0, 0, 0);
-        for i in 0..snap.hidden_count {
-            let h = snap.hidden[i];
+        for h in &snap.hidden[..snap.hidden_count] {
             let l = h[0] - out_wo.x;
             let t = h[1] - out_wo.y;
             if !tmp.0.is_null() {
@@ -151,6 +149,7 @@ pub(crate) unsafe fn item_label_top(lv: HWND, spec: usize) -> Option<i32> {
 }
 
 /// 把共享内存里的一张 0xFFRRGGBB 图像按裁剪框 blit 到 hdc（只画 clip 内那部分）
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_dib_rect(hdc: HDC, base: *const u8, off: u32, img_w: i32, img_h: i32, dx: i32, dy: i32, clip: &RECT) {
     unsafe {
         if off == 0 || img_w <= 0 || img_h <= 0 || img_w > 4096 || img_h > 4096 {

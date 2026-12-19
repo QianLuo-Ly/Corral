@@ -230,21 +230,18 @@ unsafe fn client_origin(h: HWND) -> (i32, i32) {
 
 fn find_listview() -> Option<(HWND, HWND)> {
     unsafe {
-        if let Ok(pm) = FindWindowW(w!("Progman"), None) {
-            if let Ok(dv) = FindWindowExW(Some(pm), None, w!("SHELLDLL_DefView"), None) {
-                if let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
+        if let Ok(pm) = FindWindowW(w!("Progman"), None)
+            && let Ok(dv) = FindWindowExW(Some(pm), None, w!("SHELLDLL_DefView"), None)
+                && let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
                     return Some((dv, lv));
                 }
-            }
-        }
         // Win10/11 某些情况（壁纸轮播等）DefView 在顶层 WorkerW 下
         let mut prev: Option<HWND> = None;
         while let Ok(ww) = FindWindowExW(None, prev, w!("WorkerW"), None) {
-            if let Ok(dv) = FindWindowExW(Some(ww), None, w!("SHELLDLL_DefView"), None) {
-                if let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
+            if let Ok(dv) = FindWindowExW(Some(ww), None, w!("SHELLDLL_DefView"), None)
+                && let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
                     return Some((dv, lv));
                 }
-            }
             prev = Some(ww);
         }
         None
@@ -424,11 +421,10 @@ impl Desktop {
             None => return out,
         };
         while idx >= 0 && out.len() < 64 {
-            if let Some(name) = self.item_text(idx) {
-                if !out.contains(&name) {
+            if let Some(name) = self.item_text(idx)
+                && !out.contains(&name) {
                     out.push(name);
                 }
-            }
             let next = match send_timeout(
                 self.lv,
                 LVM_GETNEXTITEM,
@@ -576,11 +572,10 @@ impl Desktop {
 
     /// 只读单个图标的屏幕坐标（不读名字 / 文字，用于落位复核；失败返回 None）
     pub fn icon_position(&self, index: i32) -> Option<(i32, i32)> {
-        if let Some(v) = self.view.as_ref() {
-            if let Some((x, y)) = unsafe { v.position(index) } {
+        if let Some(v) = self.view.as_ref()
+            && let Some((x, y)) = unsafe { v.position(index) } {
                 return Some((x + self.lv_origin.0, y + self.lv_origin.1));
             }
-        }
         unsafe {
             let pt_ptr = (self.remote as *mut u8).add(OFF_POINT);
             let ok = send_timeout(

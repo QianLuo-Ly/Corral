@@ -72,7 +72,6 @@ pub(crate) const WM_APP_TOGGLE: u32 = WM_APP + 4;
 pub(crate) const WM_APP_DESKTOP_MENU: u32 = WM_APP + 5;
 pub(crate) const WM_APP_TOGGLE_ICONS: u32 = WM_APP + 6;
 pub(crate) const WM_APP_TRAY: u32 = WM_APP + 7;
-#[allow(dead_code)]
 pub(crate) const WM_APP_CREATE_FENCE: u32 = WM_APP + 8;
 pub(crate) const WM_APP_CREATE_MENU: u32 = WM_APP + 9;
 pub(crate) const WM_APP_DELETE_FENCE: u32 = WM_APP + 10;
@@ -247,7 +246,9 @@ pub(crate) struct DraftSnap {
 pub(crate) static DRAFT_SNAP: Mutex<Option<DraftSnap>> = Mutex::new(None);
 /// 选区预览窗口句柄与最近一次渲染的 (x, y, w, h, 图标数)，用于跳过重复渲染
 pub(crate) static SELECT_HWND: AtomicIsize = AtomicIsize::new(0);
-pub(crate) static SELECT_LAST: Mutex<Option<(i32, i32, i32, i32, usize)>> = Mutex::new(None);
+/// 选区预览上次渲染状态：(x, y, w, h, 图标数)
+pub(crate) type SelectLast = (i32, i32, i32, i32, usize);
+pub(crate) static SELECT_LAST: Mutex<Option<SelectLast>> = Mutex::new(None);
 /// 整屏大小的选区预览画布（复用 DIB，避免每次鼠标移动都重建 32MB 位图）
 pub(crate) struct SelectSurface {
     pub(crate) dc: HDC,

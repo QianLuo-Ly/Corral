@@ -15,8 +15,7 @@ mod create;   // 新建围栏 / 拖框创建
 mod drop;     // 图标拖放归属判定与桌面网格吸附
 mod geometry; // 命中测试与拖动/缩放几何
 mod layout;   // 纯几何：吸附、防重叠、找空位（可单测）
-#[allow(unused_imports)]
-pub use geometry::{clamp_scroll_row, icon_park_pos, plan_fence_layout, scroll_for_wheel, scroll_metrics};
+pub use geometry::{clamp_scroll_row, icon_park_pos, scroll_for_wheel, scroll_metrics};
 pub mod pages; // 多桌面页：页管理纯数据 + 当前页可见性判定
 pub use pages::page_visible;
 pub mod profiles; // 布局管理纯数据：快照 / 应用 / 备份 / 导入导出
@@ -422,6 +421,7 @@ impl App {
 /// 把围栏配置校正到各自所在显示器的工作区：
 /// 1. 尺寸 / 坐标按 `work_for_rect` 选出的所在屏 work 钳制，顶边贴近任一显示器顶边时吸附到该屏 top；
 /// 2. 重叠围栏按显示器分组，用各自所在屏 work 就近挪到空位（不同屏的围栏互不干扰）。
+///
 /// 返回几何或折叠态发生变化的围栏 id（去重、升序）。
 fn normalize_fences(
     fences: &mut [FenceConfig],

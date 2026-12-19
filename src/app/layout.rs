@@ -65,6 +65,7 @@ fn pick_snap(v: i32, cand: i32, lo: i32, hi: i32, best: &mut i32, best_d: &mut i
 
 /// 单轴吸附：候选线包括其他围栏的同边对齐、紧贴（无间距）与留 `gap` 间距的相邻摆放、
 /// 以及工作区两端边界。超出 `[lo, hi]` 的候选直接忽略，避免吸附后被钳制丢掉对齐。
+#[allow(clippy::too_many_arguments)]
 fn snap_axis<T: FenceLike>(
     v: i32,
     size: i32,

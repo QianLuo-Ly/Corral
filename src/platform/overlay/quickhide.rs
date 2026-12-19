@@ -61,6 +61,7 @@ fn hint_brush() -> HBRUSH {
     cached_brush(&BRUSH, [255, 255, 255])
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn add_child(
     parent: HWND,
     class: PCWSTR,
@@ -104,14 +105,12 @@ unsafe fn commit_hint_choice() {
         let chk = HINT_CHK.load(Ordering::Relaxed);
         let checked = chk != 0
             && SendMessageW(hwnd_from(chk), BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1;
-        if checked {
-            if let Some(c) = app::try_app() {
-                if let Ok(mut a) = c.try_borrow_mut() {
+        if checked
+            && let Some(c) = app::try_app()
+                && let Ok(mut a) = c.try_borrow_mut() {
                     a.cfg.settings.quick_hide_hint_done = true;
                     a.save();
                 }
-            }
-        }
     }
 }
 
@@ -140,7 +139,7 @@ unsafe extern "system" fn hint_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 return LRESULT(hint_brush().0 as isize);
             }
             WM_COMMAND => {
-                let id = (wparam.0 & 0xFFFF) as usize;
+                let id = wparam.0 & 0xFFFF;
                 if id == ID_OK {
                     finish_hint(hwnd);
                     return LRESULT(0);
@@ -182,11 +181,10 @@ unsafe extern "system" fn hint_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 HINT_CHK.store(0, Ordering::Relaxed);
                 HINT_BTN.store(0, Ordering::Relaxed);
                 HINT_READY.store(false, Ordering::Relaxed);
-                if let Some(c) = app::try_app() {
-                    if let Ok(mut a) = c.try_borrow_mut() {
+                if let Some(c) = app::try_app()
+                    && let Ok(mut a) = c.try_borrow_mut() {
                         a.hint_open = false;
                     }
-                }
                 return LRESULT(0);
             }
             _ => {}
@@ -311,7 +309,7 @@ pub(crate) unsafe fn show_quick_hide_hint() {
             hwnd,
             w!("BUTTON"),
             "不再提示",
-            (WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0) as u32 | BS_AUTOCHECKBOX as u32,
+            (WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0) | BS_AUTOCHECKBOX as u32,
             sc(22),
             sc(118),
             sc(140),
@@ -324,7 +322,7 @@ pub(crate) unsafe fn show_quick_hide_hint() {
             hwnd,
             w!("BUTTON"),
             "知道了",
-            (WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0) as u32 | BS_DEFPUSHBUTTON as u32,
+            (WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0) | BS_DEFPUSHBUTTON as u32,
             sc(308),
             sc(112),
             sc(100),
@@ -354,11 +352,10 @@ pub(crate) unsafe fn close_quick_hide_hint() {
             commit_hint_choice();
             let _ = DestroyWindow(hwnd_from(h));
         }
-        if let Some(c) = app::try_app() {
-            if let Ok(mut a) = c.try_borrow_mut() {
+        if let Some(c) = app::try_app()
+            && let Ok(mut a) = c.try_borrow_mut() {
                 a.hint_open = false;
             }
-        }
     }
 }
 

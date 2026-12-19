@@ -70,9 +70,8 @@ pub(crate) use shell::menu::{exec_cmd, finish_pending_fence, show_create_menu, s
 pub(crate) use shell::pages::switch_active_page;
 pub(crate) use shell::tabs::{post_tab_switch, switch_tab};
 /// Folder Portals 对外接口（菜单 / 其他模块接线用）
-#[allow(unused_imports)]
 pub(crate) use overlay::portal::{
-    bind_dialog, ensure_started, has_portal, portal_context_menu, portal_path, sync_portals, unbind,
+    bind_dialog, has_portal, portal_context_menu, sync_portals, unbind,
 };
 pub(crate) use settings::{
     close_settings_window, open_settings, request_open_settings, set_open_settings_on_start,
@@ -307,20 +306,18 @@ pub(crate) unsafe fn tick_hover_watchdog() {
             hide_drop_highlight();
             let mut stale = false;
             if let Ok(mut d) = DRAG_ICON.lock() {
-                if let Some(p) = d.as_ref() {
-                    if now.saturating_sub(p.tick) > 300 {
+                if let Some(p) = d.as_ref()
+                    && now.saturating_sub(p.tick) > 300 {
                         stale = true;
                     }
-                }
                 if stale {
                     *d = None;
                 }
             }
-            if stale {
-                if let Ok(mut g) = PRESS_SNAPSHOT.lock() {
+            if stale
+                && let Ok(mut g) = PRESS_SNAPSHOT.lock() {
                     *g = None;
                 }
-            }
             // 更严重的中断：松手事件整个丢失时 a.drag / TITLE_CLICK 会永久卡住（之后不再响应卷折、
             // 桌面点击也会被当成拖动中）。真实左键已抬起就收尾落盘，恢复正常交互。
             if !DEBUG_NUDGE_ACTIVE.load(Ordering::Relaxed) {

@@ -99,6 +99,8 @@ struct Dock {
     /// 围栏图标格子宽高（像素）：钩子用它把归属图标的长标签裁剪在格子内
     cell_w: i32,
     cell_h: i32,
+    /// 是否隐藏桌面快捷方式箭头（写入共享内存由 DLL 清 overlay 位）
+    hide_arrows: bool,
     /// 上一次提交的钉子（重绘时把它们的旧位置一并算进脏矩形）
     prev_pins: Vec<(i32, i32, i32)>,
     /// 尚未被钩子确认画完的脏区（屏幕坐标，累积）
@@ -150,13 +152,13 @@ unsafe fn write_shared(d: &mut Dock) {
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).version), d.version.wrapping_add(1));
         let hc = d.hidden.len().min(MAX_RECTS);
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).hidden_count), hc as u32);
-        for i in 0..hc {
-            (*s).hidden[i] = [d.hidden[i].0, d.hidden[i].1, d.hidden[i].2, d.hidden[i].3];
+        for (i, h) in d.hidden.iter().take(hc).enumerate() {
+            (*s).hidden[i] = [h.0, h.1, h.2, h.3];
         }
         let pc = d.pins.len().min(MAX_PINS);
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).pin_count), pc as u32);
-        for i in 0..pc {
-            (*s).pins[i] = [d.pins[i].0, d.pins[i].1, d.pins[i].2];
+        for (i, p) in d.pins.iter().take(pc).enumerate() {
+            (*s).pins[i] = [p.0, p.1, p.2];
         }
         // 脏区：屏幕坐标换算成 ListView 客户区坐标
         let (ox, oy) = lv_origin();
@@ -196,11 +198,12 @@ unsafe fn write_shared(d: &mut Dock) {
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).panel_count), pn as u32);
         let kc = d.keep.len().min(MAX_KEEP);
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).keep_count), kc as u32);
-        for i in 0..kc {
-            (*s).keep[i] = d.keep[i];
+        for (i, k) in d.keep.iter().take(kc).enumerate() {
+            (*s).keep[i] = *k;
         }
         (*s).keep_cell_w = d.cell_w;
         (*s).keep_cell_h = d.cell_h;
+        std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).hide_arrows), d.hide_arrows as u32);
         (*s).ack_hwnd = ACK_HWND.load(Ordering::Relaxed);
         let nv = d.version.wrapping_add(2) & !1;
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).version), nv);
@@ -209,7 +212,6 @@ unsafe fn write_shared(d: &mut Dock) {
 }
 
 /// 往待画脏区里加一块（超过上限就升级为整屏重画）
-
 fn push_dirty_rect(d: &mut Dock, r: RECT) {
     if r.right <= r.left || r.bottom <= r.top {
         return;
@@ -221,14 +223,9 @@ fn push_dirty_rect(d: &mut Dock, r: RECT) {
     // 去重 / 合并：和已有待画区域相交（含包含）就合并成并集，避免每帧叠好几块几乎重合的条带。
     // 拖动 / 卷帘每帧都会重复提交相近的条带，只追加不合并的话块数会被撑爆进而退化成整屏重画
     let mut r = r;
-    loop {
-        match d.pending_dirty.iter().position(|p| rect_intersects(p, &r)) {
-            Some(i) => {
-                let old = d.pending_dirty.remove(i);
-                r = rect_union(old, r);
-            }
-            None => break,
-        }
+    while let Some(i) = d.pending_dirty.iter().position(|p| rect_intersects(p, &r)) {
+        let old = d.pending_dirty.remove(i);
+        r = rect_union(old, r);
     }
     d.pending_dirty.push(r);
     if d.pending_dirty.len() > MAX_DIRTY {
@@ -254,6 +251,25 @@ pub fn set_pins(pins: &[(i32, i32, i32)]) {
 /// 面板会盖住不归属任何围栏的桌面图标，这些归属图标必须留在面板之上。
 pub fn set_keep(keep: &[u32], cell_w: i32, cell_h: i32) {
     publish(None, None, Some((keep, cell_w, cell_h)));
+}
+
+/// 更新「隐藏桌面快捷方式箭头」开关：写进共享内存并立刻通知钩子同步（不等下一次重绘）。
+pub fn set_hide_arrows(want: bool) {
+    let Ok(mut guard) = DOCK.lock() else { return };
+    let Some(d) = guard.as_mut() else { return };
+    if d.hide_arrows == want {
+        return;
+    }
+    d.hide_arrows = want;
+    if d.shared.is_null() {
+        return;
+    }
+    unsafe {
+        write_shared(d);
+        if let Some(w) = dll_window() {
+            let _ = PostMessageW(Some(w), d.msg, WPARAM(2), LPARAM(0));
+        }
+    }
 }
 
 /// 一帧要发布给 DLL 绘制的围栏面板（像素为 0xFFRRGGBB）
@@ -296,11 +312,10 @@ pub fn set_panel(pf: PanelFrame) -> bool {
             // 单块面板超过图像区槽位容量（极大围栏）：退回去由窗口自绘
             return false;
         }
-        if let Some(bg) = pf.bg {
-            if bg.len() != wu * hu {
+        if let Some(bg) = pf.bg
+            && bg.len() != wu * hu {
                 return false;
             }
-        }
         // 找已有的槽位，没有就占一个空闲槽
         let idx = match d.panels.iter().position(|s| s.id == pf.id) {
             Some(i) => i,
@@ -344,7 +359,7 @@ pub fn set_panel(pf: PanelFrame) -> bool {
         slot.h = h;
         slot.vis_h = vis_h;
         slot.img_off = img_off as u32;
-        slot.bg_off = bg_off as u32;
+        slot.bg_off = bg_off;
         slot.bg_seq = bg_seq;
         slot.seq = img_seq.wrapping_add(1);
         slot.drawn = true;
@@ -418,8 +433,8 @@ fn publish(
         return;
     }
     let mut changed = false;
-    if let Some(h) = hidden {
-        if d.hidden != h {
+    if let Some(h) = hidden
+        && d.hidden != h {
             // 只重画隐藏区的变化部分（新旧矩形的对称差），卷帘每帧只多出 / 收回一条窄带，
             // 不能把整块隐藏区都丢给 explorer 重画——那样一帧就要几十毫秒，动画必卡
             let old: Vec<RECT> = d.hidden.iter().map(hidden_rect).collect();
@@ -437,11 +452,10 @@ fn publish(
             d.hidden = h.to_vec();
             changed = true;
         }
-    }
-    if let Some(p) = pins {
-        if d.pins != *p {
+    if let Some(p) = pins
+        && d.pins != *p {
             let old = std::mem::replace(&mut d.prev_pins, d.pins.clone());
-            for set in [&old, &p[..]] {
+            for set in [&old, p] {
                 if let Some(r) = pins_bbox(set) {
                     let mut rr = r;
                     unsafe {
@@ -453,9 +467,8 @@ fn publish(
             d.pins = p.to_vec();
             changed = true;
         }
-    }
-    if let Some((k, cw, ch)) = keep {
-        if d.keep != k || d.cell_w != cw || d.cell_h != ch {
+    if let Some((k, cw, ch)) = keep
+        && (d.keep != k || d.cell_w != cw || d.cell_h != ch) {
             d.keep = k.to_vec();
             d.cell_w = cw;
             d.cell_h = ch;
@@ -464,7 +477,6 @@ fn publish(
             // （push_visual_clip）按变化的项提交精确脏矩形；这里绝不把整块面板标脏——
             // 否则拖入新图标时整面围栏（连同其它图标）都会被拖进 Explorer 的移动补间重绘里闪一遍。
         }
-    }
     let _ = changed;
 }
 
@@ -557,8 +569,8 @@ pub fn painted_version() -> u32 {
 
 /// 钩子回执：列表已按 `version` 的共享状态画完
 pub fn acked(version: u32) {
-    if let Ok(mut guard) = DOCK.lock() {
-        if let Some(d) = guard.as_mut() {
+    if let Ok(mut guard) = DOCK.lock()
+        && let Some(d) = guard.as_mut() {
             if (version.wrapping_sub(d.painted) as i32) > 0 {
                 d.painted = version;
             }
@@ -572,7 +584,6 @@ pub fn acked(version: u32) {
                 d.pending_full = false;
             }
         }
-    }
 }
 
 /// 「已重绘」回执消息的 id（托盘窗口用它接收钩子的回执）
@@ -587,11 +598,10 @@ static ACK_HWND: AtomicIsize = AtomicIsize::new(0);
 pub fn set_ack_hwnd(h: isize) {
     ACK_HWND.store(h, Ordering::Relaxed);
     // Dock 已经初始化的话立刻同步过去
-    if let Ok(mut guard) = DOCK.lock() {
-        if let Some(d) = guard.as_mut() {
+    if let Ok(mut guard) = DOCK.lock()
+        && let Some(d) = guard.as_mut() {
             unsafe { (*d.shared).ack_hwnd = h };
         }
-    }
 }
 
 /// 优雅退出已经自己整理过桌面：清掉共享内存里记录的可执行路径，

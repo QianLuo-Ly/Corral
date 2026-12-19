@@ -132,10 +132,11 @@ mod tests {
             ..Default::default()
         };
         f.custom_color = Some([1, 2, 3]);
-        let mut cfg = Config::default();
-        cfg.fences = vec![f];
-        cfg.rules = vec![Rule { fence_id: 7, pattern: "*.txt".into() }];
-        cfg
+        Config {
+            fences: vec![f],
+            rules: vec![Rule { fence_id: 7, pattern: "*.txt".into() }],
+            ..Default::default()
+        }
     }
 
     #[test]

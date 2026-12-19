@@ -78,8 +78,8 @@ static SCREEN_BLUR: Mutex<Option<ScreenBlur>> = Mutex::new(None);
 fn build_screen_blur(wall: &Wallpaper) -> ScreenBlur {
     let sw = wall.w.max(1);
     let sh = wall.h.max(1);
-    let lw = (sw + BLUR_SCALE - 1) / BLUR_SCALE;
-    let lh = (sh + BLUR_SCALE - 1) / BLUR_SCALE;
+    let lw = sw.div_ceil(BLUR_SCALE);
+    let lh = sh.div_ceil(BLUR_SCALE);
     let mut low = vec![0u32; lw * lh];
     for y in 0..lh {
         let sy = (y * BLUR_SCALE + BLUR_SCALE / 2).min(sh - 1) as i32;
@@ -119,31 +119,14 @@ pub struct BackdropStyle {
 
 /// 把预乘 alpha 的围栏帧合成到「模糊壁纸裁片」上，得到不透明的 GDI 像素缓冲（0xFFRRGGBB）。
 /// 这样半透明深色面板压的是高斯模糊后的壁纸，效果与 Fences 7 的默认 Acrylic/Mica 面板一致。
-#[allow(dead_code)]
-pub fn composite_opaque(frame: &Frame, wall: &Wallpaper, ox: i32, oy: i32) -> Vec<u32> {
-    composite_opaque_style(frame, wall, ox, oy, BackdropStyle::default())
-}
-
-/// 同 `composite_opaque`，按 `style` 决定背景是否走 Mica 云母变换
+/// 按 `style` 决定背景是否走 Mica 云母变换。
 pub fn composite_opaque_style(frame: &Frame, wall: &Wallpaper, ox: i32, oy: i32, style: BackdropStyle) -> Vec<u32> {
     composite_opaque_rows_style(frame, wall, ox, oy, 0, frame.h, style)
 }
 
 /// 只合成围栏帧的第 `row0..row1` 行（结果宽 = frame.w、高 = row1-row0）。
 /// 卷帘动画 / 悬停控件 / 改名只改变标题带那几十行，面板主体行内容不变，调用方可复用主体缓存。
-#[allow(dead_code)]
-pub fn composite_opaque_rows(
-    frame: &Frame,
-    wall: &Wallpaper,
-    ox: i32,
-    oy: i32,
-    row0: usize,
-    row1: usize,
-) -> Vec<u32> {
-    composite_opaque_rows_style(frame, wall, ox, oy, row0, row1, BackdropStyle::default())
-}
-
-/// 同 `composite_opaque_rows`，背景采样按 `style` 走 Mica 云母变换（去饱和 + 强调色调）。
+/// 背景采样按 `style` 走 Mica 云母变换（去饱和 + 强调色调）。
 /// Mica 只影响半透明面板底下的壁纸采样，面板本身的透明度与叠色完全不变。
 #[allow(clippy::too_many_arguments)]
 pub fn composite_opaque_rows_style(

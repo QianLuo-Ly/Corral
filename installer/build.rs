@@ -53,6 +53,7 @@ fn embed_icon(manifest_dir: &Path) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CORRAL_VERSION");
     println!("cargo:rerun-if-changed=../assets/corral.ico");
     for name in ["corral.exe", "corral_dock.dll"] {
         let payload = Path::new("payload").join(name);

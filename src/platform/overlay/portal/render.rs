@@ -44,6 +44,7 @@ pub(super) fn fill_rect_solid(hdc: HDC, rc: &RECT, rgb: [u8; 3]) {
 }
 
 /// 用与围栏面板完全相同的算法合成内容区背景（模糊壁纸 + 半透明圆角面板主体）
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_backdrop(
     a: &app::App,
     f: &FenceConfig,
@@ -95,8 +96,8 @@ pub(super) unsafe fn draw_content(
         let _ = SetTextColor(mem, colorref([242, 245, 249]));
 
         // 选中 / 悬停高亮底
-        if let Some(sel) = p.selected {
-            if sel < p.entries.len() {
+        if let Some(sel) = p.selected
+            && sel < p.entries.len() {
                 let (cx, cy) = layout.cell_xy(sel as i32, p.scroll);
                 let rc = RECT {
                     left: (cx + 3).max(0),
@@ -106,9 +107,8 @@ pub(super) unsafe fn draw_content(
                 };
                 fill_rect_solid(mem, &rc, lighten(base, 0.20));
             }
-        }
-        if let Some(hv) = p.hover {
-            if Some(hv) != p.selected && hv < p.entries.len() {
+        if let Some(hv) = p.hover
+            && Some(hv) != p.selected && hv < p.entries.len() {
                 let (cx, cy) = layout.cell_xy(hv as i32, p.scroll);
                 let rc = RECT {
                     left: (cx + 3).max(0),
@@ -118,7 +118,6 @@ pub(super) unsafe fn draw_content(
                 };
                 fill_rect_solid(mem, &rc, lighten(base, 0.08));
             }
-        }
 
         if !p.readable {
             let rc = RECT { left: 8, top: (h / 2 - 12).max(0), right: (w - 8).max(9), bottom: (h / 2 + 12).min(h) };
@@ -224,7 +223,7 @@ pub(super) unsafe fn paint_portal(hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         paint_client(hwnd, hdc);
-        let _ = EndPaint(hwnd, &mut ps);
+        let _ = EndPaint(hwnd, &ps);
     }
 }
 

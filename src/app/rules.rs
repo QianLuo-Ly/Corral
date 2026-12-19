@@ -55,10 +55,9 @@ fn parse_op_value(s: &str) -> Option<(RuleOp, f64, &str)> {
         (RuleOp::Gt, r)
     } else if let Some(r) = s.strip_prefix('<') {
         (RuleOp::Lt, r)
-    } else if let Some(r) = s.strip_prefix('=') {
-        (RuleOp::Eq, r)
     } else {
-        return None;
+        let r = s.strip_prefix('=')?;
+        (RuleOp::Eq, r)
     };
     let rest = rest.trim();
     let end = rest
@@ -297,18 +296,18 @@ fn clause_match(c: &Clause, info: &IconInfo, lname: &str, now: u64) -> bool {
         Clause::Ext(exts) => !info.ext.is_empty() && exts.iter().any(|e| e == &info.ext),
         // 大小 / 日期：系统项 / 找不到文件（found=false）或目录 / 时间不可得 → 不命中
         Clause::Size(op, th) => {
-            info.found && !info.is_dir && info.size.map_or(false, |s| cmp_num(s as f64, *th as f64, *op))
+            info.found && !info.is_dir && info.size.is_some_and(|s| cmp_num(s as f64, *th as f64, *op))
         }
         Clause::Modified(op, th) => {
             info.found
-                && info.modified.map_or(false, |t| {
+                && info.modified.is_some_and(|t| {
                     let age = now.saturating_sub(t);
                     cmp_num(age as f64, *th as f64, *op)
                 })
         }
         Clause::Created(op, th) => {
             info.found
-                && info.created.map_or(false, |t| {
+                && info.created.is_some_and(|t| {
                     let age = now.saturating_sub(t);
                     cmp_num(age as f64, *th as f64, *op)
                 })
@@ -386,11 +385,10 @@ pub fn rule_target_in(rules: &[Rule], fences: &[FenceConfig], name: &str, ctx: &
         } else {
             IconInfo::from_name(name)
         };
-        if rule_matches(&r.pattern, &info, name, ctx.now) {
-            if let Some(idx) = fences.iter().position(|f| f.id == r.fence_id) {
+        if rule_matches(&r.pattern, &info, name, ctx.now)
+            && let Some(idx) = fences.iter().position(|f| f.id == r.fence_id) {
                 return Some(idx);
             }
-        }
     }
     None
 }

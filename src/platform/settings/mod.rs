@@ -154,6 +154,7 @@ pub(super) enum ToggleId {
     IconTinting,
     Chameleon,
     Mica,
+    HideShortcutArrows,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -596,16 +597,14 @@ unsafe fn switch_page(hwnd: HWND, st: &mut SettingsState, page: Page) {
         st.hover = None;
         // 校验规则页 / 外观页里可能已被删除的围栏引用
         if let Ok(a) = app::app().try_borrow() {
-            if let Some(id) = st.personal_target {
-                if a.fence(id).is_none() {
+            if let Some(id) = st.personal_target
+                && a.fence(id).is_none() {
                     st.personal_target = None;
                 }
-            }
-            if let Some(id) = st.rule_fence {
-                if a.fence(id).is_none() {
+            if let Some(id) = st.rule_fence
+                && a.fence(id).is_none() {
                     st.rule_fence = None;
                 }
-            }
             if st.rule_fence.is_none() {
                 st.rule_fence = a.cfg.fences.first().map(|f| f.id);
             }
@@ -950,11 +949,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             WM_CAPTURECHANGED => {
                 let st = state_of(hwnd);
-                if !st.is_null() && (*st).dragging.take().is_some() {
-                    if let Ok(a) = app::app().try_borrow() {
+                if !st.is_null() && (*st).dragging.take().is_some()
+                    && let Ok(a) = app::app().try_borrow() {
                         a.save();
                     }
-                }
                 return LRESULT(0);
             }
             WM_KEYDOWN => {

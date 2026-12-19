@@ -121,11 +121,10 @@ pub fn refresh_monitors() -> Vec<MonitorInfo> {
 
 /// 当前显示器快照（缓存为空时先枚举一次）
 pub fn monitors() -> Vec<MonitorInfo> {
-    if let Ok(g) = MONITOR_CACHE.lock() {
-        if !g.is_empty() {
+    if let Ok(g) = MONITOR_CACHE.lock()
+        && !g.is_empty() {
             return g.clone();
         }
-    }
     refresh_monitors()
 }
 
@@ -206,7 +205,7 @@ pub fn monitor_for_rect(monitors: &[MonitorInfo], rect: (i32, i32, i32, i32)) ->
             rect_contains(m.rect, (cx, cy)) as u8,
             m.primary as u8,
         );
-        if best.map_or(true, |(_, a, c, p)| score > (a, c, p)) {
+        if best.is_none_or(|(_, a, c, p)| score > (a, c, p)) {
             best = Some((i, score.0, score.1, score.2));
         }
     }

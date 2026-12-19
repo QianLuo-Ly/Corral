@@ -140,12 +140,15 @@ static ICON_KEEP: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// 上次提交给绘制钩子的围栏格子尺寸（用于把归属图标的长标签裁在格内）
 static ICON_KEEP_CELL: Mutex<(i32, i32)> = Mutex::new((0, 0));
 
+/// 图标裁剪输入快照：(隐藏矩区, 归属项索引, 格子宽, 格子高)
+type ClipInput = (Vec<(i32, i32, i32, i32)>, Vec<u32>, i32, i32);
+
 /// 计算并提交「图标应被面板盖住的区域」（逐帧，跟随卷帘 / 拖动 / 缩放后的实时几何）。
 /// 贴顶围栏当前可见高度 vis_h：标题条占 [vis_h-TITLE_H, vis_h]，其下是尚未展开的部分，
 /// 所以图标只允许画在 [0, vis_h-TITLE_H] 内 —— 面板往下走，图标一行一行被「放出来」，
 /// 而不是等动画结束才整块冒出。
 pub(crate) fn push_visual_clip() {
-    let (visual, keep, cell_w, cell_h): (Vec<(i32, i32, i32, i32)>, Vec<u32>, i32, i32) =
+    let (visual, keep, cell_w, cell_h): ClipInput =
         match app::app().try_borrow() {
         Ok(a) => {
             // 隐藏矩区统一由 App::icon_hidden_rects 计算（与点击命中 icon_hit_cached 共用同一份）；
@@ -278,8 +281,8 @@ pub(crate) fn push_visual_clip() {
         let (cw, ch) = (a.fence_cell_w.max(1), a.fence_cell_h.max(1));
         let mut found = 0usize;
         for (name, x, y) in &a.icon_screen {
-            if let Some(&idx) = a.icon_indices.get(name) {
-                if changed_idx.binary_search(&(idx as u32)).is_ok() {
+            if let Some(&idx) = a.icon_indices.get(name)
+                && changed_idx.binary_search(&(idx as u32)).is_ok() {
                     found += 1;
                     rects.push(RECT {
                         left: *x - 8,
@@ -288,7 +291,6 @@ pub(crate) fn push_visual_clip() {
                         bottom: *y + ch + 4,
                     });
                 }
-            }
         }
         all_found = found == changed_idx.len();
     }

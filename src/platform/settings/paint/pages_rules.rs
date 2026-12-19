@@ -1,8 +1,13 @@
 use super::*;
 
+/// 规则页围栏下拉项：(围栏 id, 显示名, 色板底色)
+type FenceRow = (u32, String, [u8; 3]);
+/// 规则列表行：(围栏 id, 匹配模式)
+type RuleRow = (u32, String);
+
 pub(super) fn draw_rules(st: &mut SettingsState, hdc: HDC) {
     let th = st.theme;
-    let (fences, rules): (Vec<(u32, String, [u8; 3])>, Vec<(u32, String)>) = match app::app().try_borrow() {
+    let (fences, rules): (Vec<FenceRow>, Vec<RuleRow>) = match app::app().try_borrow() {
         Ok(a) => (
             a.cfg
                 .fences

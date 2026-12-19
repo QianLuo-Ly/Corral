@@ -91,16 +91,14 @@ pub(super) unsafe fn dll_window() -> Option<HWND> {
 }
 
 pub(super) fn explorer_listview() -> Option<HWND> {
-    if let Some(a) = crate::app::try_app() {
-        if let Ok(a) = a.try_borrow() {
-            if let Some(d) = a.desk.as_ref() {
+    if let Some(a) = crate::app::try_app()
+        && let Ok(a) = a.try_borrow()
+            && let Some(d) = a.desk.as_ref() {
                 // Explorer 重启后旧桌面 ListView 已销毁：校验有效性，否则注入会一直拿失效句柄空转
                 if unsafe { IsWindow(Some(d.lv)).as_bool() } {
                     return Some(d.lv);
                 }
             }
-        }
-    }
     // 诊断进程（--dock-info）里没有 App：或者桌面已经换代，直接按窗口层级找
     unsafe {
         let pm = FindWindowExW(None, None, w!("Progman"), None).ok()?;
@@ -112,8 +110,8 @@ pub(super) fn explorer_listview() -> Option<HWND> {
 /// Explorer 重启（旧 explorer 进程里的钩子随之消失）后重置对接状态：
 /// 清掉旧裁剪 / 钉子 / 面板 / 脏区与注入退避，等新 explorer 加载 DLL 后按正常激活流程重新发布。
 pub fn reset_after_explorer_restart() {
-    if let Ok(mut guard) = DOCK.lock() {
-        if let Some(d) = guard.as_mut() {
+    if let Ok(mut guard) = DOCK.lock()
+        && let Some(d) = guard.as_mut() {
             d.active = false;
             d.hidden.clear();
             d.pins.clear();
@@ -138,11 +136,11 @@ pub fn reset_after_explorer_restart() {
                     (*d.shared).panel_count = 0;
                     (*d.shared).dirty_count = 0;
                     (*d.shared).dirty_full = 0;
+                    std::ptr::write_volatile(&mut (*d.shared).hide_arrows, d.hide_arrows as u32);
                     std::ptr::write_volatile(&mut (*d.shared).version, d.version);
                 }
             }
         }
-    }
     NEED_REPUBLISH.store(false, Ordering::Release);
 }
 
@@ -197,22 +195,25 @@ pub fn init() {
         std::ptr::write_volatile(&mut (*shared).version, version);
         let msg = RegisterWindowMessageW(PCWSTR(wide(&nm.msg).as_ptr()));
         let ack = RegisterWindowMessageW(PCWSTR(wide(&nm.ack).as_ptr()));
+        // 启动时按配置决定是否隐藏快捷方式箭头（钩子就绪后读到这个标志即开始同步）
+        let hide_arrows = crate::app::try_app()
+            .and_then(|a| a.try_borrow().ok().map(|a| a.cfg.settings.hide_shortcut_arrows))
+            .unwrap_or(false);
+        std::ptr::write_volatile(&mut (*shared).hide_arrows, hide_arrows as u32);
         // 缓存桌面图标层几何（之后在 App 被借用时也能算出正确的坐标 / 包围盒）
-        if let Some(a) = crate::app::try_app() {
-            if let Ok(a) = a.try_borrow() {
+        if let Some(a) = crate::app::try_app()
+            && let Ok(a) = a.try_borrow() {
                 if let Ok(mut c) = LAST_CELL.lock() {
                     *c = (
                         a.cell_w.max(a.fence_cell_w).max(1),
                         a.cell_h.max(a.fence_cell_h).max(1),
                     );
                 }
-                if let Some(d) = a.desk.as_ref() {
-                    if let Ok(mut o) = LAST_LV_ORIGIN.lock() {
+                if let Some(d) = a.desk.as_ref()
+                    && let Ok(mut o) = LAST_LV_ORIGIN.lock() {
                         *o = d.lv_origin;
                     }
-                }
             }
-        }
         if let Ok(mut d) = DOCK.lock() {
             *d = Some(Dock {
                 shared,
@@ -227,6 +228,7 @@ pub fn init() {
                 keep: Vec::new(),
                 cell_w: 0,
                 cell_h: 0,
+                hide_arrows,
                 prev_pins: Vec::new(),
                 pending_dirty: Vec::new(),
                 pending_full: false,

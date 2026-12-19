@@ -156,6 +156,9 @@ pub struct SharedState {
     /// 能完整放下的行数）。0 = 不裁剪。放在结构末尾，旧 DLL 即便还驻留在 explorer 里也读不到越界。
     pub keep_cell_w: i32,
     pub keep_cell_h: i32,
+    /// 非 0 = 隐藏桌面快捷方式箭头：DLL 把桌面 ListView 项状态里的 overlay 位（0xF00，
+    /// 索引等于 SHGetIconOverlayIndexW(NULL, IDO_SHGIOI_LINK)）清零，关闭 / 退出时写回。
+    pub hide_arrows: u32,
 }
 
 /// 共享内存头（SharedState）对齐后的字节数，图像区从这里开始

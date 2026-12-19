@@ -21,11 +21,10 @@ pub(crate) fn title_clear() {
 
 /// 鼠标移动：超过 5px 就判定为拖动，抬起时不再弹改名框
 pub(crate) fn title_mark_moved(pt: (i32, i32)) {
-    if let Ok(mut t) = TITLE_CLICK.lock() {
-        if t.id != 0 && ((t.x - pt.0).abs() > DRAG_THRESHOLD || (t.y - pt.1).abs() > DRAG_THRESHOLD) {
+    if let Ok(mut t) = TITLE_CLICK.lock()
+        && t.id != 0 && ((t.x - pt.0).abs() > DRAG_THRESHOLD || (t.y - pt.1).abs() > DRAG_THRESHOLD) {
             t.moved = true;
         }
-    }
 }
 
 /// 抬起时取走「未移动的标题单击」对应的围栏 id（0 = 不是标题单击）
@@ -74,11 +73,10 @@ pub(crate) fn mouse_down_on_fence(id: u32, zone: HitKind, pt: (i32, i32)) {
     if zone == HitKind::TitleText {
         title_press(id, pt);
         // 防御：上一轮丢失 LButtonUp 残留的拖动状态不能被本轮移动接管（文字区按下不拖围栏）
-        if let Some(c) = app::try_app() {
-            if let Ok(mut a) = c.try_borrow_mut() {
+        if let Some(c) = app::try_app()
+            && let Ok(mut a) = c.try_borrow_mut() {
                 a.drag = None;
             }
-        }
         return;
     }
     title_clear();
@@ -86,11 +84,10 @@ pub(crate) fn mouse_down_on_fence(id: u32, zone: HitKind, pt: (i32, i32)) {
         HitKind::Resize(edges) => DragKind::Resize(edges),
         _ => DragKind::Move,
     };
-    if let Some(c) = app::try_app() {
-        if let Ok(mut a) = c.try_borrow_mut() {
+    if let Some(c) = app::try_app()
+        && let Ok(mut a) = c.try_borrow_mut() {
             a.begin_drag(id, kind, pt);
         }
-    }
 }
 
 /// 推进一次拖动：应用几何变化并把图标钉子同步到新格子。返回被修改的围栏 id。
@@ -159,11 +156,10 @@ pub(crate) unsafe fn handle_window_mouse(hwnd: HWND, msg: u32, lparam: LPARAM) {
                 let _ = ReleaseCapture();
                 if clicked != 0 {
                     // 标题文字区单击（未移动）：弹出重命名框
-                    if let Some(fid) = finished {
-                        if fid != clicked {
+                    if let Some(fid) = finished
+                        && fid != clicked {
                             finish_fence_drag(fid);
                         }
-                    }
                     show_rename(clicked, 0);
                     return;
                 }

@@ -1,11 +1,11 @@
 use super::*;
 use crate::app::appearance;
 
-/// 图标页：图标着色 / Chameleon / Mica 三个开关 + 效果预览与壁纸 / 强调色状态。
-/// （这三个开关从「外观」页迁移到这里，避免同一设置在两个页面重复出现。）
+/// 图标页：图标着色 / Chameleon / Mica / 隐藏快捷方式箭头 四个开关 + 效果预览与壁纸 / 强调色状态。
+/// （前三个开关从「外观」页迁移到这里，避免同一设置在两个页面重复出现。）
 pub(super) fn draw_icons(st: &mut SettingsState, hdc: HDC) {
     let th = st.theme;
-    let (tinting, chameleon, mica, has_wallpaper, base, fence_count) = match app::app().try_borrow() {
+    let (tinting, chameleon, mica, hide_arrows, has_wallpaper, base, fence_count) = match app::app().try_borrow() {
         Ok(a) => {
             let base = a
                 .cfg
@@ -17,6 +17,7 @@ pub(super) fn draw_icons(st: &mut SettingsState, hdc: HDC) {
                 a.cfg.settings.icon_tinting,
                 a.cfg.settings.chameleon,
                 a.cfg.settings.mica,
+                a.cfg.settings.hide_shortcut_arrows,
                 a.wallpaper.is_some(),
                 base,
                 a.cfg.fences.len(),
@@ -26,6 +27,7 @@ pub(super) fn draw_icons(st: &mut SettingsState, hdc: HDC) {
             false,
             false,
             false,
+            true,
             false,
             crate::config::PALETTE[0].1,
             0,
@@ -39,7 +41,7 @@ pub(super) fn draw_icons(st: &mut SettingsState, hdc: HDC) {
     toggle_row(
         st,
         hdc,
-        160,
+        150,
         "图标着色",
         "给每颗归属图标叠一层与围栏同色的柔和底板，图标仍由桌面绘制、可正常操作。",
         tinting,
@@ -48,7 +50,7 @@ pub(super) fn draw_icons(st: &mut SettingsState, hdc: HDC) {
     toggle_row(
         st,
         hdc,
-        238,
+        212,
         "Chameleon 变色龙",
         "图标底板取图标所在位置的壁纸平均色，再与围栏色混合，让图标底板融入壁纸。",
         chameleon,
@@ -57,11 +59,20 @@ pub(super) fn draw_icons(st: &mut SettingsState, hdc: HDC) {
     toggle_row(
         st,
         hdc,
-        316,
+        274,
         "Mica 云母材质",
         "围栏面板底色改用高模糊、去饱和并叠加系统强调色的云母质感，适合 Windows 11。",
         mica,
         Act::Toggle(ToggleId::Mica),
+    );
+    toggle_row(
+        st,
+        hdc,
+        336,
+        "隐藏快捷方式箭头",
+        "Corral 运行期间隐藏桌面快捷方式左下角的箭头（不改图标文件，退出或关闭开关即还原）。",
+        hide_arrows,
+        Act::Toggle(ToggleId::HideShortcutArrows),
     );
 
     // ================================================================ 预览与状态

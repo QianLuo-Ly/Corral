@@ -1,11 +1,10 @@
 use crate::platform::*;
 pub(crate) fn post_refresh_for_drag() {
     let id = { app::app().borrow().drag.map(|d| d.fence_id) };
-    if let Some(id) = id {
-        if !DRAG_DIRTY.swap(true, Ordering::Relaxed) {
+    if let Some(id) = id
+        && !DRAG_DIRTY.swap(true, Ordering::Relaxed) {
             post_to_fence(id, WM_APP_REFRESH);
         }
-    }
 }
 
 // ---------------------------------------------------------------- 右键拖框选择框（创建分区预览）
@@ -97,7 +96,8 @@ pub(crate) fn preview_count(rect: (i32, i32, i32, i32), snap: &DraftSnap) -> usi
 /// 屏幕底部「从这些图标创建桌面分区」提示条窗口句柄（与选区窗同用 selection_class，但独立定位）
 static BANNER_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 最近一次渲染的提示条状态：(work l, t, r, b, count, dpi)，鼠标高频移动时据此跳过重复贴图
-static BANNER_LAST: Mutex<Option<(i32, i32, i32, i32, usize, u32)>> = Mutex::new(None);
+type BannerLast = (i32, i32, i32, i32, usize, u32);
+static BANNER_LAST: Mutex<Option<BannerLast>> = Mutex::new(None);
 /// 提示条专用小画布（复用 DIB，容量按 64px/16px 向上取整，避免计数位数变化反复重建）
 static BANNER_SURF: Mutex<Option<SelectSurface>> = Mutex::new(None);
 

@@ -24,7 +24,7 @@ const HL_BORDER_LIGHTEN: f32 = 0.82;
 const HL_BORDER_ALPHA: f32 = 0.62;
 const HL_BORDER_W: f32 = 1.8;
 
-/// 把落点高亮卡片画进预乘 BGRA 缓冲：窗口 w×h 即目标格矩形，先清空左上 w×h 区域，
+/// 把落点高亮卡片画进预乘 BGRA 缓冲：窗口 w×h 即目标卡片矩形，先清空左上 w×h 区域，
 /// 再画一张内缩圆角卡片（围栏底色提亮填充 + 细亮边）。纯像素函数，单测直接验证。
 pub(crate) fn render_drop_highlight(buf: &mut [u32], stride: usize, w: usize, h: usize, base: [u8; 3]) {
     if stride < w || w == 0 || h == 0 || buf.len() < stride * h {
@@ -101,7 +101,7 @@ unsafe fn ensure_hl_window() -> Option<HWND> {
     }
 }
 
-/// 把高亮卡片渲染进复用的小 DIB，再用 UpdateLayeredWindow 贴到 (x, y) 处的 w×h 目标格区域
+/// 把高亮卡片渲染进复用的小 DIB，再用 UpdateLayeredWindow 贴到 (x, y) 处的 w×h 目标卡片区域
 unsafe fn present_drop_highlight(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, base: [u8; 3]) {
     unsafe {
         let wu = w as usize;

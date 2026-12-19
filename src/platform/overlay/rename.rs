@@ -45,7 +45,7 @@ pub(crate) unsafe extern "system" fn rename_host_proc(hwnd: HWND, msg: u32, wpar
                     let _ = FillRect(hdc, r, pen);
                 }
                 let _ = DeleteObject(HGDIOBJ(pen.0));
-                let _ = EndPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
                 return LRESULT(0);
             }
             _ => {}
@@ -105,33 +105,29 @@ pub(crate) unsafe fn finish_rename(commit: bool) {
                         if owned {
                             continue;
                         }
-                        if let Some(idx) = a.rule_target_ctx(&name, &mut ctx) {
-                            if let Some(f) = a.cfg.fences.get_mut(idx) {
-                                if !f.icons.iter().any(|n| n == &name) {
+                        if let Some(idx) = a.rule_target_ctx(&name, &mut ctx)
+                            && let Some(f) = a.cfg.fences.get_mut(idx)
+                                && !f.icons.iter().any(|n| n == &name) {
                                     f.icons.push(name);
                                 }
-                            }
-                        }
                     }
                 }
             } else if commit {
                 // 用户没填名字时用一个中性占位名，不再自动编号
                 let new_title = if text.is_empty() { "未命名围栏".to_string() } else { text };
-                if let Some(f) = a.fence_mut(id) {
-                    if f.title.trim() != new_title {
+                if let Some(f) = a.fence_mut(id)
+                    && f.title.trim() != new_title {
                         f.title = new_title;
                         changed = true;
                     }
-                }
             } else {
                 // ESC 取消：新建围栏仍是空标题时补一个中性占位名，避免标题栏空着
                 let need_placeholder = a.fence(id).map(|f| f.title.trim().is_empty()).unwrap_or(false);
-                if need_placeholder {
-                    if let Some(f) = a.fence_mut(id) {
+                if need_placeholder
+                    && let Some(f) = a.fence_mut(id) {
                         f.title = "未命名围栏".to_string();
                         changed = true;
                     }
-                }
             }
         }
         if changed {
@@ -235,8 +231,8 @@ pub(crate) unsafe fn show_rename(fence_id: u32, kind: u32) {
             font_line_height(font)
         } else {
             let stock = GetStockObject(DEFAULT_GUI_FONT);
-            let h = font_line_height(HFONT(stock.0));
-            h
+
+            font_line_height(HFONT(stock.0))
         };
         let max_w = if kind == 1 { 320 } else { 220 };
         // 宽度不超过围栏，整体贴在标题栏正中（水平居中 + 垂直对齐标题中线）
@@ -284,7 +280,7 @@ pub(crate) unsafe fn show_rename(fence_id: u32, kind: u32) {
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
             PCWSTR(initial_w.as_ptr()),
-            WINDOW_STYLE((WS_CHILD.0 | WS_VISIBLE.0) as u32 | ES_CENTER as u32 | ES_AUTOHSCROLL as u32),
+            WINDOW_STYLE((WS_CHILD.0 | WS_VISIBLE.0) | ES_CENTER as u32 | ES_AUTOHSCROLL as u32),
             2,
             edit_y,
             host_w - 4,

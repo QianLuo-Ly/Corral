@@ -176,11 +176,10 @@ pub(super) fn reset_custom_color(st: &mut SettingsState) {
         let mut a = app::app().borrow_mut();
         match target {
             Some(id) => {
-                if let Some(f) = a.fence_mut(id) {
-                    if f.custom_color.take().is_some() {
+                if let Some(f) = a.fence_mut(id)
+                    && f.custom_color.take().is_some() {
                         refresh.push(id);
                     }
-                }
             }
             None => {
                 st.personal_target = None;
@@ -378,6 +377,17 @@ pub(super) fn toggle_setting(_hwnd: HWND, st: &mut SettingsState, id: ToggleId) 
             }
             refresh_all();
         }
+        ToggleId::HideShortcutArrows => {
+            let now = {
+                let mut a = app::app().borrow_mut();
+                a.cfg.settings.hide_shortcut_arrows = !a.cfg.settings.hide_shortcut_arrows;
+                a.save();
+                a.cfg.settings.hide_shortcut_arrows
+            };
+            // 钩子立刻按新开关过滤 / 放行图标通知里的箭头 overlay 位，再整面重画一遍让图标更新
+            crate::dock::set_hide_arrows(now);
+            let _ = crate::dock::request_redraw(crate::dock::Dirty::Full);
+        }
     }
 }
 
@@ -435,12 +445,11 @@ pub(super) fn add_rule(hwnd: HWND, st: &mut SettingsState, pattern: &str) {
         }
         let mut changed = added;
         for (idx, name) in assignments {
-            if let Some(f) = a.cfg.fences.get_mut(idx) {
-                if !f.icons.iter().any(|n| n == &name) {
+            if let Some(f) = a.cfg.fences.get_mut(idx)
+                && !f.icons.iter().any(|n| n == &name) {
                     f.icons.push(name);
                     changed = true;
                 }
-            }
         }
         if changed {
             a.save();
@@ -649,6 +658,7 @@ pub(super) fn layout_delete(idx: usize) {
 /// 1. 纯数据层：先自动备份当前布局（「应用前备份」仅保留最新 1 条），再把快照写回 cfg.fences 并 sanitize；
 /// 2. 平台层：销毁布局里已不存在的旧窗口、为新增围栏建窗口、更新 hwnds 与运行时缓存；
 /// 3. 同步图标归属落位、重算裁剪区并重绘全部围栏。
+///
 /// 注意：应用期间不持有 App 借用来跨平台调用（create_fence_window / refresh 内部会再借 App）。
 pub(super) fn layout_apply(_hwnd: HWND, idx: usize) {
     let Some(profile) = app::app().try_borrow().ok().and_then(|a| a.cfg.layouts.get(idx).cloned()) else {

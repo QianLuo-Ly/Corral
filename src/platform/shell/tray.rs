@@ -50,13 +50,15 @@ fn taskbar_created_msg() -> u32 {
     })
 }
 
+// MAKEINTRESOURCE(1) 是 Win32 约定（地址值 1 = 资源 ID 1），不能换成 ptr::dangling（u16 对齐值为 2）
+#[allow(clippy::manual_dangling_ptr)]
 unsafe fn tray_notify_add(hwnd: HWND) {
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
     unsafe {
-        // 优先用 exe 内嵌的应用图标（资源 ID 1，见 build.rs / assets/corral.ico）；没有资源时退回系统默认图标
+        // 优先用 exe 内嵌的应用图标（MAKEINTRESOURCE(1)，见 build.rs / assets/corral.ico）；没有资源时退回系统默认图标
         let hicon = GetModuleHandleW(None)
             .ok()
             .and_then(|hm| LoadIconW(Some(HINSTANCE(hm.0)), PCWSTR(1 as *const u16)).ok())
@@ -385,7 +387,9 @@ const SETTLE_TICKS: u32 = 9;
 // ---------------------------------------------------------------- 调试：模拟悬停 / 拖动（录屏验证用）
 
 const TIMER_DEBUG_NUDGE: usize = 7;
-static NUDGE: Mutex<Option<(u32, (i32, i32), (i32, i32), u32, u32)>> = Mutex::new(None);
+/// 模拟拖动状态：(围栏 id, 起点, 位移增量, 时长 ms, 已走拍数)
+type NudgeState = (u32, (i32, i32), (i32, i32), u32, u32);
+static NUDGE: Mutex<Option<NudgeState>> = Mutex::new(None);
 
 /// 等价于「鼠标移到围栏 id 的标题条上」：id = 0 表示移开。直接走真实的 update_rollup 状态机。
 unsafe fn debug_hover(id: u32) {
@@ -443,11 +447,10 @@ unsafe fn debug_nudge_tick(hwnd: HWND) {
         let e = 1.0 - (1.0 - t).powi(3);
         let cx = start.0 + (dx as f32 * e).round() as i32;
         let cy = start.1 + (dy as f32 * e).round() as i32;
-        if let Ok(mut a) = app::app().try_borrow_mut() {
-            if a.apply_drag((cx, cy), false).is_some() {
+        if let Ok(mut a) = app::app().try_borrow_mut()
+            && a.apply_drag((cx, cy), false).is_some() {
                 a.sync_fence_icons(id);
             }
-        }
         update_icon_clipping();
         refresh_by_id(id);
         if let Ok(mut n) = NUDGE.lock() {
@@ -554,16 +557,17 @@ pub(crate) unsafe fn exit_app() {
             // 否则退出 Corral 后桌面的这两项设置会一直处于被关闭状态。
             // 原值持久化在配置里：即使上次被强杀，也能恢复用户最初的设置。
             let saved_flags = a.cfg.desktop_folder_flags.unwrap_or(0);
-            if let Some(d) = a.desk.as_ref() {
-                if d.restore_folder_flags(saved_flags) {
+            if let Some(d) = a.desk.as_ref()
+                && d.restore_folder_flags(saved_flags) {
                     a.cfg.desktop_folder_flags = None;
                 }
-            }
             arrange = a.cfg.arrange_on_exit && !a.cfg.restore_on_exit && a.desk.is_some();
             a.save();
             handles = a.hwnds.values().copied().collect();
         }
-        // 退出前必须清掉桌面 ListView 的裁剪 region，否则图标会被永久挖掉
+        // 退出前必须清掉桌面 ListView 的裁剪 region，否则图标会被永久挖掉；
+        // 同时关闭箭头隐藏开关，让钩子把快捷方式 overlay 位写回再重画
+        crate::dock::set_hide_arrows(false);
         clear_icon_clipping();
         close_settings_window();
         close_quick_hide_hint();
@@ -601,7 +605,7 @@ pub(crate) unsafe fn exit_app() {
                 };
                 if let Some(b) = backup {
                     a.cfg.desktop_backup = Some(b);
-                    let _ = a.save();
+                    a.save();
                 }
             }
         }

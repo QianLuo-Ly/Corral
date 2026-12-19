@@ -299,16 +299,16 @@ mod tests {
     #[test]
     fn name_sort_ignores_case_and_is_stable() {
         let mut icons: Vec<String> = ["beta", "Alpha", "gamma", "alpha"].iter().map(|s| s.to_string()).collect();
-        let changed = sort_icon_names(&mut icons, SortMode::Name, &HashMap::new(), |n| IconInfo::from_name(n));
+        let changed = sort_icon_names(&mut icons, SortMode::Name, &HashMap::new(), IconInfo::from_name);
         assert!(changed);
         // 大写优先（ASCII 排列）但小写相同者保持稳定
         let lower: Vec<String> = icons.iter().map(|s| s.to_lowercase()).collect();
         assert_eq!(lower, vec!["alpha", "alpha", "beta", "gamma"]);
         // 已是该顺序再排一次不变化
-        assert!(!sort_icon_names(&mut icons, SortMode::Name, &HashMap::new(), |n| IconInfo::from_name(n)));
+        assert!(!sort_icon_names(&mut icons, SortMode::Name, &HashMap::new(), IconInfo::from_name));
         // None 不改手动顺序
         let mut manual = vec!["z".to_string(), "a".to_string()];
-        assert!(!sort_icon_names(&mut manual, SortMode::None, &HashMap::new(), |n| IconInfo::from_name(n)));
+        assert!(!sort_icon_names(&mut manual, SortMode::None, &HashMap::new(), IconInfo::from_name));
         assert_eq!(manual, vec!["z", "a"]);
     }
 
@@ -352,7 +352,7 @@ mod tests {
         counts.insert("c".to_string(), 5);
         counts.insert("a".to_string(), 2);
         let mut icons: Vec<String> = ["d", "c", "a", "b"].iter().map(|s| s.to_string()).collect();
-        sort_icon_names(&mut icons, SortMode::OpenedCount, &counts, |n| IconInfo::from_name(n));
+        sort_icon_names(&mut icons, SortMode::OpenedCount, &counts, IconInfo::from_name);
         assert_eq!(icons, vec!["b", "c", "a", "d"]);
         // 修改时间降序
         let mut icons: Vec<String> = ["old", "new", "mid"].iter().map(|s| s.to_string()).collect();

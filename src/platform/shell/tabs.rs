@@ -30,6 +30,7 @@ pub(crate) fn post_tab_switch(group_id: u32, member_id: u32) {
 /// 3. 平台层：逐个成员 `refresh_by_id`（激活成员恢复可见并重画标签条；非激活成员隐藏窗口、撤掉面板
 ///    与帧缓存），挂载态校正 Z 序，重算图标裁剪，`sync_and_redraw` 把激活成员图标摆回共享格子、
 ///    非激活成员图标停放到虚拟桌面之外，最后 flush 并同步 Folder Portal 显隐。
+///
 /// 返回是否切换成功（目标成员不属于该组 / 已是激活成员 / 组无效返回 false）。
 pub(crate) unsafe fn switch_tab(group_id: u32, member_id: u32) -> bool {
     unsafe {

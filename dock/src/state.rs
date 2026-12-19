@@ -105,8 +105,7 @@ impl Snap {
 
     /// 该项图标矩形是否完全落在某块面板可见区域里（非归属图标整项不画，由面板盖住）
     pub(crate) fn fully_covered(&self, r: &RECT) -> bool {
-        for i in 0..self.cover_count {
-            let c = self.cover[i];
+        for c in &self.cover[..self.cover_count] {
             if r.left >= c[0] && r.top >= c[1] && r.right <= c[0] + c[2] && r.bottom <= c[1] + c[3] {
                 return true;
             }
@@ -116,8 +115,7 @@ impl Snap {
 
     /// 该项矩形是否与任何面板可见区域有实际重叠
     pub(crate) fn intersects_cover(&self, r: &RECT) -> bool {
-        for i in 0..self.cover_count {
-            let c = self.cover[i];
+        for c in &self.cover[..self.cover_count] {
             if r.left < c[0] + c[2] && r.right > c[0] && r.top < c[1] + c[3] && r.bottom > c[1] {
                 return true;
             }
@@ -127,8 +125,7 @@ impl Snap {
 
     /// 该项图标矩形是否完全落在某一块隐藏矩形里（整项可以不画）
     pub(crate) fn fully_hidden(&self, r: &RECT) -> bool {
-        for i in 0..self.hidden_count {
-            let h = self.hidden[i];
+        for h in &self.hidden[..self.hidden_count] {
             if r.left >= h[0] && r.top >= h[1] && r.right <= h[0] + h[2] && r.bottom <= h[1] + h[3] {
                 return true;
             }
@@ -139,8 +136,7 @@ impl Snap {
     /// 该项矩形（图标 + 标签）是否有一部分落在隐藏区里：卷帘动画中途归属图标只允许画在
     /// 标题条上方的可见区，跨过裁剪线的部分必须按 hidden 做 DC 裁剪，不能整项照画也不能整项跳过
     pub(crate) fn intersects_hidden(&self, r: &RECT) -> bool {
-        for i in 0..self.hidden_count {
-            let h = self.hidden[i];
+        for h in &self.hidden[..self.hidden_count] {
             if r.left < h[0] + h[2] && r.right > h[0] && r.top < h[1] + h[3] && r.bottom > h[1] {
                 return true;
             }
@@ -319,6 +315,7 @@ pub(crate) unsafe fn owner_watch_tick(hwnd: HWND) {
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).panel_count), 0);
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).dirty_count), 0);
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).dirty_full), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).hide_arrows), 0);
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).version), nv);
         }
         go_dormant();
@@ -326,6 +323,7 @@ pub(crate) unsafe fn owner_watch_tick(hwnd: HWND) {
         if lv_raw != 0 {
             let lv = HWND(lv_raw as *mut c_void);
             if IsWindow(Some(lv)).as_bool() {
+                // 隐藏箭头的过滤已随共享状态失效，整面重画让快捷方式恢复箭头
                 let _ = RedrawWindow(Some(lv), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
             }
         }
@@ -381,8 +379,8 @@ pub(crate) unsafe fn build_snap(lv: HWND, s: &SharedState) -> Snap {
         let mut snap = Snap::EMPTY;
         snap.version = s.version;
         let hc = (s.hidden_count as usize).min(MAX_RECTS);
-        for i in 0..hc {
-            let r = s.hidden[i];
+        for r in &s.hidden[..hc] {
+            let r = *r;
             if r[2] <= 0 || r[3] <= 0 {
                 continue;
             }
@@ -409,8 +407,7 @@ pub(crate) unsafe fn build_snap(lv: HWND, s: &SharedState) -> Snap {
         snap.cell_h = s.keep_cell_h;
         // 面板可见区域（屏幕坐标 -> ListView 客户区坐标）：盖住不归属任何围栏的桌面图标
         let mut cc = 0usize;
-        for i in 0..pn {
-            let p = &s.panels[i];
+        for p in &s.panels[..pn] {
             if p.flags & 1 == 0 || p.w <= 0 || p.vis_h <= 0 {
                 continue;
             }
@@ -443,15 +440,12 @@ pub(crate) unsafe fn load_snap(lv: HWND) -> Arc<Snap> {
             return empty_snap();
         }
         let v = std::ptr::read_volatile(std::ptr::addr_of!((*raw).version));
-        if v & 1 == 0 {
-            if let Ok(g) = SNAP_CACHE.lock() {
-                if let Some((cv, ref arc)) = *g {
-                    if cv == v {
+        if v & 1 == 0
+            && let Ok(g) = SNAP_CACHE.lock()
+                && let Some((cv, ref arc)) = *g
+                    && cv == v {
                         return arc.clone();
                     }
-                }
-            }
-        }
         let Some(s) = read_shared() else { return empty_snap() };
         let now = GetTickCount64();
         if now.saturating_sub(s.last_msg_tick) > STALE_MS {
@@ -496,20 +490,17 @@ pub(crate) unsafe fn write_last_clip_tick() {
 /// 找到桌面图标列表：Progman / WorkerW -> SHELLDLL_DefView -> SysListView32
 pub(crate) unsafe fn find_listview() -> Option<(HWND, HWND)> {
     unsafe {
-        if let Ok(pm) = FindWindowExW(None, None, w!("Progman"), None) {
-            if let Ok(dv) = FindWindowExW(Some(pm), None, w!("SHELLDLL_DefView"), None) {
-                if let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
+        if let Ok(pm) = FindWindowExW(None, None, w!("Progman"), None)
+            && let Ok(dv) = FindWindowExW(Some(pm), None, w!("SHELLDLL_DefView"), None)
+                && let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
                     return Some((dv, lv));
                 }
-            }
-        }
         let mut prev: Option<HWND> = None;
         while let Ok(ww) = FindWindowExW(None, prev, w!("WorkerW"), None) {
-            if let Ok(dv) = FindWindowExW(Some(ww), None, w!("SHELLDLL_DefView"), None) {
-                if let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
+            if let Ok(dv) = FindWindowExW(Some(ww), None, w!("SHELLDLL_DefView"), None)
+                && let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
                     return Some((dv, lv));
                 }
-            }
             prev = Some(ww);
         }
         None
@@ -517,8 +508,14 @@ pub(crate) unsafe fn find_listview() -> Option<(HWND, HWND)> {
 }
 
 /// 本 DLL 实际使用的名字（按自身文件名推导，见 names_for）；各字段为以 0 结尾的 UTF-16
-pub(crate) static NAMES: OnceLock<(Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>)> = OnceLock::new();
-pub(crate) fn names() -> &'static (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) {
+pub(crate) struct DockNames {
+    pub(crate) shared: Vec<u16>,
+    pub(crate) wnd: Vec<u16>,
+    pub(crate) msg: Vec<u16>,
+    pub(crate) ack: Vec<u16>,
+}
+pub(crate) static NAMES: OnceLock<DockNames> = OnceLock::new();
+pub(crate) fn names() -> &'static DockNames {
     NAMES.get_or_init(|| unsafe {
         use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
         let mut buf = [0u16; 520];
@@ -529,7 +526,12 @@ pub(crate) fn names() -> &'static (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
         let n = names_for(&stem);
-        (wide(&n.shared), wide(&n.wnd), wide(&n.msg), wide(&n.ack))
+        DockNames {
+            shared: wide(&n.shared),
+            wnd: wide(&n.wnd),
+            msg: wide(&n.msg),
+            ack: wide(&n.ack),
+        }
     })
 }
 
@@ -537,7 +539,7 @@ pub(crate) unsafe fn open_shared() {
     unsafe {
         use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, PAGE_READWRITE};
-        let h = match OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(names().0.as_ptr())) {
+        let h = match OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(names().shared.as_ptr())) {
             Ok(h) => h,
             Err(_) => CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
@@ -545,7 +547,7 @@ pub(crate) unsafe fn open_shared() {
                 PAGE_READWRITE,
                 0,
                 SHARED_TOTAL as u32,
-                PCWSTR(names().0.as_ptr()),
+                PCWSTR(names().shared.as_ptr()),
             )
             .unwrap_or_default(),
         };

@@ -19,6 +19,8 @@ Copy-Item (Join-Path $root 'target\release\corral.exe') (Join-Path $payload 'cor
 Copy-Item (Join-Path $root 'target\release\corral_dock.dll') (Join-Path $payload 'corral_dock.dll') -Force
 
 Write-Host "[2/3] Building installer (release) ..."
+# 安装器把版本写进卸载注册表（DisplayVersion）；由根 Cargo.toml 统一提供，免得两处版本号不同步
+$env:CORRAL_VERSION = $ver
 cargo build --release --manifest-path (Join-Path $root 'installer\Cargo.toml')
 if ($LASTEXITCODE -ne 0) { throw 'installer build failed' }
 

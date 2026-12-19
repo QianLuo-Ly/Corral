@@ -38,8 +38,8 @@ impl App {
             }
         }
         let lv_o;
-        let actual: Vec<(i32, String, i32, i32)>;
-        match self.desk.as_ref() {
+
+        let actual: Vec<(i32, String, i32, i32)> = match self.desk.as_ref() {
             Some(d) => {
                 lv_o = d.lv_origin;
                 // 跨进程读取超时/失败：跳过本轮同步（不能当成桌面没图标去清归属）；
@@ -50,13 +50,13 @@ impl App {
                     }
                     return (Vec::new(), changed);
                 };
-                actual = icons
+                icons
                     .into_iter()
                     .map(|i| (i.index, i.name, i.x + lv_o.0, i.y + lv_o.1))
-                    .collect();
+                    .collect()
             }
             None => return (Vec::new(), false),
-        }
+        };
         // 缓存图标名到 ListView 索引，供拖动围栏时实时搬图标复用
         self.icon_indices = actual
             .iter()
@@ -210,13 +210,11 @@ impl App {
 
         // 3.5 拖放结束：已经落到桌面上的自由图标吸附到空闲的桌面网格格子
         let mut snap_override: HashMap<String, (i32, i32)> = HashMap::new();
-        if !initial {
-            if let Some(drop) = drop.as_ref() {
-                if drop.over_desktop {
+        if !initial
+            && let Some(drop) = drop.as_ref()
+                && drop.over_desktop {
                     self.snap_dropped_free_icons(drop, &actual, &mut moves, &mut snap_override);
                 }
-            }
-        }
 
         // 自由图标（不属于任何围栏）只记录当前位置，作为下次识别「是否被拖动」的基准
         for (_, name, sx, sy) in &actual {
@@ -243,8 +241,8 @@ impl App {
                     if self.cfg.fences.iter().any(|ff| (hx, hy) == icon_park_pos(ff)) {
                         continue;
                     }
-                    if let Some((_, _, ax, ay)) = actual.iter().find(|(i, _, _, _)| *i == idx) {
-                        if (ax - hx).abs() > 2 || (ay - hy).abs() > 2 {
+                    if let Some((_, _, ax, ay)) = actual.iter().find(|(i, _, _, _)| *i == idx)
+                        && ((ax - hx).abs() > 2 || (ay - hy).abs() > 2) {
                             slides.push(SlideItem {
                                 idx,
                                 from: (*ax, *ay),
@@ -252,7 +250,6 @@ impl App {
                                 start: now,
                             });
                         }
-                    }
                 }
                 if !slides.is_empty() {
                     self.slides = slides;
@@ -262,11 +259,10 @@ impl App {
                     started = true;
                 }
             }
-            if !started {
-                if let Some(d) = self.desk.as_ref() {
+            if !started
+                && let Some(d) = self.desk.as_ref() {
                     d.apply_moves(&moves);
                 }
-            }
         }
         self.expected = new_expected;
         self.icon_screen = self
@@ -318,7 +314,7 @@ impl App {
         self.poll_ticks = self.poll_ticks.wrapping_add(1);
         let Some(d) = self.desk.as_ref() else { return false };
         let Some(count) = d.icon_count() else { return false };
-        count != self.known.len() || self.poll_ticks % 4 == 0 || self.owned_sync_needed()
+        count != self.known.len() || self.poll_ticks.is_multiple_of(4) || self.owned_sync_needed()
     }
 
     /// 拖动 / 缩放围栏时，让该围栏里的真实桌面图标跟着面板同步走（Fences 行为）。
@@ -381,7 +377,7 @@ impl App {
             let prev = self.local_layout.get(&id).copied();
             // 只有列 / 网格左偏移 / 顶部偏移变化（宽度、标题栏位置变化）才做换行补间；
             // 纯移动与滚轮滚动（只变 scroll）直接落到新格子，不需要滑行动画
-            let geom_changed = prev.map_or(true, |(pc, pgx, ptop, _, _)| (pc, pgx, ptop) != (cols, gx, top));
+            let geom_changed = prev.is_none_or(|(pc, pgx, ptop, _, _)| (pc, pgx, ptop) != (cols, gx, top));
             let need_reflow = lv_origin.is_some() && (self.reflows.contains_key(&id) || geom_changed);
             let drawn: Vec<(i32, i32)> = if need_reflow {
                 // 宽度变化 / 贴顶切换导致布局变化时才克隆图标名跑换行规划；
@@ -528,11 +524,10 @@ impl App {
                 self.move_pending.insert(name.clone(), ((hx, hy), now));
             }
         }
-        if let Some(d) = self.desk.as_ref() {
-            if !moves.is_empty() {
+        if let Some(d) = self.desk.as_ref()
+            && !moves.is_empty() {
                 d.apply_moves(&moves);
             }
-        }
         self.save();
         true
     }

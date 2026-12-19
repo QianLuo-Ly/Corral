@@ -96,12 +96,20 @@ pub fn icon_visual_w(desktop_cell_w: i32) -> i32 {
     (((desktop_cell_w.max(1) as f32) * (60.0 / 76.0)).round() as i32).max(1)
 }
 
+/// 图标本体水平中心相对项坐标（`icon_cell_positions` 给的格子左上角）的偏移。
+/// Explorer 的项坐标是 48px（100% DPI）图标盒左上角，图标图片与标签都以 `项坐标 + 24` 为
+/// 水平中心（不是可视宽 60 的中点 +30，那会偏右 6px）；随 DPI 按可视宽等比缩放。
+pub fn icon_center_offset(visual_w: i32) -> i32 {
+    (((visual_w.max(1) as f32) * 0.4).round() as i32).max(1)
+}
+
 /// 每颗归属图标着色底板的几何（围栏局部坐标），与 `icon_cell_positions` 同一套网格布局。
 /// 返回 (x, y, w, h)：底板比图标可视盒略宽、占满一格高度并留间隙，圆角矩形托住图标 + 标签。
 pub fn tint_plate_rects(cfg: &FenceConfig, cell_w: i32, cell_h: i32, visual_w: i32) -> Vec<(i32, i32, i32, i32)> {
     let cw = cell_w.max(1);
     let ch = cell_h.max(1);
     let vw = visual_w.max(1);
+    let icon_cx = icon_center_offset(vw);
     // 与 icon_cell_positions 同一套溢出滚动几何：只给当前可见行画底板，滚出可见区的行不画
     let (cols, total_rows, vis_rows, _max_scroll) = super::scroll_metrics(cfg, cw, ch);
     let scroll = super::clamp_scroll_row(cfg.scroll_row, total_rows, vis_rows);
@@ -118,7 +126,7 @@ pub fn tint_plate_rects(cfg: &FenceConfig, cell_w: i32, cell_h: i32, visual_w: i
         if row < scroll || row >= scroll + vis_rows {
             continue;
         }
-        let cx = (gx + col * cw + (vw - pw) / 2).clamp(0, (cfg.w - pw).max(0));
+        let cx = (gx + col * cw + icon_cx - pw / 2).clamp(0, (cfg.w - pw).max(0));
         let cy = (top + (row - scroll) * ch + (ch - ph) / 2).clamp(0, (cfg.h - ph).max(0));
         out.push((cx, cy, pw, ph));
     }

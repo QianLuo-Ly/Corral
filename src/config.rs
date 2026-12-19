@@ -33,7 +33,7 @@ pub fn set_edge_tops(tops: Vec<i32>) {
 /// 纯判定：y 是否距 `tops` 中任一顶边不超过 EDGE_SNAP（tops 为空时按单屏顶边 0）
 pub fn near_edge_top(y: i32, tops: &[i32]) -> bool {
     if tops.is_empty() {
-        return (y - 0).abs() <= EDGE_SNAP;
+        return y.abs() <= EDGE_SNAP;
     }
     tops.iter().any(|&t| (y - t).abs() <= EDGE_SNAP)
 }
@@ -231,6 +231,8 @@ pub struct Settings {
     pub mica: bool,
     /// Peek 浮空：图标隐藏后靠近/悬停浮出预览
     pub peek_enabled: bool,
+    /// 隐藏桌面快捷方式左下角的箭头（Corral 运行期间生效，退出 / 关闭即还原）
+    pub hide_shortcut_arrows: bool,
 }
 
 impl Default for Settings {
@@ -250,6 +252,7 @@ impl Default for Settings {
             chameleon: false,
             mica: false,
             peek_enabled: false,
+            hide_shortcut_arrows: true,
         }
     }
 }
@@ -546,10 +549,7 @@ impl Config {
             if p.name.chars().count() > 64 {
                 p.name = p.name.chars().take(64).collect();
             }
-            if p.id == 0 || p.id > 100_000 || !used_pages.insert(p.id) {
-                return false;
-            }
-            true
+            !(p.id == 0 || p.id > 100_000 || !used_pages.insert(p.id))
         });
         let mut custom_pages = used_pages.clone();
         let mut missing_pages: Vec<u32> = Vec::new();

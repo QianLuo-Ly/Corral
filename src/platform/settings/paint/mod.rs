@@ -220,7 +220,8 @@ pub(super) fn resolve_theme() -> Theme {
 
 fn font(px: i32, bold: bool) -> HFONT {
     use std::sync::Mutex;
-    static CACHE: OnceLock<Mutex<Vec<((i32, bool), isize)>>> = OnceLock::new();
+    type FontCache = Vec<((i32, bool), isize)>;
+    static CACHE: OnceLock<Mutex<FontCache>> = OnceLock::new();
     let m = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let mut g = match m.lock() {
         Ok(g) => g,
@@ -407,6 +408,7 @@ fn slider(st: &mut SettingsState, hdc: HDC, x: i32, y: i32, w: i32, t: f32, act:
     track
 }
 
+#[allow(clippy::too_many_arguments)]
 fn button(
     st: &mut SettingsState,
     hdc: HDC,
@@ -451,6 +453,7 @@ fn button(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chip(
     st: &mut SettingsState,
     hdc: HDC,
@@ -516,16 +519,14 @@ pub(super) fn paint_settings(st: &mut SettingsState, hdc: HDC, cw: i32, ch: i32)
     let th = st.theme;
     // 清理可能已失效的选中项
     if let Ok(a) = app::app().try_borrow() {
-        if let Some(id) = st.personal_target {
-            if a.fence(id).is_none() {
+        if let Some(id) = st.personal_target
+            && a.fence(id).is_none() {
                 st.personal_target = None;
             }
-        }
-        if let Some(id) = st.rule_fence {
-            if a.fence(id).is_none() {
+        if let Some(id) = st.rule_fence
+            && a.fence(id).is_none() {
                 st.rule_fence = None;
             }
-        }
         if st.rule_fence.is_none() {
             st.rule_fence = a.cfg.fences.first().map(|f| f.id);
         }

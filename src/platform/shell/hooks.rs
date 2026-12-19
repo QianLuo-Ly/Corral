@@ -21,11 +21,10 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
         }
     }
     // 新一轮左键按下：先清掉上一轮可能残留的图标按下态（例如上一次松手时钩子恰好被系统摘掉）
-    if msg == WM_LBUTTONDOWN {
-        if let Ok(mut d) = DRAG_ICON.lock() {
+    if msg == WM_LBUTTONDOWN
+        && let Ok(mut d) = DRAG_ICON.lock() {
             *d = None;
         }
-    }
     // 已经由我们发起的交互（围栏拖动 / 右键拖框 / 菜单等待）必须继续接管到结束，
     // 否则鼠标划过别的窗口时拖动会断掉、状态会残留。
     let busy = {
@@ -152,11 +151,10 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                         == Some(sid);
                     // 同一围栏上重新按下：begin_drag 会直接覆盖旧状态，不用提交
                     if !same {
-                        if let Some(c) = app::try_app() {
-                            if let Ok(mut a) = c.try_borrow_mut() {
+                        if let Some(c) = app::try_app()
+                            && let Ok(mut a) = c.try_borrow_mut() {
                                 a.drag = None;
                             }
-                        }
                         post_to_fence(sid, WM_APP_FINISH_DRAG);
                     }
                 }
@@ -457,11 +455,10 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                 if let Ok(mut d) = DRAG_ICON.lock() {
                     *d = None;
                 }
-                if let Some(id) = finished {
-                    if id != clicked {
+                if let Some(id) = finished
+                    && id != clicked {
                         post_to_fence(id, WM_APP_FINISH_DRAG);
                     }
-                }
                 // 不在钩子里同步建命名窗口，投递给围栏窗口消息循环处理
                 post_to_fence(clicked, WM_APP_RENAME_FENCE);
                 return true;

@@ -54,14 +54,9 @@ pub fn render_fence(cfg: &FenceConfig, settings: &Settings) -> Frame {
     render_fence_ex_with(cfg, true, None, false, &plates)
 }
 
-/// 只画面板主体（圆角 SDF + 标题栏底色 + 图标着色底板），不含标题文字与悬停控件。
-/// 悬停控件 / 改名逐字刷新时只重画几十行标题带内容，主体像素直接复用这份缓存。
-#[allow(dead_code)]
-pub fn render_fence_base(cfg: &FenceConfig, height_override: Option<i32>) -> Frame {
-    render_fence_base_ex(cfg, height_override, &[])
-}
-
-/// 同 `render_fence_base`，额外叠加图标着色 / Chameleon 底板（围栏局部坐标，低透明度圆角板，
+/// 画面板主体（圆角 SDF + 标题栏底色），不含标题文字与悬停控件；悬停控件 / 改名逐字刷新时
+/// 只重画几十行标题带内容，主体像素直接复用这份缓存。
+/// 额外叠加图标着色 / Chameleon 底板（围栏局部坐标，低透明度圆角板，
 /// 真实图标仍由 Explorer ListView 画在面板之上）。底板只画在图标内容区，不侵入标题带。
 pub fn render_fence_base_ex(cfg: &FenceConfig, height_override: Option<i32>, plates: &[TintPlate]) -> Frame {
     let disp_h = height_override.unwrap_or_else(|| cfg.display_h()).max(TITLE_H);
@@ -342,17 +337,7 @@ pub fn draw_fence_decor_with_tabs(
 /// ListView（SysListView32）的**真实项**，由 DefView 画在面板之上。卷帘靠裁剪
 /// ListView 的绘制区域（rcIconClipped）隐藏图标，面板绝不自绘图标、也不搬动
 /// 图标位置 —— 因此图标与面板动画天然同帧，不受 Explorer 跨进程补间影响。
-#[allow(dead_code)]
-pub fn render_fence_ex(
-    cfg: &FenceConfig,
-    show_title: bool,
-    height_override: Option<i32>,
-    show_controls: bool,
-) -> Frame {
-    render_fence_ex_with(cfg, show_title, height_override, show_controls, &[])
-}
-
-/// 同 `render_fence_ex`，额外把图标着色 / Chameleon 底板画进面板主体
+/// 额外把图标着色 / Chameleon 底板画进面板主体
 pub fn render_fence_ex_with(
     cfg: &FenceConfig,
     show_title: bool,

@@ -16,7 +16,12 @@ use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::{Interface, PCWSTR};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 卸载信息里显示的版本：package.ps1 把根 Cargo.toml 的版本经 CORRAL_VERSION 传进来，
+/// 单独构建安装器时退回安装器自己的版本
+pub const VERSION: &str = match option_env!("CORRAL_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 pub const APP_NAME: &str = "Corral";
 pub const DISPLAY_NAME: &str = "Corral 围栏";
 

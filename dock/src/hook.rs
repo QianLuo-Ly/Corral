@@ -42,6 +42,19 @@ pub(crate) unsafe extern "system" fn defview_subclass(
         if msg != WM_NOTIFY {
             return ret;
         }
+        // 桌面列表是虚拟列表：图标 / 状态都是 ListView 通过 LVN_GETDISPINFO 向这里要的。
+        // Shell 已经在 DefSubclassProc 里填完数据，趁返回 ListView 之前把快捷方式箭头的
+        // overlay 位清掉（见 arrows.rs）；不触发休眠/激活判断，未启用或心跳过期直接放行
+        {
+            let hdr = &*(lparam.0 as *const windows::Win32::UI::Controls::NMHDR);
+            if hdr.code == LVN_GETDISPINFOW_CODE {
+                let lv_raw = LV.load(Ordering::Acquire);
+                if lv_raw != 0 && hdr.hwndFrom.0 as isize == lv_raw {
+                    filter_dispinfo(lparam);
+                }
+                return ret;
+            }
+        }
         if !shared_fresh() {
             go_dormant();
             return ret;
@@ -52,7 +65,7 @@ pub(crate) unsafe extern "system" fn defview_subclass(
             return ret;
         }
         let cd = &mut *(lparam.0 as *mut NMLVCUSTOMDRAW);
-        if cd.nmcd.hdr.hwndFrom.0 as isize != lv_raw || cd.nmcd.hdr.code as u32 != NM_CUSTOMDRAW {
+        if cd.nmcd.hdr.hwndFrom.0 as isize != lv_raw || cd.nmcd.hdr.code != NM_CUSTOMDRAW {
             return ret;
         }
         let lv = HWND(lv_raw as *mut c_void);
@@ -64,7 +77,7 @@ pub(crate) unsafe extern "system" fn defview_subclass(
             // 改为让 Explorer 走默认绘制（图标照常画），只在 POSTPAINT 把面板盖回
             // 「归属图标以外的可见区」。
             let special =
-                windows::Win32::Graphics::Gdi::WindowFromDC(cd.nmcd.hdc).0 as usize == lv.0 as usize;
+                std::ptr::eq(windows::Win32::Graphics::Gdi::WindowFromDC(cd.nmcd.hdc).0, lv.0);
             SPECIAL_WINDOW_DC_FRAME.store(special, Ordering::Release);
             if special {
                 let snap = load_snap(lv);
@@ -252,14 +265,13 @@ pub(crate) unsafe extern "system" fn defview_subclass(
             // 这一项马上会被重画（无论是否钉住）：先撤掉它的旧定格像素，避免拖拽期间
             // 某一帧该图标被裁掉（完全藏进折叠条 / 面板下）后，旧像素还被 WM_PAINT 补回屏幕上。
             // 若钉住且可见，下面的 FRAME_TARGETS 会在 POSTPAINT 用这一帧的新像素重新登记。
-            if GHOST_ANY.load(Ordering::Relaxed) {
-                if let Ok(mut gs) = GHOSTS.lock() {
+            if GHOST_ANY.load(Ordering::Relaxed)
+                && let Ok(mut gs) = GHOSTS.lock() {
                     gs.retain(|g| g.spec != spec);
                     if gs.is_empty() {
                         GHOST_ANY.store(false, Ordering::Relaxed);
                     }
                 }
-            }
             // 拖动 / 缩放围栏期间：把这一项画在「钉住的目标位置」上（对标 Fences 关闭图标移动补间）
             let (mut dx, mut dy) = (0i32, 0i32);
             let mut pinned = false;
@@ -280,11 +292,10 @@ pub(crate) unsafe extern "system" fn defview_subclass(
             }
             // 只给「真正被钉子移动的归属图标」截取定格像素：非归属图标（尤其被面板盖住整项跳过、
             // 根本没画进 DC 的项）抓到的只会是空白黑像素，松手后浮窗会显示成黑块。
-            if pinned && (dx != 0 || dy != 0) && !snap.fully_hidden(&shift_rect(item, dx, dy)) {
-                if let Ok(mut ft) = FRAME_TARGETS.lock() {
+            if pinned && (dx != 0 || dy != 0) && !snap.fully_hidden(&shift_rect(item, dx, dy))
+                && let Ok(mut ft) = FRAME_TARGETS.lock() {
                     ft.push((spec, shift_rect(item, dx, dy)));
                 }
-            }
             if snap.is_kept(spec) && snap.fully_hidden(&shift_rect(item, dx, dy)) {
                 // 归属图标整块落在围栏的隐藏区里（折叠态 / 卷帘未盖到的部分）：整项跳过。
                 // 非归属的普通桌面图标不受隐藏区约束 —— 折叠态围栏只有一条标题栏，
@@ -442,8 +453,7 @@ pub(crate) unsafe fn point_hidden(x: i32, y: i32) -> bool {
         }
         // 只有落在某块面板实际可见区域里才可能被遮挡（折叠态面板只有标题条）
         let mut in_panel = false;
-        for i in 0..snap.cover_count {
-            let c = snap.cover[i];
+        for c in &snap.cover[..snap.cover_count] {
             if cpt.x >= c[0] && cpt.x < c[0] + c[2] && cpt.y >= c[1] && cpt.y < c[1] + c[3] {
                 in_panel = true;
                 break;
@@ -560,7 +570,7 @@ pub(crate) unsafe extern "system" fn listview_subclass(
                 return LRESULT(-1); // HTTRANSPARENT
             }
         } else if msg == LVM_HITTEST && lparam.0 != 0 && ret.0 >= 0 {
-            let info = &mut *(lparam.0 as *mut LVHITTESTINFO);
+            let info = &mut *(lparam.0 as *mut LvHitTestInfo);
             let mut pt = info.pt;
             let _ = ClientToScreen(hwnd, &mut pt);
             if point_hidden(pt.x, pt.y) {
@@ -572,10 +582,10 @@ pub(crate) unsafe extern "system" fn listview_subclass(
     }
 }
 
-/// LVHITTESTINFO（Win64 布局），只用于改写命中结果
+/// LvHitTestInfo（Win64 布局），只用于改写命中结果
 #[allow(non_snake_case)]
 #[repr(C)]
-pub(crate) struct LVHITTESTINFO {
+pub(crate) struct LvHitTestInfo {
     pub(crate) pt: POINT,
     pub(crate) flags: u32,
     pub(crate) iItem: i32,
