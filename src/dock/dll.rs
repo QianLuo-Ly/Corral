@@ -242,7 +242,7 @@ pub fn init() {
     }
 }
 
-/// 把 DLL 注入 explorer.exe（与 Fences 的 DesktopDock64.dll 同一手法：远程 LoadLibraryW）
+/// 把 DLL 注入 explorer.exe（远程 LoadLibraryW）
 pub(super) unsafe fn inject(pid: u32) -> Result<()> {
     unsafe {
         let path = dll_path()?;

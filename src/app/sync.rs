@@ -76,10 +76,10 @@ impl App {
     /// drop 只在用户把桌面图标拖放结束时传入：(按下时锁定的图标名, 松手屏幕坐标)。
     /// 1500ms 轮询传 None，只允许重排，不允许修改归属。
     ///
-    /// 对标 Fences：图标始终是 Explorer 的**真实项**，归属围栏的图标被摆到围栏展开态的
+    /// 图标始终是 Explorer 的**真实项**，归属围栏的图标被摆到围栏展开态的
     /// 真实桌面坐标上且固定不动。卷帘靠裁剪 SysListView32 的绘制区域隐藏图标，绝不把图标
     /// 搬到屏幕外、也绝不由面板自绘 —— 这样图标与面板动画天然同帧，不受 Explorer 补间影响。
-    /// 归属判定沿用 Fences 的 `HitTestedItem → ptDrop`：被拖图标在按下那一刻就已锁定。
+    /// 归属判定：被拖图标在按下那一刻就已锁定。
     pub fn sync_icons(
         &mut self,
         initial: bool,
@@ -151,7 +151,7 @@ impl App {
         }
 
         // 启动时不做自动分组；运行中只在「用户松手」时处理被拖的那一颗图标。
-        // 对标 Fences：按下时已通过 LVM_HITTEST 锁定图标名，这里直接用 ptDrop 判定归属，
+        // 按下时已通过 LVM_HITTEST 锁定图标名，这里直接用 ptDrop 判定归属，
         // 完全不依赖 Explorer 是否已把图标写到最终坐标（它常延迟写入，反推会漏判）。
         if !initial {
             // 一次拖放可能带着整组选中图标（多选拖动），逐个按同一个松手点判定归属。
@@ -243,7 +243,7 @@ impl App {
                     }
                 }
             }
-            // Fences `rcIconArea`：图标就是真实桌面项，坐标 = 围栏展开态格子（含溢出滚动偏移：
+            // 图标就是真实桌面项，坐标 = 围栏展开态格子（含溢出滚动偏移：
             // 可见行映射到滚动后的行、滚出可见区的行停在围栏左上角停放点），滚动/拖动时随之更新。
             let cells = self.icon_cell_positions(&f);
             for (name, (hx, hy)) in f.icons.iter().zip(cells) {
@@ -382,7 +382,7 @@ impl App {
         count != self.known.len() || self.poll_ticks.is_multiple_of(4) || self.owned_sync_needed()
     }
 
-    /// 拖动 / 缩放围栏时，让该围栏里的真实桌面图标跟着面板同步走（Fences 行为）。
+    /// 拖动 / 缩放围栏时，让该围栏里的真实桌面图标跟着面板同步走。
     ///
     /// 绘制钩子可用时（正常情况）**不搬真实图标**：跨进程 `SelectAndPositionItems` 会让 Explorer
     /// 给图标做一段自己的移动补间，图标总是慢面板半拍。这里改为把「画在哪个位置」钉给

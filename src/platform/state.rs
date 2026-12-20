@@ -34,7 +34,7 @@ pub(crate) const CMD_LOCK: usize = 15;
 pub(crate) const CMD_SETTINGS: usize = 16;
 pub(crate) const CMD_CREATE_HERE: usize = 20;
 pub(crate) const CMD_CANCEL_CREATE: usize = 21;
-/// 围栏右键菜单（Fences 7 结构）新增命令
+/// 围栏右键菜单新增命令
 pub(crate) const CMD_VIEW_ROLLUP: usize = 22;
 pub(crate) const CMD_EXCLUDE_QUICK_HIDE: usize = 23;
 pub(crate) const CMD_COPY_COLOR: usize = 24;
@@ -117,9 +117,9 @@ pub(crate) static DRAG_DIRTY: AtomicBool = AtomicBool::new(false);
 pub(crate) static PENDING_MENU: AtomicU32 = AtomicU32::new(0);
 /// 右键按下在桌面空白处，抬起时弹桌面菜单
 pub(crate) static PENDING_DESKTOP: AtomicBool = AtomicBool::new(false);
-/// 当前鼠标悬停在哪个围栏的标题栏上（0 = 无）；用于 Fences 风格悬停控件与 F2 重命名
+/// 当前鼠标悬停在哪个围栏的标题栏上（0 = 无）；用于悬停控件与 F2 重命名
 pub(crate) static HOVER_TITLE: AtomicU32 = AtomicU32::new(0);
-/// Fences「Lock Fences」：锁定时禁止创建/移动/缩放/重命名，桌面菜单仍可解锁
+/// 锁定围栏：锁定时禁止创建/移动/缩放/重命名，仍可解锁
 pub(crate) static LOCKED: AtomicBool = AtomicBool::new(false);
 /// 标题重命名 / 规则编辑输入框的子类化状态
 pub(crate) static RENAME_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
@@ -154,9 +154,9 @@ pub(crate) struct ClickState {
 }
 pub(crate) static LAST_CLICK: Mutex<ClickState> = Mutex::new(ClickState { t: 0, x: 0, y: 0 });
 
-// ---- 真实桌面图标拖放归属（Fences `HitTestedItem → ptDrop`） ----
+// ---- 真实桌面图标拖放归属（HitTestedItem → ptDrop） ----
 
-/// 对标 Fences `HitTestedItem`：左键按下时记下按下点与当时命中的图标名（取自内存快照）。
+/// 左键按下时记下按下点与当时命中的图标名（取自内存快照）。
 /// 图标本身的选中 / 双击打开 / 拖出 / 跨栏转移全部是 Explorer 原生行为，本程序不接管。
 /// 钩子里绝不做跨进程 SendMessage —— 耗时超过系统阈值会被静默摘钩，这是拖放不稳定的元凶之一。
 #[derive(Clone)]

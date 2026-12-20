@@ -324,7 +324,7 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
         let a = app::app().borrow();
         a.rollup_anims.get(&id).map(|anim| anim.current_h())
     };
-    // Fences：鼠标悬停标题栏才显示菜单/关闭控件
+    // 鼠标悬停标题栏才显示菜单/关闭控件
     let show_controls = HOVER_TITLE.load(Ordering::Relaxed) == id && !typing_title;
     // 面板只画底色 + 标题栏；图标是 Explorer 桌面 ListView 的真实项，由 DefView 画在面板之上。
     // 有效底色 = custom_color / 预设色 经色相、饱和度、亮度调整后的 RGB（缓存键也必须用它）。

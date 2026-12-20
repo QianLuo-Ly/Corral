@@ -6,8 +6,8 @@
 //! 部分图标"消失"，刷新/重启后又被还原或错乱）。官方支持的路径是
 //! IFolderView::GetItemPosition / IFolderView::SelectAndPositionItems（Raymond Chen 示例同款）。
 //!
-//! 注意：Stardock Fences 通过向 explorer.exe 注入 DLL（DesktopDock64.dll / Detour64.dll）
-//! 在 explorer 内部接管图标位置，会把这里写入的坐标在 200ms 内改回去。检测见 main.rs。
+//! 注意：部分同类桌面分区软件会向 explorer.exe 注入 DLL，在 explorer 内部接管图标位置，
+//! 会把这里写入的坐标在 200ms 内改回去。检测见 main.rs。
 
 use anyhow::{Result, anyhow};
 use std::ffi::c_void;
@@ -425,7 +425,7 @@ impl Desktop {
         }
     }
 
-    /// 当前桌面中被选中的图标名（Fences 的 `IconsSelected`）。
+    /// 当前桌面中被选中的图标名（用于多选拖动整组处理）。
     /// 拖动多选图标 / 某个已选图标时，Explorer 拖动的是整组选中项，归属要一起处理。
     pub fn selected_icon_names(&self) -> Vec<String> {
         let Some(count) = send_timeout(self.lv, LVM_GETSELECTEDCOUNT, WPARAM(0), LPARAM(0)) else {
@@ -697,7 +697,7 @@ impl Desktop {
         }
     }
 
-    /// Fences 式 `HitTestedItem`：按下时就锁定被拖的是哪颗桌面图标。
+    /// 按下时就锁定被拖的是哪颗桌面图标。
     /// 松手归属按这个名字处理，不再靠「松手点反推图标坐标」——Explorer 常在松手后
     /// 才把图标写到最终位置，反推会漏判，表现为「放进去又不见了」。
     pub fn icon_name_at(&self, sx: i32, sy: i32) -> Option<String> {
@@ -736,7 +736,7 @@ impl Desktop {
         );
     }
 
-    /// 对标 Fences 的 `rcIconClipped` / DrawHooks：卷帘只裁剪桌面 ListView 的绘制区域，
+    /// 卷帘只裁剪桌面 ListView 的绘制区域，
     /// **图标位置完全不动**。被挖掉的区域不再绘制图标、鼠标也穿透到下面的围栏面板，
     /// 于是图标的出现/消失与面板动画每一帧严格同步，不受 Explorer 图标移动补间影响。
     ///

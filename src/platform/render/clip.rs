@@ -30,7 +30,7 @@ pub(crate) fn reset_caches() {
 
 /// 按每个贴顶围栏当前「逻辑状态」算出「该挖掉哪块桌面 ListView 绘制区域」，提交给 SysListView32。
 ///
-/// 对标 Fences 的 DrawHooks / `rcIconClipped`：图标位置完全不动，卷起时把图标所在行整块裁掉，
+/// 绘制钩子裁剪：图标位置完全不动，卷起时把图标所在行整块裁掉，
 /// 展开时解除裁剪，图标由 Explorer 正常绘制。
 ///
 /// 为什么只在状态切换那一刻改一次 region，而不是跟着动画高度逐帧改：
@@ -44,7 +44,7 @@ pub(crate) fn reset_caches() {
 /// - 折叠动画中按「已折叠」处理（整块裁剪）→ 立刻把裁掉图标的请求发给 Explorer；
 /// - 没有归属图标的围栏不参与裁剪；没有围栏需要裁剪时清除 region。
 pub(crate) unsafe fn update_icon_clipping() {
-    // 逐帧视觉裁剪交给 explorer 里的绘制钩子（对标 Fences DrawHooks / rcIconClipped）：
+    // 逐帧视觉裁剪交给 explorer 里的绘制钩子：
     // 面板当前盖到哪里、标题条在哪里，图标就只画到那之外露出的部分。
     // 必须放在最前面：下面的 region 逻辑只在「折叠/展开状态切换」时才变化，未变化会提前返回。
     push_visual_clip();

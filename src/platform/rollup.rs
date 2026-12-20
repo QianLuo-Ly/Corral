@@ -44,7 +44,7 @@ pub(crate) unsafe fn set_edge_cursor(edges: u8) -> HCURSOR {
     }
 }
 
-/// 标题栏空白区悬停 / 拖动中的移动光标（Fences 式十字箭头）
+/// 标题栏空白区悬停 / 拖动中的移动光标（十字箭头）
 pub(crate) unsafe fn set_move_cursor() -> HCURSOR {
     unsafe {
         static C_ALL: AtomicIsize = AtomicIsize::new(0);
@@ -56,7 +56,7 @@ pub(crate) unsafe fn set_move_cursor() -> HCURSOR {
     }
 }
 
-/// 贴顶围栏的 Fences 新版交互：鼠标移到围栏标题/区域上展开，移开就卷起。
+/// 贴顶围栏的悬停交互：鼠标移到围栏标题/区域上展开，移开就卷起。
 /// `drag` = 正在按住左键拖动图标：此时折叠卷折条带一层缓冲带，指针靠近条就展开，
 /// 方便把图标拖进格子；松手后调用方传 false，按正常悬停判定保持/收起，不会卡死展开。
 /// 只在状态真的变化时重排图标 + 重绘，避免每帧刷新。

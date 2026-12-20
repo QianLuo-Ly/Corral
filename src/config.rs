@@ -7,12 +7,12 @@ use std::sync::Mutex;
 /// 标题栏高度（围栏内容区坐标，不含阴影留白）
 pub const TITLE_H: i32 = 36;
 /// 阴影留白：分层窗口四边比围栏本体大出来的像素数
-/// 窗口相对配置矩形的留白。Fences 7 默认样式无投影/描边，留白必须为 0，
+/// 窗口相对配置矩形的留白。默认样式无投影/描边，留白必须为 0，
 /// 否则挂载窗口会把 20px 的「模糊壁纸」画在面板外，形成一圈灰框。
 pub const SHADOW_PAD: i32 = 0;
 pub const MIN_W: i32 = 200;
 pub const MIN_H: i32 = 140;
-/// 围栏上边缘距屏幕顶端不超过这个值，视为贴顶（Fences 贴边自动卷起）
+/// 围栏上边缘距屏幕顶端不超过这个值，视为贴顶（贴边自动卷起）
 pub const EDGE_SNAP: i32 = 8;
 
 /// 各显示器顶边 y 坐标集合（主屏通常为 0，副屏可能为负或正）。
@@ -45,8 +45,7 @@ pub fn is_edge_top_y(y: i32) -> bool {
         Err(_) => near_edge_top(y, &[]),
     }
 }
-/// 围栏圆角半径。Fences 官方默认样式是轻微圆角（注册表约 4px），
-/// 之前按用户要求临时置 0，现恢复 Fences 观感：小半径、不做大圆角胶囊。
+/// 围栏圆角半径。默认样式是轻微圆角（约 4px），不做大圆角胶囊。
 pub const RADIUS: f32 = 4.0;
 /// 标题栏悬停时左右控件（菜单 / 关闭）的点击宽度
 pub const TITLE_CTRL_W: i32 = 28;
@@ -54,7 +53,7 @@ pub const TITLE_CTRL_W: i32 = 28;
 /// 默认的更新来源：本项目 GitHub 仓库（检查最新 Release 并下载安装包）
 pub const DEFAULT_UPDATE_URL: &str = "https://github.com/QianLuo-Ly/Corral";
 
-/// 背景色预设：名称 + RGB。数值偏深、偏灰，叠在模糊壁纸上才是 Fences 那种低饱和深色面板
+/// 背景色预设：名称 + RGB。数值偏深、偏灰，叠在模糊壁纸上呈现低饱和深色面板
 pub const PALETTE: &[(&str, [u8; 3])] = &[
     ("石墨", [16, 29, 40]),
     ("靛蓝", [20, 38, 74]),
@@ -138,7 +137,7 @@ impl TitlebarPos {
     }
 }
 
-/// 围栏排序方式（对标 Fences「排序方式」子菜单）
+/// 围栏排序方式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SortMode {
@@ -227,7 +226,7 @@ pub struct Settings {
     pub icon_tinting: bool,
     /// Chameleon：图标按壁纸/围栏色融色
     pub chameleon: bool,
-    /// Mica 云母材质背景（对标 Windows 11 Mica 质感）
+    /// Mica 云母材质背景（Windows 11 云母质感）
     pub mica: bool,
     /// Peek 浮空：图标隐藏后靠近/悬停浮出预览
     pub peek_enabled: bool,
@@ -358,7 +357,7 @@ impl FenceConfig {
         if self.collapsed { TITLE_H } else { self.h }
     }
 
-    /// 是否吸附在任一显示器顶部（Fences 贴顶后标题栏自动移到面板底部）
+    /// 是否吸附在任一显示器顶部（贴顶后标题栏自动移到面板底部）
     pub fn is_edge_top(&self) -> bool {
         is_edge_top_y(self.y)
     }
@@ -479,7 +478,7 @@ impl Config {
                 Config::default()
             }
         };
-        // v3 → v4：退出时不再自动还原桌面图标位置（Fences 行为），
+        // v3 → v4：退出时不再自动还原桌面图标位置，
         // 老配置里留下的 true 会在下次保存时永久改掉；用户仍可用菜单手动还原。
         if cfg.version < 4 {
             cfg.restore_on_exit = false;

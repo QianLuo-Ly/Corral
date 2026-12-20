@@ -47,7 +47,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
         },
         Err(_) => (false, false),
     };
-    // 贴顶围栏悬停展开 / 移开折叠（Fences 新版 edge roll-up）
+    // 贴顶围栏悬停展开 / 移开折叠（edge roll-up）
     // 与“是否桌面上下文”无关：鼠标划到别的软件上时也要把贴顶围栏卷起来。
     // 拖拽图标期间（drag_icon）即使钩子处于图标按下态 / busy 也要让卷折条悬停展开生效：
     // 指针停在折叠卷折条（含缓冲带）上就展开，拖走或松手后按正常悬停判定收起。
@@ -57,7 +57,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
     // 非交互态统一算一次「光标是否在桌面上下文」：既用于下面的悬停控件判定，
     // 也用于外围窗口放行，避免低层回调里重复 WindowFromPoint/GetAncestor
     let over_desktop = !busy && !icon_press && unsafe { over_desktop_context(pt) };
-    // Fences 标题栏悬停控件：进入标题栏才显示菜单/X，离开或开始交互立即隐藏。
+    // 标题栏悬停控件：进入标题栏才显示菜单/X，离开或开始交互立即隐藏。
     // 光标被别的程序窗口盖住时不能判定悬停（否则背景里的围栏会跟着鼠标乱刷面板）。
     let mut hover_hit: Option<(u32, HitKind)> = None;
     {
@@ -193,7 +193,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                 if let Ok(mut d) = DRAG_ICON.lock() {
                     *d = None;
                 }
-                // Fences 标题栏悬停控件：左端菜单、右端关闭（仅悬停显示时可点）
+                // 标题栏悬停控件：左端菜单、右端关闭（仅悬停显示时可点）
                 if matches!(zone, HitKind::Title | HitKind::TitleText)
                     && HOVER_TITLE.load(Ordering::Relaxed) == id
                 {
@@ -219,7 +219,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                 return true;
             }
             // 图标交互全部回归 Explorer 原生（图标是 SysListView32 的真实项）。
-            // 这里只按 Fences `HitTestedItem` 记下按下点 + 内存快照里命中的图标名；
+            // 这里只按 HitTestedItem 记下按下点 + 内存快照里命中的图标名；
             // 真正的归属判定在松手后由主线程完成（见 resolve_desktop_drop）。
             let hint = match app::app().try_borrow() {
                 Ok(a) => a.icon_cached_at(pt.0, pt.1).map(str::to_string),
@@ -367,7 +367,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                                 let locked = a.fence(id).map(|f| f.locked).unwrap_or(true);
                                 (if locked { None } else { Some(e) }, false)
                             }
-                            // 标题栏空白区：Fences 式移动光标（十字箭头）；
+                            // 标题栏空白区：移动光标（十字箭头）；
                             // 悬停时出现的 ≡ / × 控件区保持普通箭头，免得像拖拽热区；
                             // 锁定围栏不显示移动光标
                             Some((id, HitKind::Title)) => {
@@ -640,7 +640,7 @@ pub(crate) unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lp
             let msg = wparam.0 as u32;
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                 let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-                // Fences 官方 F2 重命名：只对桌面里悬停标题的围栏生效，不干扰其他软件
+                // F2 重命名：只对桌面里悬停标题的围栏生效，不干扰其他软件
                 if kb.vkCode == VK_F2.0 as u32 {
                     let id = HOVER_TITLE.load(Ordering::Relaxed);
                     if id != 0 {

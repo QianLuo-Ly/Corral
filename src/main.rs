@@ -305,7 +305,7 @@ fn run_main() -> Result<()> {
             windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
         );
     }
-    warn_if_fences_running();
+    warn_if_conflict_app_running();
 
     // 还原桌面图标模式：按快照写回位置后退出
     if args.restore {
@@ -430,17 +430,18 @@ fn another_instance_running() -> bool {
     }
 }
 
-/// 检测 Stardock Fences 是否在接管桌面图标：两者都会接管图标位置，同时运行必然互相打架。
+/// 检测是否有其他桌面分区软件正在接管桌面图标：两者都会接管图标位置，同时运行必然互相打架。
 ///
-/// Fences 5 不是靠独立进程干活的：它把 DesktopDock64.dll / Detour64.dll 注入 explorer.exe，
-/// 在 explorer 进程内部管理图标位置（还会拦截其它程序的写入并立刻改回去）。
-/// 所以只查 Fences.exe 进程不够，必须同时检查 explorer.exe 已加载的模块。
-fn warn_if_fences_running() -> bool {
+/// 这类软件不靠独立进程干活：它把 DLL 注入 explorer.exe，在 explorer 进程内部管理图标位置
+/// （还会拦截其它程序的写入并立刻改回去）。所以只查同名进程不够，必须同时检查
+/// explorer.exe 已加载的模块。
+fn warn_if_conflict_app_running() -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W,
         Process32FirstW, Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
     };
+    // 仅用于兼容性检测的第三方软件进程 / 模块 / 注册表标识（发现冲突时提示用户退出即可）
     let mut fg_process = false;
     let mut injected = false;
     unsafe {
@@ -495,22 +496,22 @@ fn warn_if_fences_running() -> bool {
             }
         }
     }
-    // Fences 关闭状态（`Fences.exe /disable` 会在 HKCU\Software\Stardock\Fences 写 Disabled=1）：
+    // 已被用户禁用时（其注册表开关写 Disabled=1）：
     // 这时它的 DLL 仍可能作为 shell 扩展留在 explorer 里，但不再接管桌面，不算冲突。
-    if fences_disabled() {
+    if conflict_app_disabled() {
         return false;
     }
     if injected || fg_process {
         log_warn!(
-            "检测到 Stardock Fences 正在接管桌面（{}）。Fences 会把 Corral 排好的图标位置立刻改回去，两者不能同时生效。请先关闭 Fences（可运行 `Fences.exe /disable`，或在 Fences 设置里关闭/退出）再使用 Corral。",
-            if injected { "已注入 explorer.exe" } else { "Fences.exe 进程在运行" }
+            "检测到其他桌面分区软件正在接管桌面图标（{}）。两者不能同时生效，请先关闭或禁用该软件再使用 Corral。",
+            if injected { "已注入 explorer.exe" } else { "桌面分区软件进程在运行" }
         );
     }
     injected || fg_process
 }
 
-/// Fences 是否处于关闭状态：HKCU\Software\Stardock\Fences 的 Disabled 值 == 1
-fn fences_disabled() -> bool {
+/// 检查冲突软件是否处于停用状态（其注册表 Disabled 值 == 1）
+fn conflict_app_disabled() -> bool {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::w;
     unsafe {

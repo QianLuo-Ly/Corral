@@ -5,7 +5,7 @@ pub const SELECT_PAD: i32 = 3;
 
 /// 底部提示条窗口在胶囊四周留出的透明边（给描边/抗锯齿用）
 const BANNER_PAD: i32 = 2;
-/// 底部提示条主文案：对标 Fences 7 框选散图标时的底部提示
+/// 底部提示条主文案：框选桌面散图标时的底部提示
 const BANNER_TITLE: &str = "从这些图标创建桌面分区";
 /// 底部提示条距所在显示器工作区底边的留白（避开任务栏）
 const BANNER_BOTTOM_MARGIN: i32 = 56;

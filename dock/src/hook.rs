@@ -281,7 +281,7 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                         GHOST_ANY.store(false, Ordering::Relaxed);
                     }
                 }
-            // 拖动 / 缩放围栏期间：把这一项画在「钉住的目标位置」上（对标 Fences 关闭图标移动补间）
+            // 拖动 / 缩放围栏期间：把这一项画在「钉住的目标位置」上（关闭图标移动补间）
             let (mut dx, mut dy) = (0i32, 0i32);
             let mut pinned = false;
             if let Some((tx, ty)) = snap.pin_target(spec) {
@@ -343,7 +343,7 @@ pub(crate) unsafe extern "system" fn defview_subclass(
             let pinned_shift = dx != 0 || dy != 0;
             // 归属图标的长文件名标签：Explorer 按全文换很多行（5 行以上），超出 91px 格子高度
             // 直接盖住下一行图标（标签矩形随文字变高，LVM_GETITEMRECT 的整项矩形也跟着超出）。
-            // 把该项绘制裁剪到自己的格子里，标签只保留能完整放下的行数（对标 Fences 逐项裁剪
+            // 把该项绘制裁剪到自己的格子里，标签只保留能完整放下的行数（逐项裁剪
             // rcIconClipped），避免长名字压住邻居。
             let mut cell_clip: Option<RECT> = None;
             if let Some((cw, ch)) = snap.keep_cell(spec)
@@ -532,7 +532,7 @@ pub(crate) unsafe fn point_hidden(x: i32, y: i32) -> bool {
     }
 }
 
-/// 子类化桌面 SysListView32（对标 Fences 的 HitTestedItem）：
+/// 子类化桌面 SysListView32（HitTestedItem）：
 /// - `WM_NCHITTEST`：落在隐藏区域的点击对列表视图「透明」，让给下面的桌面/围栏；
 /// - `LVM_HITTEST`：Explorer 自己做命中测试（悬停提示、OLE 拖放落点等）时，
 ///   隐藏区域内的图标一律视为「没点到」，避免把文件拖到看不见的图标上。

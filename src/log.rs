@@ -17,7 +17,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Mutex, Once};
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use windows::Win32::Foundation::{HMODULE, SYSTEMTIME};
@@ -35,6 +37,7 @@ const FILE_PREFIX: &str = "corral-";
 const FILE_SUFFIX: &str = ".log";
 
 static INIT: Once = Once::new();
+#[cfg(not(test))]
 static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// panic hook 重入保护
 static IN_PANIC_HOOK: AtomicBool = AtomicBool::new(false);
@@ -85,25 +88,34 @@ macro_rules! log_info {
 
 /// 日志目录（默认 `%LOCALAPPDATA%\Corral\logs`，不存在会创建）
 pub fn log_dir() -> PathBuf {
-    log_dir_ref().to_path_buf()
+    log_dir_path()
 }
 
-fn log_dir_ref() -> &'static Path {
-    LOG_DIR.get_or_init(|| {
-        let dir = std::env::var_os("CORRAL_LOG_DIR")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| {
-                let base = std::env::var_os("LOCALAPPDATA")
-                    .map(PathBuf::from)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(std::env::temp_dir);
-                base.join("Corral").join("logs")
-            });
-        let _ = fs::create_dir_all(&dir);
-        dir
-    })
-    .as_path()
+fn resolve_log_dir() -> PathBuf {
+    let dir = std::env::var_os("CORRAL_LOG_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(std::env::temp_dir);
+            base.join("Corral").join("logs")
+        });
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn log_dir_path() -> PathBuf {
+    #[cfg(not(test))]
+    {
+        LOG_DIR.get_or_init(resolve_log_dir).clone()
+    }
+    // 测试并行且可能临时改 CORRAL_LOG_DIR：不把首次解析结果缓存成全局，避免用例互相踩
+    #[cfg(test)]
+    {
+        resolve_log_dir()
+    }
 }
 
 /// 当前这一天的日志文件路径
@@ -197,14 +209,14 @@ fn append_cached(dir: &Path, name: &str, text: &str) -> bool {
 
 /// 写一条带级别标签的记录到当天的日志文件（不碰 stderr）
 fn emit(tag: &str, msg: &str) {
-    let dir = log_dir_ref();
+    let dir = log_dir_path();
     let now = unsafe { GetLocalTime() };
     let name = file_name(&now);
     let line = format_line(&stamp_of(&now), tag, std::process::id(), msg);
-    if !append_cached(dir, &name, &line) {
+    if !append_cached(&dir, &name, &line) {
         // 目录被外部清掉了：重建一次再试
-        let _ = fs::create_dir_all(dir);
-        let _ = append_cached(dir, &name, &line);
+        let _ = fs::create_dir_all(&dir);
+        let _ = append_cached(&dir, &name, &line);
     }
 }
 

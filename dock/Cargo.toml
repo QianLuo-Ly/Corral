@@ -2,7 +2,7 @@
 name = "corral-dock"
 version = "0.2.0"
 edition = "2024"
-description = "Corral 注入 explorer.exe 的桌面图标绘制钩子（对标 Fences DesktopDock64.dll 的 DrawHooks）"
+description = "Corral 注入 explorer.exe 的桌面图标绘制钩子（DrawHooks）"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

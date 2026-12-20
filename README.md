@@ -2,7 +2,7 @@
 
 <img src="assets/corral_logo.png" width="132" align="right" alt="Corral logo" />
 
-Corral 是用 Rust 写的 Windows 桌面图标分区工具，对标 Stardock Fences：把散乱的桌面图标收进一块块半透明围栏，同时保留 Windows 原生图标行为（双击、选中、右键、拖放、排序全部由 Explorer 自己处理）。
+Corral 是用 Rust 写的 Windows 桌面图标分区工具：把散乱的桌面图标收进一块块半透明围栏，同时保留 Windows 原生图标行为（双击、选中、右键、拖放、排序全部由 Explorer 自己处理）。
 
 原生 Win32 + CPU 自绘光栅，无运行时依赖，主程序约 2.5 MB。
 
@@ -143,9 +143,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 - **一键更新**：下载完成后自动以 `--silent` 运行安装包——安装器优雅关闭当前 Corral、替换文件并自动启动新版本，中途无需点击向导；
 - **仅下载 / 立即更新 / 安装向导**：也可先只下载，再选择静默更新或逐步向导安装；「打开下载页」直接用浏览器打开 Release 页面。
 
-## 与 Stardock Fences 共存
+## 与其他桌面围栏软件共存
 
-两者都会接管桌面图标位置，不能同时生效。Corral 启动时检查 `Fences.exe` 进程、explorer 已加载的 Fences 模块以及 `HKCU\Software\Stardock\Fences\Disabled`，检测到冲突只写警告日志、不会阻止启动——请先执行 `Fences.exe /disable` 或退出 Fences 再使用 Corral。
+如果系统里同时运行其他会接管桌面图标位置的软件，两者不能同时生效。Corral 启动时会检查常见同类软件的进程、explorer 已加载模块及相关注册表开关，检测到冲突只写警告日志、不会阻止启动——请先退出或禁用该软件后再使用 Corral。
 
 ## 文档
 

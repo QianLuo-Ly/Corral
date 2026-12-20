@@ -1,4 +1,4 @@
-//! 隐藏桌面快捷方式箭头（对标 Fences 7 的 `HideShortcutOverlays`）。
+//! 隐藏桌面快捷方式箭头。
 //!
 //! Windows 11 的桌面 `SysListView32` 是 `LVS_OWNERDATA` 虚拟列表：Explorer 绘制每一项、
 //! 以及外部用 `LVM_GETITEMSTATE` 查询项状态时，ListView 都会向父窗口 DefView 发
@@ -8,9 +8,8 @@
 //! 图标位图本身不带箭头，所以只要在通知返回给 ListView 之前把这 4 位清零，
 //! Explorer 就不会画箭头；图标本体、标签、选择高亮、命中测试仍全部原生绘制。
 //!
-//! 这正是 Fences 的做法（它的 DesktopDock 在 DefView 钩子里把 `NMLVDISPINFOW.item.state`
-//! 的 `0xF00` 位清掉）。我们已经在 `defview_subclass` 里子类化了 DefView，直接照做：
-//! 先让 Explorer 自己的 DefView 处理完通知，再过滤返回数据。
+//! 做法：在 `defview_subclass` 里子类化 DefView，先让 Explorer 自己的 DefView 处理完通知，
+//! 再把返回数据里 `NMLVDISPINFOW.item.state` 的 `0xF00` 位清掉。
 //! 不改任何项的真实状态：关闭开关、Corral 退出或被强杀（心跳过期）后过滤自动失效。
 //!
 //! 注意：虚拟列表会把「已经拿到的项数据」缓存在内部，只重绘不会重新向 DefView 要状态。

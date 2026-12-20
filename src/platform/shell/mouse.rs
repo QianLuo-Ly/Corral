@@ -143,7 +143,7 @@ pub(crate) unsafe fn handle_window_mouse(hwnd: HWND, msg: u32, lparam: LPARAM) {
                     // 吸附开关先于可变借用求值（原因见 hooks.rs 同名处）
                     let snap_off = snap_disabled();
                     if let Some(hid) = apply_drag_step((cp.x, cp.y), snap_off) {
-                        // Fences 行为：拖动/缩放时图标跟着围栏实时走，而不是松手才跳过去；
+                        // 拖动/缩放时图标跟着围栏实时走，而不是松手才跳过去；
                         // 拖到顶边 / 拖离顶边会立即切换折叠态，隐藏区必须同帧提交
                         update_icon_clipping();
                         refresh_by_id(hid);

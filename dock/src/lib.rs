@@ -1,7 +1,7 @@
 //! corral-dock —— 由 Corral 注入 explorer.exe 的桌面图标绘制钩子。
 //!
-//! 对标 Stardock Fences 的做法（`DesktopDock64.dll` 注入 explorer，`DrawHooks` 挂在桌面
-//! `SysListView32` 的绘制上，按 `rcIconClipped` / `rcIconArea` 逐项裁剪图标）：
+//! 做法（`DrawHooks` 挂在桌面 `SysListView32` 的绘制上，按 `rcIconClipped` / `rcIconArea`
+//! 逐项裁剪图标）：
 //!
 //! - 桌面图标始终是 Explorer 的真实列表项，位置由 Corral 通过 `IFolderView2` 摆放；
 //! - Corral 每推进一帧面板动画，就把「当前应该隐藏的屏幕矩形」写进共享内存并通知本 DLL；

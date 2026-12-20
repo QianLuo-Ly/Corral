@@ -1,6 +1,6 @@
 use super::*;
 
-/// 贴顶围栏展开 / 收起动画时长（毫秒）：按 Fences 7 真机实测手感对齐（ease-in-out）
+/// 贴顶围栏展开 / 收起动画时长（毫秒），ease-in-out
 pub const ROLLUP_OPEN_MS: u64 = 270;
 pub const ROLLUP_CLOSE_MS: u64 = 280;
 /// 拖动图标时卷折条下方的额外感应缓冲（像素）：指针停在卷折条上或刚越过条下沿一点就展开，
@@ -129,7 +129,7 @@ impl App {
     }
 
     /// 更新贴顶围栏的卷起状态：返回 (id, 是否展开) 列表。
-    /// 参照 Fences 的卷帘行为：collapsed 立即切到目标态，面板高度用运行时动画过渡
+    /// 卷帘行为：collapsed 立即切到目标态，面板高度用运行时动画过渡
     /// （动画不写盘）。只有贴顶围栏由悬停自动卷起/展开；非贴顶围栏的折叠态是用户手动
     /// 「视图 > 卷起」切换并持久化的，这里不覆盖。
     pub fn refresh_rollup(&mut self, hovered_id: u32) -> Vec<(u32, bool)> {
@@ -197,7 +197,7 @@ impl App {
         }
         for (id, from, to) in pending {
             let expanding = to > from;
-            // 动画时长与缓动对标 Fences 7 真机实测：展开 ~270ms、收起 ~280ms，ease-in-out
+            // 动画时长与缓动：展开 ~270ms、收起 ~280ms，ease-in-out
             let dur_ms = if expanding { ROLLUP_OPEN_MS } else { ROLLUP_CLOSE_MS };
             self.rollup_anims.insert(
                 id,

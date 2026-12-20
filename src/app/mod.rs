@@ -38,7 +38,7 @@ pub const CELL_PAD_BOTTOM: i32 = 12;
 /// 溢出滚动时不可见行图标的停放点（相对围栏左上角的局部坐标）：统一停在面板左上角，
 /// 由 keep 集合排除 + 面板覆盖隐藏，不参与可见行的绘制与命中。
 pub const ICON_PARK_OFFSET: (i32, i32) = (2, 2);
-/// 移动围栏时与其他围栏对齐的间距 / 吸附阈值（对标 Fences Layout & Snapping）
+/// 移动围栏时与其他围栏对齐的间距 / 吸附阈值
 pub const SNAP_GAP: i32 = 8;
 pub const SNAP_THRESH: i32 = 10;
 /// 三次缓出（ease-out-cubic）：起步快、收尾柔（0..=1 输入，越界自动夹紧）
@@ -186,7 +186,7 @@ pub struct RollAnim {
     pub dur_ms: u64,
 }
 impl RollAnim {
-    /// 当前动画高度（ease-in-out-cubic：起步柔和、中段加速、收尾减速，对标 Fences 7 卷折手感）
+    /// 当前动画高度（ease-in-out-cubic：起步柔和、中段加速、收尾减速）
     pub fn current_h(&self) -> i32 {
         let t = (self.start.elapsed().as_millis() as f64 / self.dur_ms.max(1) as f64).clamp(0.0, 1.0);
         let e = if t < 0.5 {
@@ -209,7 +209,7 @@ pub struct ReflowItem {
     pub to: (i32, i32),
     pub start: Instant,
 }
-/// 图标换行重排动画时长（毫秒，对标 Fences 落位/重排手感）
+/// 图标换行重排动画时长（毫秒）
 pub const REFLOW_MS: u64 = 180;
 impl ReflowItem {
     /// 当前补间位置（围栏局部坐标，ease-out-cubic）
@@ -234,7 +234,7 @@ pub struct App {
     /// 桌面图标格步进（自由桌面图标的天然网格 / 拖动吸附用）
     pub cell_w: i32,
     pub cell_h: i32,
-    /// 围栏内图标格步进（对标 Fences：本机实测 Fences 图标间距 91×91，桌面网格是 76×100）
+    /// 围栏内图标格步进（91×91，桌面网格常见为 76×100）
     pub fence_cell_w: i32,
     pub fence_cell_h: i32,
     /// 上次同步后每个图标期望所在的位置（屏幕坐标），用于识别用户是否拖动过图标
@@ -314,7 +314,7 @@ impl App {
         env: ScreenEnv,
     ) -> Self {
         let next_id = cfg.next_id();
-        // Fences 贴顶自动卷起：贴顶围栏初始按折叠态启动（只剩标题条），
+        // 贴顶自动卷起：贴顶围栏初始按折叠态启动（只剩标题条），
         // 鼠标移到上面再由平台层展开。非贴顶围栏一律全展开。
         let mut cfg = cfg;
         let rollup_on = cfg.settings.rollup_enabled;
@@ -375,8 +375,7 @@ impl App {
     pub fn apply_desktop(&mut self, desk: Option<Desktop>, env: ScreenEnv) {
         let (host_origin, cell_w, cell_h, fence_cell_w, fence_cell_h) = match desk.as_ref() {
             Some(d) => {
-                // Fences 的围栏图标间距独立于桌面网格：本机 Fences 7 设置里
-                // LastIconSpacingX/Y = 91×91，而系统桌面网格是 76×100。
+                // 围栏图标间距默认独立于桌面网格：
                 // 按桌面横向步进的 1.2 倍取整（随 DPI 等比缩放），横纵相等。
                 let fw = ((d.spacing.0 as f32) * 1.2).round() as i32;
                 (d.host_origin, d.spacing.0, d.spacing.1, fw.max(40), fw.max(40))

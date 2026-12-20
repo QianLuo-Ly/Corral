@@ -235,7 +235,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             WM_APP_PRESS_SNAPSHOT => {
                 // 主线程趁拖动刚开始（图标还在原位）用 LVM_HITTEST 拿到权威的被按图标名，
-                // 并抓一份 Explorer 当前选中集合（多选拖动 → Fences 的 IconsSelected）。
+                // 并抓一份 Explorer 当前选中集合（多选拖动整组处理）。
                 // DRAG_ICON 已被清空说明按下其实落在围栏上，或松手消息已经先到，直接跳过。
                 let press = DRAG_ICON.lock().ok().and_then(|g| g.clone());
                 let snap = press.map(|p| {
@@ -469,7 +469,7 @@ static ACTIVE_ICON_DROP: Mutex<Option<app::IconDrop>> = Mutex::new(None);
 
 /// 主线程解析一次图标拖放：优先用按下瞬间的权威快照（LVM_HITTEST 命中名 + 选中集合），
 /// 快照缺失时才退回钩子里的缓存名 / 实时 LVM_HITTEST。若按下图标在 Explorer 的选中集合里，
-/// 整组选中项一起算作被拖图标（对标 Fences `IconsSelected`，支持多选拖动）。
+/// 整组选中项一起算作被拖图标（支持多选拖动）。
 fn resolve_desktop_drop(d: DropInfo) -> Option<app::IconDrop> {
     // 只认与这次按下同一 tick 的快照，防止上一次点击的旧快照串台
     let snap = PRESS_SNAPSHOT

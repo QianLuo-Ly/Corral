@@ -38,7 +38,7 @@ impl App {
     }
 
     /// 按当前光标位置更新几何，返回被修改的围栏 id。
-    /// no_snap：按住 Alt/Shift 时临时关闭对齐吸附（Fences 的精确摆放手势）；
+    /// no_snap：按住 Alt/Shift 时临时关闭对齐吸附（精确摆放手势）；
     /// 防重叠是硬约束，不受 no_snap 影响——任何情况下两块围栏都不会互相压住。
     pub fn apply_drag(&mut self, cursor: (i32, i32), no_snap: bool) -> Option<u32> {
         let mut d = self.drag?;
@@ -101,7 +101,7 @@ impl App {
                 if let Some(top) = crate::monitors::snap_top_edge(monitors, r.1, fallback_top) {
                     r.1 = top;
                 }
-                // Fences 移动吸附：与其他围栏同边对齐 / 紧贴摆放 / 工作区边界
+                // 移动吸附：与其他围栏同边对齐 / 紧贴摆放 / 工作区边界
                 if snap_on {
                     r = layout::snap_move(r, &others, work, SNAP_GAP, SNAP_THRESH);
                     if let Some(top) = crate::monitors::snap_top_edge(monitors, r.1, fallback_top) {
@@ -113,7 +113,7 @@ impl App {
                 r = layout::resolve_move_overlap(r, (d.start_x, d.start_y), &others, work);
                 f.x = r.0;
                 f.y = r.1;
-                // Fences 只把贴顶围栏卷起（设置里可关闭卷折），拖到别处必须恢复全展开。
+                // 只把贴顶围栏卷起（设置里可关闭卷折），拖到别处必须恢复全展开。
                 // 贴顶判定走 is_top_edge：副屏顶边（含负坐标）同样成立。
                 // 拖动过程中不把「已展开」的围栏重新收起：悬停展开后横向拖动挪位置时，
                 // 面板不能刚一动就收缩成标题条（松手若仍在顶边再由 finish_fence_drag 收起）。
@@ -144,7 +144,7 @@ impl App {
                 }
                 let horiz = edges & (EDGE_L | EDGE_R) != 0;
                 let vert = edges & (EDGE_T | EDGE_B) != 0;
-                // Fences 缩放磁吸：宽度跟手连续变化，只有靠近「整数列 × 图标格宽 + 两侧固定留白」
+                // 缩放磁吸：宽度跟手连续变化，只有靠近「整数列 × 图标格宽 + 两侧固定留白」
                 // 的磁吸值（SNAP_THRESH 内）才吸过去，而不是每拖一点就整格跳变；
                 // 且始终不少于最小宽度，绝不因为拖窄把图标切成半截。
                 if horiz {

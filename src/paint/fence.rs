@@ -76,8 +76,8 @@ pub fn render_fence_base_ex(cfg: &FenceConfig, height_override: Option<i32>, pla
     let title_bottom = cfg.titlebar_at_bottom();
     let title_top = if title_bottom { disp_h - TITLE_H } else { 0 };
 
-    // 1. 面板本体：Fences 默认无描边/投影，磨砂壁纸在 composite_opaque 里合成。
-    //    标题栏用同色系更深的一档（官方 "Darken Fence area title bars"），靠色深差区分主体，
+    // 1. 面板本体：无描边/投影，磨砂壁纸在 composite_opaque 里合成。
+    //    标题栏用同色系更深的一档（比主体更深），靠色深差区分主体，
     //    不加分隔线。两处各填一层，避免叠加导致透明度不一致。
     let title_base: [u8; 3] = appearance::title_base(base);
     let x0 = (fx - 1.0).floor().max(0.0) as usize;
@@ -86,7 +86,7 @@ pub fn render_fence_base_ex(cfg: &FenceConfig, height_override: Option<i32>, pla
     let y1 = ((fy + fh + 1.0).ceil() as usize).min(win_h);
     let r_eff = RADIUS.min(fw * 0.5).min(fh * 0.5);
     // 圆角矩形内部（距边 >= 圆角半径）覆盖度恒为 1，直接整段填常量像素；
-    // 只有四角与边条需要做 SDF 求值（对标 Fences 的磨砂面板，拖动时每帧都会重画）。
+    // 只有四角与边条需要做 SDF 求值（拖动时每帧都会重画）。
     let full_title = {
         let mut p = 0u32;
         over_pixel(&mut p, title_base, alpha);
@@ -211,7 +211,7 @@ pub fn draw_fence_decor(
         }
     }
 
-    // 3. Fences 标题栏控件：悬停时左端三横线菜单、右端关闭 X
+    // 3. 标题栏控件：悬停时左端三横线菜单、右端关闭 X
     if show_controls && show_title {
         draw_title_controls(buf, win_w, win_h, cfg, height_override);
     }
@@ -331,9 +331,9 @@ pub fn draw_fence_decor_with_tabs(
 }
 
 /// height_override：贴顶围栏卷起/展开动画期间的当前显示高度（运行时，不写配置）
-/// show_controls：Fences 风格——鼠标悬停标题栏时在左端显示菜单、右端显示关闭按钮
+/// show_controls：鼠标悬停标题栏时在左端显示菜单、右端显示关闭按钮
 ///
-/// 对标 Fences：面板只画半透明深色底 + 标题栏，围栏里的图标是 Explorer 桌面
+/// 面板只画半透明深色底 + 标题栏，围栏里的图标是 Explorer 桌面
 /// ListView（SysListView32）的**真实项**，由 DefView 画在面板之上。卷帘靠裁剪
 /// ListView 的绘制区域（rcIconClipped）隐藏图标，面板绝不自绘图标、也不搬动
 /// 图标位置 —— 因此图标与面板动画天然同帧，不受 Explorer 跨进程补间影响。

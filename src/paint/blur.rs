@@ -127,7 +127,7 @@ pub struct BackdropStyle {
 }
 
 /// 把预乘 alpha 的围栏帧合成到「模糊壁纸裁片」上，得到不透明的 GDI 像素缓冲（0xFFRRGGBB）。
-/// 这样半透明深色面板压的是高斯模糊后的壁纸，效果与 Fences 7 的默认 Acrylic/Mica 面板一致。
+/// 这样半透明深色面板压的是高斯模糊后的壁纸，呈现柔和的亚克力/云母面板质感。
 /// 按 `style` 决定背景是否走 Mica 云母变换。
 pub fn composite_opaque_style(frame: &Frame, wall: &Wallpaper, ox: i32, oy: i32, style: BackdropStyle) -> Vec<u32> {
     let mut out = Vec::new();

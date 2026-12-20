@@ -1,7 +1,7 @@
 use crate::platform::*;
 use crate::config::{SortMode, TitlebarPos};
 
-/// 右键菜单「不透明度」档位（与 Fences 7 一致的五档）
+/// 右键菜单「不透明度」档位（五档）
 const OPACITY_PRESETS: [(f32, &str); 5] = [
     (1.0, "100%"),
     (0.90, "90%"),
@@ -141,7 +141,7 @@ pub(crate) unsafe fn show_menu(hwnd: HWND, fence_id: u32) {
                 add_item(sub, MF_STRING, CMD_VIEW_ROLLUP, &check(f.collapsed, "卷起"));
                 add_item(menu, MF_POPUP, sub.0 as usize, "视图");
             }
-            // 从“速隐”排除（顶层快捷开关 + 隐私子菜单里的同项，对标 Fences 7）
+            // 从“速隐”排除（顶层快捷开关 + 隐私子菜单里的同项）
             add_item(menu, MF_STRING, CMD_EXCLUDE_QUICK_HIDE, &check(f.exclude_quick_hide, "从“速隐”排除"));
             if let Ok(sub) = CreatePopupMenu() {
                 add_item(sub, MF_STRING, CMD_EXCLUDE_QUICK_HIDE, &check(f.exclude_quick_hide, "从“速隐”排除"));

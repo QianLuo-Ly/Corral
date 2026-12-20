@@ -220,7 +220,7 @@ pub(crate) fn refresh_wallpaper_if_changed() -> bool {
     true
 }
 
-/// Alt / Shift：临时关闭围栏移动/缩放吸附，做像素级精确摆放（Fences 同款手势）；
+/// Alt / Shift：临时关闭围栏移动/缩放吸附，做像素级精确摆放；
 /// 设置里关闭「摆放吸附」时等同于一直按住 Alt
 pub(crate) fn snap_disabled() -> bool {
     let snap_enabled = app::try_app()

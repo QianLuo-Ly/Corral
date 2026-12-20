@@ -7,7 +7,7 @@ fn rename_brush() -> HBRUSH {
     cached_brush(&BRUSH, [22, 30, 42])
 }
 
-/// 编辑框内文字区：蓝底白字，呈现「选中」状态（对标 Fences 7 单击标题文字行内改名）
+/// 编辑框内文字区：蓝底白字，呈现「选中」状态（单击标题文字行内改名）
 fn rename_edit_brush() -> HBRUSH {
     static BRUSH: AtomicIsize = AtomicIsize::new(0);
     cached_brush(&BRUSH, [26, 94, 170])
@@ -192,7 +192,7 @@ unsafe fn font_line_height(font: HFONT) -> i32 {
 }
 
 /// 在围栏标题正中弹出深色命名框（原地替换「未命名围栏」/标题）：回车/失焦提交，ESC 取消。
-/// 文字区为蓝底白字选中态（Fences 7 单击标题文字行内改名）。
+/// 文字区为蓝底白字选中态（单击标题文字行内改名）。
 /// kind: 0 = 标题，1 = 自动归类规则
 pub(crate) unsafe fn show_rename(fence_id: u32, kind: u32) {
     unsafe {
@@ -242,7 +242,7 @@ pub(crate) unsafe fn show_rename(fence_id: u32, kind: u32) {
         // 命名框限制在虚拟屏内（多显示器 / 副屏负坐标也能正确跟随围栏）
         let (vx, vy, vw, vh) = virtual_screen();
         let host_x = (fx + (fw - host_w) / 2).clamp(vx, vx + (vw - host_w).max(0));
-        // 贴顶围栏标题栏在底部，命名框必须跟着标题走（Fences 贴顶行为）
+        // 贴顶围栏标题栏在底部，命名框必须跟着标题走
         let host_y = (fy + title_top + (TITLE_H - host_h) / 2)
             .clamp(vy, vy + (vh - host_h).max(0));
         let host = match CreateWindowExW(
@@ -268,7 +268,7 @@ pub(crate) unsafe fn show_rename(fence_id: u32, kind: u32) {
                 return;
             }
         };
-        // Fences 风格：与围栏面板同款小圆角（4px），不再是胶囊形大圆角输入条
+        // 与围栏面板同款小圆角（4px），不再是胶囊形大圆角输入条
         let r = RADIUS.max(0.0).round() as i32;
         let rgn = CreateRoundRectRgn(0, 0, host_w + 1, host_h + 1, r, r);
         if !rgn.0.is_null() {

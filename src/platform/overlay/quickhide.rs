@@ -1,4 +1,4 @@
-//! 快速隐藏（对标 Fences Quick Hide）的决策纯函数 + 首次提示窗「我的图标哪里去了？」。
+//! 快速隐藏的决策纯函数 + 首次提示窗「我的图标哪里去了？」。
 //!
 //! 速隐本体由 `render::window::toggle_icons` / `apply_quick_hide_display` 执行：隐藏 DefView
 //! 图标层与除排除项（`FenceConfig::exclude_quick_hide`）外的全部围栏面板/窗口；速隐期间的

@@ -55,7 +55,7 @@ pub(crate) unsafe fn create_fence_window(f: &FenceConfig) -> Result<HWND> {
 
         if mounted {
             // 挂载态：面板由 explorer 里的绘制钩子在桌面 ListView 的同一次绘制里画出来
-            // （对标 Fences 的 DesktopDock64 DrawHooks），和图标同一帧原子呈现；
+            // 绘制钩子，和图标同一帧原子呈现；
             // 围栏窗口本身完全透明、不参与绘制，只作为消息宿主（鼠标 / 兜底自绘）。
             // Win11 24H2+ raised desktop：必须以 WS_CHILD + 父窗口 Progman 直接创建，
             // Z 序插在 DefView 正下方（壁纸之上）。
@@ -201,7 +201,7 @@ pub(crate) unsafe fn apply_quick_hide_display() {
     }
 }
 
-/// 快速隐藏 / 恢复（对标 Fences Quick Hide）：
+/// 快速隐藏 / 恢复：
 /// 进入时隐藏桌面图标层（DefView）+ 除排除项（`exclude_quick_hide`）外的全部围栏面板与窗口；
 /// 再次触发立即恢复原状（图标真实位置与归属完全不变）。处于 Peek 浮空预览时再次触发
 /// 会彻底退出速隐（`peek_showing` 同时归零，不卡在预览态）。
