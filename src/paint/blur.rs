@@ -1,30 +1,38 @@
 use super::*;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 fn pack_rgb(px: u32) -> u32 {
     px & 0x00FF_FFFF
 }
 
-fn blur_h(src: &[u32], w: usize, h: usize, r: usize) -> Vec<u32> {
-    let win = (2 * r + 1) as i64;
+/// 模糊半径（两轮盒式模糊等效高斯）与窗口大小；写成常量让除法变成编译期乘法
+const BLUR_R: usize = 5;
+const BLUR_WIN: i32 = (2 * BLUR_R + 1) as i32;
+
+#[inline]
+fn unpack(p: u32) -> (i32, i32, i32) {
+    (((p >> 16) & 0xFF) as i32, ((p >> 8) & 0xFF) as i32, (p & 0xFF) as i32)
+}
+
+fn blur_h(src: &[u32], w: usize, h: usize) -> Vec<u32> {
     let mut out = vec![0u32; w * h];
+    let last = w.max(1) as isize - 1;
     for y in 0..h {
         let row = &src[y * w..y * w + w];
-        let sample = |i: isize| -> (i64, i64, i64) {
-            let p = row[i.clamp(0, w as isize - 1) as usize];
-            (((p >> 16) & 0xFF) as i64, ((p >> 8) & 0xFF) as i64, (p & 0xFF) as i64)
-        };
-        let (mut sr, mut sg, mut sb) = (0i64, 0i64, 0i64);
-        for dx in -(r as isize)..=(r as isize) {
+        let sample = |i: isize| -> (i32, i32, i32) { unpack(row[i.clamp(0, last) as usize]) };
+        let (mut sr, mut sg, mut sb) = (0i32, 0i32, 0i32);
+        for dx in -(BLUR_R as isize)..=(BLUR_R as isize) {
             let (a, b, c) = sample(dx);
             sr += a;
             sg += b;
             sb += c;
         }
         for x in 0..w {
-            out[y * w + x] = (((sr / win) as u32) << 16) | (((sg / win) as u32) << 8) | ((sb / win) as u32);
-            let (ar, ag, ab) = sample(x as isize - r as isize);
-            let (ir, ig, ib) = sample(x as isize + r as isize + 1);
+            out[y * w + x] = (((sr / BLUR_WIN) as u32) << 16)
+                | (((sg / BLUR_WIN) as u32) << 8)
+                | ((sb / BLUR_WIN) as u32);
+            let (ar, ag, ab) = sample(x as isize - BLUR_R as isize);
+            let (ir, ig, ib) = sample(x as isize + BLUR_R as isize + 1);
             sr += ir - ar;
             sg += ig - ag;
             sb += ib - ab;
@@ -33,26 +41,24 @@ fn blur_h(src: &[u32], w: usize, h: usize, r: usize) -> Vec<u32> {
     out
 }
 
-fn blur_v(src: &[u32], w: usize, h: usize, r: usize) -> Vec<u32> {
-    let win = (2 * r + 1) as i64;
+fn blur_v(src: &[u32], w: usize, h: usize) -> Vec<u32> {
     let mut out = vec![0u32; w * h];
+    let last = h.max(1) as isize - 1;
     for x in 0..w {
-        let sample = |i: isize| -> (i64, i64, i64) {
-            let y = i.clamp(0, h as isize - 1) as usize;
-            let p = src[y * w + x];
-            (((p >> 16) & 0xFF) as i64, ((p >> 8) & 0xFF) as i64, (p & 0xFF) as i64)
-        };
-        let (mut sr, mut sg, mut sb) = (0i64, 0i64, 0i64);
-        for dy in -(r as isize)..=(r as isize) {
+        let sample = |i: isize| -> (i32, i32, i32) { unpack(src[i.clamp(0, last) as usize * w + x]) };
+        let (mut sr, mut sg, mut sb) = (0i32, 0i32, 0i32);
+        for dy in -(BLUR_R as isize)..=(BLUR_R as isize) {
             let (a, b, c) = sample(dy);
             sr += a;
             sg += b;
             sb += c;
         }
         for y in 0..h {
-            out[y * w + x] = (((sr / win) as u32) << 16) | (((sg / win) as u32) << 8) | ((sb / win) as u32);
-            let (ar, ag, ab) = sample(y as isize - r as isize);
-            let (ir, ig, ib) = sample(y as isize + r as isize + 1);
+            out[y * w + x] = (((sr / BLUR_WIN) as u32) << 16)
+                | (((sg / BLUR_WIN) as u32) << 8)
+                | ((sb / BLUR_WIN) as u32);
+            let (ar, ag, ab) = sample(y as isize - BLUR_R as isize);
+            let (ir, ig, ib) = sample(y as isize + BLUR_R as isize + 1);
             sr += ir - ar;
             sg += ig - ag;
             sb += ib - ab;
@@ -72,7 +78,7 @@ struct ScreenBlur {
     lh: usize,
     data: Vec<u32>,
 }
-static SCREEN_BLUR: Mutex<Option<ScreenBlur>> = Mutex::new(None);
+static SCREEN_BLUR: Mutex<Option<Arc<ScreenBlur>>> = Mutex::new(None);
 
 /// 把整屏壁纸降采样（每 4px 取一点）后做两轮盒式模糊（等效高斯）
 fn build_screen_blur(wall: &Wallpaper) -> ScreenBlur {
@@ -89,24 +95,27 @@ fn build_screen_blur(wall: &Wallpaper) -> ScreenBlur {
             low[y * lw + x] = pack_rgb(wall.at(wall.ox + sx, wall.oy + sy));
         }
     }
-    let a = blur_v(&blur_h(&low, lw, lh, 5), lw, lh, 5);
-    let b = blur_v(&blur_h(&a, lw, lh, 5), lw, lh, 5);
+    let a = blur_v(&blur_h(&low, lw, lh), lw, lh);
+    let b = blur_v(&blur_h(&a, lw, lh), lw, lh);
     ScreenBlur { key: wall.generation, lw, lh, data: b }
 }
 
 fn with_screen_blur<R>(wall: &Wallpaper, f: impl FnOnce(&[u32], usize, usize) -> R) -> R {
-    // 壁纸每次 rebuild 都会换一个单调递增的代次：直接当代次键，省掉每次合成 4096 点采样算指纹
+    // 壁纸每次 rebuild 都会换一个单调递增的代次：直接当代次键，省掉每次合成 4096 点采样算指纹。
+    // 锁只保护取/建缓存本身：克隆 Arc 后立刻释放，合成（可能几毫秒）全程不持锁。
     let key = wall.generation;
-    let mut guard = match SCREEN_BLUR.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
+    let cached: Arc<ScreenBlur> = {
+        let mut guard = match SCREEN_BLUR.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let hit = matches!(guard.as_ref(), Some(c) if c.key == key && c.lw > 0 && c.lh > 0);
+        if !hit {
+            *guard = Some(Arc::new(build_screen_blur(wall)));
+        }
+        guard.as_ref().unwrap().clone()
     };
-    let hit = matches!(guard.as_ref(), Some(c) if c.key == key && c.lw > 0 && c.lh > 0);
-    if !hit {
-        *guard = Some(build_screen_blur(wall));
-    }
-    let c = guard.as_ref().unwrap();
-    f(&c.data, c.lw, c.lh)
+    f(&cached.data, cached.lw, cached.lh)
 }
 
 /// 面板背景合成风格：普通（模糊壁纸）或 Mica 云母（去饱和 + 系统强调色着色）。
@@ -121,7 +130,21 @@ pub struct BackdropStyle {
 /// 这样半透明深色面板压的是高斯模糊后的壁纸，效果与 Fences 7 的默认 Acrylic/Mica 面板一致。
 /// 按 `style` 决定背景是否走 Mica 云母变换。
 pub fn composite_opaque_style(frame: &Frame, wall: &Wallpaper, ox: i32, oy: i32, style: BackdropStyle) -> Vec<u32> {
-    composite_opaque_rows_style(frame, wall, ox, oy, 0, frame.h, style)
+    let mut out = Vec::new();
+    composite_opaque_style_into(frame, wall, ox, oy, style, &mut out);
+    out
+}
+
+/// 同 `composite_opaque_style`，但把结果写进调用方的 `out`（容量足够时不再分配、不整块清零）
+pub fn composite_opaque_style_into(
+    frame: &Frame,
+    wall: &Wallpaper,
+    ox: i32,
+    oy: i32,
+    style: BackdropStyle,
+    out: &mut Vec<u32>,
+) {
+    composite_opaque_rows_into(frame, wall, ox, oy, 0, frame.h, style, out);
 }
 
 /// 只合成围栏帧的第 `row0..row1` 行（结果宽 = frame.w、高 = row1-row0）。
@@ -138,12 +161,29 @@ pub fn composite_opaque_rows_style(
     row1: usize,
     style: BackdropStyle,
 ) -> Vec<u32> {
+    let mut out = Vec::new();
+    composite_opaque_rows_into(frame, wall, ox, oy, row0, row1, style, &mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_opaque_rows_into(
+    frame: &Frame,
+    wall: &Wallpaper,
+    ox: i32,
+    oy: i32,
+    row0: usize,
+    row1: usize,
+    style: BackdropStyle,
+    out: &mut Vec<u32>,
+) {
     let fw = frame.w;
     let row1 = row1.min(frame.h);
     let row0 = row0.min(row1);
     let rows = row1 - row0;
     if rows == 0 || fw == 0 {
-        return Vec::new();
+        out.clear();
+        return;
     }
     with_screen_blur(wall, |low, lw, lh| {
         // 面板左上角 (ox, oy) 是全局屏幕坐标；低分辨率模糊图以虚拟屏原点 (wall.ox, wall.oy) 为 0，
@@ -151,8 +191,8 @@ pub fn composite_opaque_rows_style(
         let lx0 = ox - wall.ox;
         let ly0 = oy - wall.oy;
         // 固定点采样坐标：低分辨率图坐标 × 256 = (local - 2) / 4 * 256 = (local - 2) * 64
-        let mut cols: Vec<(usize, usize, u32)> = Vec::with_capacity(fw);
         let max_x = (lw.saturating_sub(1) * 256) as i64;
+        let mut cols: Vec<(usize, usize, u32)> = Vec::with_capacity(fw);
         for x in 0..fw {
             let u = ((lx0 + x as i32 - 2) as i64 * 64).clamp(0, max_x);
             let x0 = (u >> 8) as usize;
@@ -178,7 +218,15 @@ pub fn composite_opaque_rows_style(
         let mut h1 = vec![0u32; fw];
         let mut h0_i = usize::MAX;
         let mut h1_i = usize::MAX;
-        let mut out = vec![0xFF00_0000u32; fw * rows];
+        let out_len = fw * rows;
+        if out.len() == out_len {
+            // 复用上一帧缓冲（拖动每帧一条新合成）：长度相同不重填、不分配
+        } else if out.capacity() >= out_len {
+            out.resize(out_len, 0);
+        } else {
+            out.clear();
+            out.resize(out_len, 0);
+        }
         let max_y = (lh.saturating_sub(1) * 256) as i64;
         for y in row0..row1 {
             let u = ((ly0 + y as i32 - 2) as i64 * 64).clamp(0, max_y);
@@ -231,8 +279,7 @@ pub fn composite_opaque_rows_style(
                 out[drow + x] = 0xFF00_0000 | (r << 16) | (g << 8) | bl;
             }
         }
-        out
-    })
+    });
 }
 
 /// 把预乘 alpha 的源帧合成到不透明画布（用于 --shot 预览）。

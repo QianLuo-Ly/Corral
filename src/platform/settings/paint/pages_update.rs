@@ -68,6 +68,7 @@ pub(super) fn draw_update(st: &mut SettingsState, hdc: HDC) {
     fill_rect(hdc, st.srect(284, 342, 640, 1), th.sep_line);
 
     // 按钮需要 &mut st 登记命中区，match 里只读状态：先用标志收集要画的按钮，match 之后再画
+    let mut show_update_now = false;
     let mut show_download = false;
     let mut show_open = false;
     let mut run_installer = false;
@@ -140,20 +141,25 @@ pub(super) fn draw_update(st: &mut SettingsState, hdc: HDC) {
                 th.text_dim,
                 flags(DT_LEFT, DT_WORDBREAK, DT_NOPREFIX | DT_END_ELLIPSIS),
             );
+            show_update_now = asset.is_some();
             show_download = asset.is_some();
             show_open = !page_url.trim().is_empty();
         }
-        UpdateStatus::Downloading { version } => {
+        UpdateStatus::Downloading { version, auto } => {
             let (done, total) = update::download_progress();
             let total = total.max(1);
             let pct = ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as i32;
+            let mut line = format!(
+                "正在下载 v{version} 安装包… {:.1} / {:.1} MB（{pct}%）",
+                done as f64 / 1_048_576.0,
+                total as f64 / 1_048_576.0
+            );
+            if *auto {
+                line.push_str(" · 完成后自动安装");
+            }
             text(
                 hdc,
-                &format!(
-                    "正在下载 v{version} 安装包… {:.1} / {:.1} MB（{pct}%）",
-                    done as f64 / 1_048_576.0,
-                    total as f64 / 1_048_576.0
-                ),
+                &line,
                 st.srect(284, 354, 640, 24),
                 st.s(13),
                 false,
@@ -167,7 +173,11 @@ pub(super) fn draw_update(st: &mut SettingsState, hdc: HDC) {
             }
             text(
                 hdc,
-                "下载完成后会显示「运行安装程序」。",
+                if *auto {
+                    "下载完成后会自动静默安装，Corral 退出并重新启动，无需其他操作。"
+                } else {
+                    "下载完成后会显示「立即更新 / 安装向导」。"
+                },
                 st.srect(284, 412, 640, 18),
                 st.s(11),
                 false,
@@ -197,16 +207,36 @@ pub(super) fn draw_update(st: &mut SettingsState, hdc: HDC) {
             run_installer = true;
             text(
                 hdc,
-                "安装程序会先退出 Corral 再替换文件并重新启动。",
-                st.srect(446, 422, 470, 20),
+                "「立即更新」静默安装并自动重启 Corral；「安装向导」可逐步选择选项。",
+                st.srect(284, 452, 640, 18),
                 st.s(11),
                 false,
                 th.text_muted,
                 flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER | DT_END_ELLIPSIS),
             );
         }
+        UpdateStatus::Installing { version } => {
+            text(
+                hdc,
+                &format!("正在安装 v{version}…"),
+                st.srect(284, 356, 640, 24),
+                st.s(14),
+                true,
+                th.accent,
+                flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER),
+            );
+            text(
+                hdc,
+                "安装程序会先优雅退出 Corral、替换文件并自动重新启动新版本。",
+                st.srect(284, 386, 640, 20),
+                st.s(12),
+                false,
+                th.text_dim,
+                flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER | DT_END_ELLIPSIS),
+            );
+        }
     }
-    if show_download {
+    if show_update_now {
         button(
             st,
             hdc,
@@ -214,22 +244,43 @@ pub(super) fn draw_update(st: &mut SettingsState, hdc: HDC) {
             432,
             140,
             34,
-            "下载更新",
+            "一键更新",
             true,
+            true,
+            Act::Button(ButtonId::UpdateNow),
+        );
+    }
+    if show_download {
+        button(
+            st,
+            hdc,
+            if show_update_now { 436 } else { 284 },
+            432,
+            112,
+            34,
+            "仅下载",
+            !show_update_now,
             true,
             Act::Button(ButtonId::DownloadUpdate),
         );
     }
     if show_open {
+        let x = if show_update_now && show_download {
+            560
+        } else if show_update_now || show_download {
+            436
+        } else {
+            284
+        };
         button(
             st,
             hdc,
-            if show_download { 436 } else { 284 },
+            x,
             432,
             140,
             34,
             "打开下载页",
-            !show_download,
+            !show_update_now && !show_download,
             true,
             Act::Button(ButtonId::OpenDownload),
         );
@@ -239,11 +290,23 @@ pub(super) fn draw_update(st: &mut SettingsState, hdc: HDC) {
             st,
             hdc,
             284,
-            414,
+            410,
             150,
             36,
-            "运行安装程序",
+            "立即更新",
             true,
+            true,
+            Act::Button(ButtonId::InstallNow),
+        );
+        button(
+            st,
+            hdc,
+            446,
+            410,
+            120,
+            36,
+            "安装向导",
+            false,
             true,
             Act::Button(ButtonId::RunInstaller),
         );

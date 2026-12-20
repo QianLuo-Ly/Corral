@@ -23,7 +23,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
@@ -59,12 +59,13 @@ pub(crate) use render::{
 pub(crate) use rollup::{
     apply_rollup_hover, set_edge_cursor, set_move_cursor, tick_rollup_anims, update_rollup, ROLLUP_PIN,
 };
-pub(crate) use reflow::{ensure_reflow_timer, kill_reflow_timer, tick_reflow_anims};
+pub(crate) use reflow::{kill_reflow_timer, tick_reflow_anims};
 pub(crate) use shell::hooks::{keyboard_hook, mouse_hook};
 pub(crate) use overlay::highlight::{hide_drop_highlight, update_drop_highlight};
 pub(crate) use overlay::quickhide::{close_quick_hide_hint, show_quick_hide_hint};
 pub(crate) use shell::tray::{
-    autostart_enabled, create_tray_window, exit_app, reattach_desktop, selection_class, set_autostart,
+    autostart_enabled, create_tray_window, exit_app, reattach_desktop, retry_desktop_view,
+    selection_class, set_autostart,
 };
 pub(crate) use shell::menu::{exec_cmd, finish_pending_fence, show_create_menu, show_menu};
 pub(crate) use shell::pages::switch_active_page;
@@ -77,10 +78,13 @@ pub(crate) use settings::{
     close_settings_window, open_settings, request_open_settings, set_open_settings_on_start,
     take_open_settings_on_start,
 };
-pub use shell::monitors::{
-    MonitorInfo, is_monitor_top, is_top_edge, monitor_at, monitor_for_rect, monitors, refresh_monitors,
-    snap_top_edge, virtual_screen, virtual_screen_of, work_for_rect,
-};
+pub use shell::monitors::{MonitorInfo, capture_screen_env, is_monitor_top, monitors, virtual_screen};
+pub use crate::monitors::{monitor_at, monitor_for_rect};
+
+/// 平台注入给 App 的动画定时器回调：App 需要逐帧推进换行 / 拖放补间时调用（见 `App::on_need_anim_timer`）
+pub(crate) fn request_anim_timer() {
+    unsafe { reflow::ensure_reflow_timer() }
+}
 
 /// 启动主消息循环：先确保 Folder Portal 宿主窗口与定时器就绪（幂等，无门户时只是空闲巡检）
 pub fn run() -> Result<()> {
@@ -173,34 +177,45 @@ pub(crate) fn handle_display_change() -> bool {
     let Some(fresh) = shell::monitors::refresh_monitors_if_changed() else {
         return false;
     };
-    let (changed_ids, wall_changed) = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
+    let changed_ids = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
         Some(mut a) => {
-            let ids = a.on_monitors_changed(fresh);
-            let wc = match a.wallpaper.as_mut() {
-                Some(w) => w.refresh_if_changed(),
-                None => false,
-            };
-            (ids, wc)
+            let env = crate::monitors::ScreenEnv { screen: screen_size(), work_area: work_area(), monitors: fresh };
+            a.on_monitors_changed(env)
         }
         None => return false,
     };
-    if wall_changed {
-        bump_wall_epoch();
-    }
-    let target_ids: Vec<u32> = if wall_changed {
-        app::try_app()
-            .and_then(|c| c.try_borrow().ok())
-            .map(|a| a.cfg.fences.iter().map(|f| f.id).collect())
-            .unwrap_or_default()
-    } else {
-        changed_ids
-    };
     unsafe {
-        for id in target_ids {
+        for id in changed_ids {
             refresh_by_id(id);
         }
         update_icon_clipping();
         crate::dock::flush();
+    }
+    true
+}
+
+/// 检查壁纸是否变化（文件 / 修改时间 / 铺放参数 / 虚拟屏范围），有变化则重建并重绘全部围栏。
+/// 6s 周期检查与 WM_DISPLAYCHANGE 共用；只在真的换了壁纸时重绘，平时只是几次轻量查询。
+pub(crate) fn refresh_wallpaper_if_changed() -> bool {
+    let changed = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
+        Some(mut a) => match a.wallpaper.as_mut() {
+            Some(w) => w.refresh_if_changed(),
+            None => false,
+        },
+        None => false,
+    };
+    if !changed {
+        return false;
+    }
+    bump_wall_epoch();
+    let ids: Vec<u32> = app::try_app()
+        .and_then(|c| c.try_borrow().ok())
+        .map(|a| a.cfg.fences.iter().map(|f| f.id).collect())
+        .unwrap_or_default();
+    unsafe {
+        for id in ids {
+            refresh_by_id(id);
+        }
     }
     true
 }
@@ -228,8 +243,94 @@ static CURSOR_TIMER_ON: AtomicBool = AtomicBool::new(false);
 static ROLLUP_TIMER_ON: AtomicBool = AtomicBool::new(false);
 /// 当前安装的低层鼠标钩子句柄（看门狗重装与管理）
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// 低层键盘钩子句柄（右键拖框期间截获 ESC；退出时摘掉）
+static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// 线程级定时器 id（SetTimer(NULL, …) 的返回值，消息循环按它分派）：桌面同步 / 看门狗 / 延迟接入
+static SYNC_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
+static WATCHDOG_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
+static ATTACH_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
 /// 看门狗上一次看到的光标位置与变化时刻
 static WATCHDOG_STATE: Mutex<(i32, i32, u64)> = Mutex::new((i32::MIN, i32::MIN, 0));
+
+/// 安装桌面接管所需的低层钩子与线程定时器（幂等）。
+/// 启动时已连上桌面、以及纯窗口模式下延迟接入桌面（开机自启早于 explorer / 登出重登）都走这里。
+pub(crate) unsafe fn install_desk_runtime() {
+    unsafe {
+        // 低层鼠标钩子：围栏在桌面图标之下，空白区域的点击/拖动/右键由这里截获
+        if MOUSE_HOOK.load(Ordering::Acquire) == 0 {
+            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) {
+                Ok(h) => {
+                    MOUSE_HOOK.store(h.0 as isize, Ordering::Release);
+                    HOOK_LAST_EVENT.store(GetTickCount64(), Ordering::Relaxed);
+                }
+                Err(e) => log_error!("安装鼠标钩子失败: {e}"),
+            }
+        }
+        // 低层键盘钩子：仅在右键拖框期间截获 ESC 取消
+        if KB_HOOK.load(Ordering::Acquire) == 0 {
+            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0) {
+                Ok(h) => KB_HOOK.store(h.0 as isize, Ordering::Release),
+                Err(e) => log_error!("安装键盘钩子失败: {e}"),
+            }
+        }
+        // 线程定时器（hwnd = NULL）由系统分配实际 ID，未必等于传入的 nIDEvent，记录返回值供消息循环匹配
+        if SYNC_TIMER_ID.load(Ordering::Relaxed) == 0 {
+            let id = SetTimer(None, TIMER_SYNC, 1500, None);
+            if id != 0 {
+                SYNC_TIMER_ID.store(id, Ordering::Relaxed);
+            }
+        }
+        // 看门狗每 200ms 检查一次钩子是否被系统摘掉 / 清理残留按下态
+        if WATCHDOG_TIMER_ID.load(Ordering::Relaxed) == 0 {
+            let id = SetTimer(None, TIMER_WATCHDOG, 200, None);
+            if id != 0 {
+                WATCHDOG_TIMER_ID.store(id, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// 桌面尚未就绪（纯窗口模式启动）时启动 1s 一拍的延迟接入重试定时器（幂等）
+pub(crate) unsafe fn start_attach_timer() {
+    unsafe {
+        if ATTACH_TIMER_ID.load(Ordering::Relaxed) == 0 {
+            let id = SetTimer(None, TIMER_ATTACH, 1000, None);
+            if id != 0 {
+                ATTACH_TIMER_ID.store(id, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// 桌面已延迟接入：停掉重试定时器
+pub(crate) unsafe fn stop_attach_timer() {
+    unsafe {
+        let id = ATTACH_TIMER_ID.swap(0, Ordering::AcqRel);
+        if id != 0 {
+            let _ = KillTimer(None, id);
+        }
+    }
+}
+
+/// 退出时摘掉全部低层钩子与线程定时器
+pub(crate) unsafe fn uninstall_desk_runtime() {
+    unsafe {
+        for slot in [&SYNC_TIMER_ID, &WATCHDOG_TIMER_ID, &ATTACH_TIMER_ID] {
+            let id = slot.swap(0, Ordering::AcqRel);
+            if id != 0 {
+                let _ = KillTimer(None, id);
+            }
+        }
+        let hook = MOUSE_HOOK.swap(0, Ordering::AcqRel);
+        if hook != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(hook as *mut c_void));
+        }
+        let kb = KB_HOOK.swap(0, Ordering::AcqRel);
+        if kb != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(kb as *mut c_void));
+        }
+    }
+}
 
 /// 托盘窗口级按需定时器统一启停：`on` 为对应定时器的启停标志，重复调用幂等
 pub(crate) unsafe fn ensure_tray_timer(on: &AtomicBool, id: usize, ms: u32) {

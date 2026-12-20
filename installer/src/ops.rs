@@ -14,7 +14,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, PCWSTR, w};
 
 /// 卸载信息里显示的版本：package.ps1 把根 Cargo.toml 的版本经 CORRAL_VERSION 传进来，
 /// 单独构建安装器时退回安装器自己的版本
@@ -75,6 +75,16 @@ pub fn current_install_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(default_install_dir)
+}
+
+/// 升级时沿用已安装位置（卸载注册表里的 InstallLocation）；全新安装返回 None 用默认位置。
+/// 一键更新 / 静默安装不传 --dir 时靠这个装回原目录，而不是强行装到默认路径。
+pub fn existing_install_dir() -> Option<PathBuf> {
+    let hk = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hk.open_subkey(UNINSTALL_KEY).ok()?;
+    let loc: String = key.get_value("InstallLocation").ok()?;
+    let loc = loc.trim();
+    (!loc.is_empty()).then(|| PathBuf::from(loc))
 }
 
 fn expand_env(input: &str) -> String {
@@ -195,19 +205,35 @@ fn set_autostart(exe: &Path, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// 如果目标位置有 Corral 在运行，先优雅退出（等待托盘窗口消失，最多 3 秒）
+/// 如果目标位置有 Corral 在运行，先优雅退出（等待托盘窗口消失，最多 3 秒）。
+/// 直接向托盘窗口投递 WM_CLOSE（不依赖 exe 路径：开发版 / 旧安装目录 / 自定义目录都能停掉），
+/// 超时后再按 exe --quit 兜底。
 fn stop_corral(exe: &Path) {
-    if exe.exists() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("CorralTrayWindow"), None) {
+            let _ = PostMessageW(Some(tray), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    let wait_rounds = if exe.exists() { 10 } else { 30 };
+    for _ in 0..wait_rounds {
+        if !window_exists("CorralTrayWindow") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if window_exists("CorralTrayWindow") && exe.exists() {
         let _ = Command::new(exe)
             .arg("--quit")
             .creation_flags(CREATE_NO_WINDOW)
             .status();
-    }
-    for _ in 0..30 {
-        if !window_exists("CorralTrayWindow") {
-            break;
+        for _ in 0..30 {
+            if !window_exists("CorralTrayWindow") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -246,7 +272,50 @@ pub fn perform_install(opts: &InstallOpts) -> Result<(), String> {
 
     register_uninstall(&dir)?;
     set_autostart(&exe_dst, opts.autostart)?;
+    cleanup_update_cache(&self_exe);
     Ok(())
+}
+
+/// Corral 自己的更新下载缓存目录（`%LOCALAPPDATA%\Corral\updates`）：
+/// 一键更新下载的安装包会落在这里，安装 / 卸载后应清掉，不在用户磁盘上留垃圾
+fn update_cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    if base.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(base).join("Corral").join("updates"))
+}
+
+/// 清理更新缓存目录里旧的安装包 / 残留 .part 文件。
+/// - 正在运行的安装器自己若就在缓存目录里（静默更新），登记重启后删除（运行中无法直接删）；
+/// - 其余本程序命名的安装包（`Corral-Setup-*.exe` / `*.part`）直接删除；
+/// - 用户自己放进去的其它文件不碰。
+fn cleanup_update_cache(running_exe: &Path) {
+    let Some(dir) = update_cache_dir() else { return };
+    let Ok(rd) = fs::read_dir(&dir) else { return };
+    let running = fs::canonicalize(running_exe).unwrap_or_else(|_| running_exe.to_path_buf());
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let Ok(meta) = ent.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_ours = (name.starts_with("corral-setup-") && name.ends_with(".exe") && name.len() > 16)
+            || name.ends_with(".exe.part")
+            || name.ends_with(".part");
+        if !is_ours {
+            continue;
+        }
+        let same = fs::canonicalize(&path).map(|p| p == running).unwrap_or(false);
+        if same {
+            schedule_delete(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    // 目录空了就一并删掉（还留着正在运行的安装器时不强求）
+    let _ = fs::remove_dir(&dir);
 }
 
 fn remove_file_quiet(path: &Path) {
@@ -287,32 +356,58 @@ pub fn perform_uninstall(purge_config: bool) -> Result<(), String> {
         let _ = key.delete_value("Corral");
     }
 
-    // 可选：删除用户配置与围栏数据
+    // 可选：删除用户配置与围栏数据；更新缓存（下载的安装包）无论是否保留配置都应清掉
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        let local_corral = PathBuf::from(local).join("Corral");
+        let _ = fs::remove_dir_all(local_corral.join("updates"));
+        if purge_config {
+            let _ = fs::remove_dir_all(&local_corral);
+        }
+    }
     if purge_config {
         if let Some(appdata) = std::env::var_os("APPDATA") {
             let _ = fs::remove_dir_all(PathBuf::from(appdata).join("Corral"));
         }
     }
 
+    // 确认这确实是 Corral 安装目录（里面原本有 corral.exe 或 corral_dock.dll）：
+    // 卸载器只是被拷到桌面 / 下载目录等别处运行时，绝不能把所在整个目录递归删掉
+    let install_dir_like = corral.exists() || dir.join("corral_dock.dll").exists();
     // 主程序直接删除；卸载程序自身与安装目录安排在退出后清理
     if corral.exists() {
         fs::remove_file(&corral).map_err(|e| format!("删除 corral.exe 失败: {e}"))?;
     }
     let _ = fs::remove_file(dir.join("corral_dock.dll"));
     schedule_delete(&exe);
-    schedule_delete(&dir);
+    if install_dir_like {
+        schedule_delete(&dir);
+    }
 
     // 再启动一个隐藏 cmd：等本进程退出后删除安装目录（包括正在运行的 uninstall.exe）
+    // 仅当目录确实是安装目录、不是盘符根目录、且路径不含 cmd 会特殊解释的字符时才执行：
+    // - % 会被 cmd 展开成环境变量，可能把 rmdir 指向别的目录
+    // - 根目录（C:\ 等）不能递归删除
     let dir_str = dir.display().to_string();
-    let script = format!(
-        "ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"{}\"",
-        dir_str.trim_end_matches('\\')
-    );
-    let _ = Command::new("cmd.exe")
-        .arg("/C")
-        .raw_arg(script)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    let trimmed = dir_str.trim_end_matches(['\\', '/']);
+    let is_drive_root = trimmed.len() <= 3 && trimmed.ends_with(':');
+    let cmd_safe = !dir_str.is_empty()
+        && !dir_str.contains(['%', '"', '\r', '\n'])
+        && Path::new(&dir_str).parent().is_some()
+        && !is_drive_root;
+    if install_dir_like && cmd_safe {
+        let script = format!(
+            "ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"{}\"",
+            trimmed
+        );
+        // /D 禁用 AutoRun（HKCU\...\Command Processor\AutoRun），避免用户注册表里的自动命令被顺带执行
+        let _ = Command::new("cmd.exe")
+            .args(["/D", "/C"])
+            .raw_arg(script)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
 
     Ok(())
 }

@@ -594,7 +594,16 @@ pub(crate) unsafe fn open_shared() {
         }
         let p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
         if !p.Value.is_null() {
-            SHARED.store(p.Value as isize, Ordering::Release);
+            // 映射可能由其它进程先创建（同名 Local\ 对象）：校验视图确实是完整 SHARED_TOTAL 大小，
+            // 避免恶意 / 残缺映射让 DLL 按 SharedState 读取时越过视图末尾直接崩溃
+            use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, UnmapViewOfFile, VirtualQuery};
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            let q = VirtualQuery(Some(p.Value), &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>());
+            if q >= size_of::<MEMORY_BASIC_INFORMATION>() && mbi.RegionSize >= SHARED_TOTAL {
+                SHARED.store(p.Value as isize, Ordering::Release);
+            } else {
+                let _ = UnmapViewOfFile(p);
+            }
         }
         // 句柄故意不关：映射要一直活到 explorer 退出，Corral 重启后可以直接复用
     }

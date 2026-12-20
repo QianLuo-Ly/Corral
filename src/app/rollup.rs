@@ -170,6 +170,31 @@ impl App {
                 }
             }
         }
+        // Tab 组非激活成员跳过悬停卷折：把激活成员刚定下的折叠态同步给同组全部成员，
+        // 保证共享面板状态一致（拆组 / 删除激活成员时不会露出过期折叠态）
+        let mut align: Vec<(u32, bool)> = Vec::new();
+        {
+            let mut seen: HashSet<u32> = HashSet::new();
+            for f in &self.cfg.fences {
+                if f.tab_group == 0 || !seen.insert(f.tab_group) {
+                    continue;
+                }
+                if !crate::app::tabs::tab_group_valid(f.tab_group, &self.cfg.fences) {
+                    continue;
+                }
+                let active = crate::app::tabs::resolve_active(f.tab_group, &self.cfg.fences, &self.tab_active);
+                if let Some(collapsed) = self.cfg.fences.iter().find(|g| g.id == active).map(|g| g.collapsed) {
+                    align.push((f.tab_group, collapsed));
+                }
+            }
+        }
+        for (group, collapsed) in align {
+            for f in &mut self.cfg.fences {
+                if f.tab_group == group {
+                    f.collapsed = collapsed;
+                }
+            }
+        }
         for (id, from, to) in pending {
             let expanding = to > from;
             // 动画时长与缓动对标 Fences 7 真机实测：展开 ~270ms、收起 ~280ms，ease-in-out

@@ -175,6 +175,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_DISPLAYCHANGE => {
                 // 独立模式 / 挂载态下围栏窗口也能收到广播：刷新显示器拓扑并重绘（幂等）
                 crate::platform::handle_display_change();
+                crate::platform::refresh_wallpaper_if_changed();
                 return LRESULT(0);
             }
             _ => {}
@@ -251,28 +252,14 @@ pub fn run() -> Result<()> {
         crate::dock::flush();
 
         let has_desk = app::app().borrow().desk.is_some();
-        let mut kb_hook = None;
-        // 线程定时器（hwnd = NULL）由系统分配实际 ID，未必等于传入的 nIDEvent，后续按返回值匹配
-        let mut timer_id = 0usize;
+        // 桌面已就绪：安装低层钩子 + 同步/看门狗定时器；未就绪（开机自启早于 explorer / 登出重登）：
+        // 保持纯窗口模式但开 1s 一拍的延迟接入重试，explorer 就绪后由 reattach_desktop 自动接管
         if has_desk {
-            // 低层鼠标钩子：围栏在桌面图标之下，空白区域的点击/拖动/右键由这里截获
-            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) {
-                Ok(h) => {
-                    MOUSE_HOOK.store(h.0 as isize, Ordering::Release);
-                    HOOK_LAST_EVENT.store(GetTickCount64(), Ordering::Relaxed);
-                }
-                Err(e) => log_error!("安装鼠标钩子失败: {e}"),
-            }
-            // 低层键盘钩子：仅在右键拖框期间截获 ESC 取消
-            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0) {
-                Ok(h) => kb_hook = Some(h),
-                Err(e) => log_error!("安装键盘钩子失败: {e}"),
-            }
-            timer_id = SetTimer(None, TIMER_SYNC, 1500, None);
+            install_desk_runtime();
+        } else {
+            log_warn!("桌面图标层尚未就绪，暂以纯窗口模式运行，等待 Explorer 就绪后自动接入");
+            start_attach_timer();
         }
-        // 看门狗每 200ms 检查一次钩子是否被系统摘掉 / 清理残留按下态；
-        // 光标维持（15ms）与卷帘动画（16ms）定时器挂在托盘窗口上按需启停，空闲时完全不唤醒
-        let watchdog_timer_id = if has_desk { SetTimer(None, TIMER_WATCHDOG, 200, None) } else { 0 };
 
         let mut msg = MSG::default();
         let mut wall_poll: u32 = 0;
@@ -281,12 +268,9 @@ pub fn run() -> Result<()> {
             if r.0 <= 0 {
                 break;
             }
-            // 线程级定时器：轮询桌面图标变化 + 钩子看门狗
+            // 线程级定时器：轮询桌面图标变化 + 钩子看门狗 + 延迟接入重试
             if msg.hwnd.0.is_null() {
-                if msg.message == WM_TIMER
-                    && watchdog_timer_id != 0
-                    && msg.wParam.0 == watchdog_timer_id
-                {
+                if msg.message == WM_TIMER && msg.wParam.0 == WATCHDOG_TIMER_ID.load(Ordering::Relaxed) {
                     tick_hover_watchdog();
                     // Explorer 重启后桌面窗口失效：自动重连并重建围栏窗口（内部限频 1s）
                     reattach_desktop();
@@ -298,9 +282,11 @@ pub fn run() -> Result<()> {
                     }
                     continue;
                 }
-                if msg.message == WM_TIMER && timer_id != 0 && msg.wParam.0 == timer_id {
+                if msg.message == WM_TIMER && msg.wParam.0 == SYNC_TIMER_ID.load(Ordering::Relaxed) {
                     // 告诉 explorer 里的绘制钩子 Corral 还活着（它据此判断钉住的图标是否还有效）
                     crate::dock::heartbeat();
+                    // Explorer 重启 / 登录早期 Shell 视图接口可能晚于桌面窗口就绪：每拍补拿一次
+                    retry_desktop_view();
                     // 图标按下/拖放落位复核期间绝不跑全量轮询：否则轮询会抢在归属判定前
                     // 把刚拖出去的图标拽回围栏，或把刚拖进来的图标摆回旧位置
                     if !desktop_drag_pending() {
@@ -330,22 +316,16 @@ pub fn run() -> Result<()> {
                     ensure_mounted_zorder();
                     // 每 4 拍（约 6s）低频检查一次显示器拓扑 / 分辨率 / 工作区变化（WM_DISPLAYCHANGE 之外兜底），
                     // 以及壁纸是否更换；两者都要读注册表 / 枚举显示器，不必每 1.5s 都做
-                    let mut wall_changed = false;
                     if wall_poll.is_multiple_of(4) {
                         crate::platform::handle_display_change();
-                        let mut a = app::app().borrow_mut();
-                        wall_changed = match a.wallpaper.as_mut() {
-                            Some(w) => w.refresh_if_changed(),
-                            None => false,
-                        };
+                        crate::platform::refresh_wallpaper_if_changed();
                     }
                     wall_poll = wall_poll.wrapping_add(1);
-                    if wall_changed {
-                        bump_wall_epoch();
-                        let ids: Vec<u32> = { app::app().borrow().cfg.fences.iter().map(|f| f.id).collect() };
-                        for id in ids {
-                            refresh_by_id(id);
-                        }
+                }
+                if msg.message == WM_TIMER && msg.wParam.0 == ATTACH_TIMER_ID.load(Ordering::Relaxed) {
+                    // 纯窗口模式：Explorer 桌面就绪后延迟接入（限频 1s；成功接入后停表）
+                    if reattach_desktop() {
+                        stop_attach_timer();
                     }
                 }
                 continue;
@@ -356,19 +336,7 @@ pub fn run() -> Result<()> {
 
         // 消息循环结束（退出）时务必恢复桌面 ListView 的原始形状
         clear_icon_clipping();
-        if timer_id != 0 {
-            let _ = KillTimer(None, timer_id);
-        }
-        if watchdog_timer_id != 0 {
-            let _ = KillTimer(None, watchdog_timer_id);
-        }
-        let hook_handle = MOUSE_HOOK.swap(0, Ordering::AcqRel);
-        if hook_handle != 0 {
-            let _ = UnhookWindowsHookEx(HHOOK(hook_handle as *mut c_void));
-        }
-        if let Some(h) = kb_hook {
-            let _ = UnhookWindowsHookEx(h);
-        }
+        uninstall_desk_runtime();
         app::app().borrow().save();
     }
     Ok(())

@@ -108,6 +108,8 @@ pub(crate) const TIMER_ROLLUP: usize = 9;
 pub(crate) const TIMER_REFLOW: usize = 10;
 /// 面板双缓冲占满时推迟的刷新重投（托盘窗口级，仅在推迟期间短暂运行）
 pub(crate) const TIMER_REFRESH_RETRY: usize = 11;
+/// 启动时桌面图标层尚未就绪（开机自启早于 explorer / 登出重登）时的延迟接入重试（线程级，1s 一拍，接入后停掉）
+pub(crate) const TIMER_ATTACH: usize = 12;
 
 /// 拖动时合并刷新消息：已有未处理的刷新消息就不再投递
 pub(crate) static DRAG_DIRTY: AtomicBool = AtomicBool::new(false);

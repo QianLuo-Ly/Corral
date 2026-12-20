@@ -291,7 +291,7 @@ mod tests {
 
     fn app_with(fences: Vec<FenceConfig>) -> App {
         let cfg = Config { fences, ..Default::default() };
-        let mut app = App::new(cfg, PathBuf::new(), None, None);
+        let mut app = App::new(cfg, PathBuf::new(), None, None, crate::app::test_util::test_env());
         // 测试进程无桌面：清空真实显示器快照，桌面范围退回测试里固定的主屏尺寸 a.screen
         app.monitors.clear();
         app

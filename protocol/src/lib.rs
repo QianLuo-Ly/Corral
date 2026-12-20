@@ -100,6 +100,18 @@ impl PanelDraw {
         img_off: 0,
         bd_off: 0,
     };
+
+    /// 像素区 `[off, off + w*h*4)` 是否完整落在共享映射（`total` 字节）内。
+    /// 面板描述符来自跨进程共享内存，DLL 绘制前必须校验，避免异常描述符导致越界读。
+    pub fn pixels_fit(off: u32, w: i32, h: i32, total: usize) -> bool {
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let Some(bytes) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
+            return false;
+        };
+        (off as usize).checked_add(bytes).is_some_and(|end| end <= total)
+    }
 }
 
 /// Corral 与本 DLL 共享的裁剪状态（放在命名文件映射里，双方按同一布局读写）
@@ -170,3 +182,29 @@ pub struct SharedState {
 pub const IMG_BASE: usize = (std::mem::size_of::<SharedState>() + 15) & !15;
 /// 整个共享内存映射的字节数 = 头 + 图像区
 pub const SHARED_TOTAL: usize = IMG_BASE + IMG_REGION_BYTES;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_pixels_must_stay_inside_shared_mapping() {
+        let total = SHARED_TOTAL;
+        // 正常面板：偏移在图像区内且像素完整落在映射内
+        assert!(PanelDraw::pixels_fit(IMG_BASE as u32, 64, 32, total));
+        // 刚好贴到映射末尾仍合法，越过 1 字节即拒绝
+        let exact = (total - 4 * 4) as u32;
+        assert!(PanelDraw::pixels_fit(exact, 4, 1, total));
+        assert!(!PanelDraw::pixels_fit(exact + 1, 4, 1, total));
+        // 偏移本身越界
+        assert!(!PanelDraw::pixels_fit(total as u32, 1, 1, total));
+        assert!(!PanelDraw::pixels_fit(u32::MAX, 1, 1, total));
+        // 非正尺寸
+        assert!(!PanelDraw::pixels_fit(0, 0, 10, total));
+        assert!(!PanelDraw::pixels_fit(0, -10, 10, total));
+        assert!(!PanelDraw::pixels_fit(0, 10, -10, total));
+        // 乘法 / 加法溢出不能回绕成「看起来合法」
+        assert!(!PanelDraw::pixels_fit(8, i32::MAX, i32::MAX, total));
+        assert!(!PanelDraw::pixels_fit(u32::MAX - 8, 4, 4, total));
+    }
+}

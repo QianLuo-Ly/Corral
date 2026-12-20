@@ -41,15 +41,22 @@ fn main() {
     let (mode, silent, dir, desktop, autostart, launch, purge, _) = parse_args();
     match mode {
         Mode::Install => {
-            let opts = InstallOpts {
-                dir: dir.unwrap_or_else(ops::default_install_dir),
-                desktop,
-                autostart,
-                run: launch,
-            };
+            // 未显式指定 --dir：升级时沿用已安装目录，全新安装才用默认位置
+            let dir = dir
+                .or_else(ops::existing_install_dir)
+                .unwrap_or_else(ops::default_install_dir);
+            let opts = InstallOpts { dir, desktop, autostart, run: launch };
             if silent {
+                let run = opts.run;
+                let dir = opts.dir.clone();
                 let code = match ops::perform_install(&opts) {
-                    Ok(()) => 0,
+                    Ok(()) => {
+                        // 静默安装（含一键更新）装完自动拉起新版本
+                        if run {
+                            ops::launch_corral(&dir);
+                        }
+                        0
+                    }
                     Err(e) => {
                         eprintln!("[corral-setup] {e}");
                         1

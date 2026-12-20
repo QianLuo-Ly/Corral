@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod desktop;
 mod dock;
+mod monitors;
 mod paint;
 mod platform;
 mod text;
@@ -205,7 +206,7 @@ fn run_main() -> Result<()> {
         }
         let cfg = Config::load(&cfg_path);
         let desk = desktop::Desktop::open()?;
-        for icon in desk.read_icons().unwrap_or_default() {
+        for icon in desk.read_icons_with_lvm().unwrap_or_default() {
             let owner = cfg
                 .fences
                 .iter()
@@ -213,7 +214,9 @@ fn run_main() -> Result<()> {
                 .map(|f| format!("fence#{}", f.id))
                 .unwrap_or_else(|| "-".into());
             println!("{:>2}  {:>6},{:<6}  {:<12}  {}", icon.index, icon.x, icon.y, owner, icon.name);
-            print!("   lvm=({},{}) diff=({},{})", icon.lvm.0, icon.lvm.1, icon.lvm.0 - icon.x, icon.lvm.1 - icon.y);
+            if let Some((lx, ly)) = icon.lvm {
+                println!("   lvm=({lx},{ly}) diff=({},{})", lx - icon.x, ly - icon.y);
+            }
         }
         return Ok(());
     }
@@ -346,7 +349,7 @@ fn run_main() -> Result<()> {
         cfg = Config::first_run(sw, sh);
     }
 
-    let desk = match desktop::Desktop::open() {
+    let desk = match open_desktop_with_retry() {
         Ok(d) => {
             log_info!(
                 "桌面图标层已连接：host_origin={:?} lv_origin={:?} spacing={:?}",
@@ -380,7 +383,10 @@ fn run_main() -> Result<()> {
     } else {
         None
     };
-    let app = app::App::new(cfg, cfg_path, desk, wallpaper);
+    let env = platform::capture_screen_env();
+    let mut app = app::App::new(cfg, cfg_path, desk, wallpaper, env);
+    // 平台层注入动画定时器回调，App 不直接依赖 platform
+    app.on_need_anim_timer = Some(platform::request_anim_timer);
     app::init(app);
     {
         // 首次接管：分配归属、备份原始布局、把图标排进围栏
@@ -392,6 +398,25 @@ fn run_main() -> Result<()> {
     }
     log_info!("Corral 退出");
     r
+}
+
+/// 启动时桌面图标层偶发未就绪（开机自启 / 登出重登早于 Explorer 桌面视图创建）：短暂重试约 3 秒；
+/// 仍失败则进入纯窗口模式，由主循环里的延迟接入重试定时器在 Explorer 就绪后自动接管。
+fn open_desktop_with_retry() -> Result<desktop::Desktop> {
+    let mut last_err = None;
+    for attempt in 0..12 {
+        match desktop::Desktop::open() {
+            Ok(d) => return Ok(d),
+            Err(e) => {
+                if attempt == 0 {
+                    log_warn!("桌面图标层暂未就绪，等待 Explorer 准备桌面视图…（{e:#}）");
+                }
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("桌面图标层未就绪")))
 }
 
 /// 是否已有 Corral 实例在跑：挂载态下围栏窗口是 Progman 的子窗口，FindWindow 找不到，

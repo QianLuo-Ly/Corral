@@ -5,22 +5,7 @@ use super::*;
 // ---------------------------------------------------------------- 字体
 
 pub(super) fn label_font(px: i32) -> HFONT {
-    static F: OnceLock<Mutex<(i32, isize)>> = OnceLock::new();
-    let m = F.get_or_init(|| Mutex::new((0, 0)));
-    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
-    if g.0 == px && g.1 != 0 {
-        return HFONT(g.1 as *mut c_void);
-    }
-    if g.1 != 0 {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(g.1 as *mut c_void));
-        }
-        g.1 = 0;
-    }
-    let hf = unsafe { create_font("Microsoft YaHei", px, 400) };
-    g.0 = px;
-    g.1 = hf.0 as isize;
-    hf
+    cached_font("Microsoft YaHei", px, 400)
 }
 
 // ---------------------------------------------------------------- 绘制

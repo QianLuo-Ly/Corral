@@ -276,7 +276,7 @@ pub fn fit_label(text: &str, max_px: f32, measure: &dyn Fn(&str) -> f32) -> Stri
 /// - 左右各让出 `TAB_SIDE_PAD`（悬停控件区）；
 /// - 标签文本先各自按 `TAB_MAX_TEXT_PX` 截断自然宽度 = 文本宽 + 两侧 `TAB_PAD_X`（下限 `TAB_MIN_W`）；
 /// - 总宽（含间距）不超过可用宽度时整排水平居中；
-/// - 超出时所有标签等宽收缩分摊（每个至少 `TAB_MIN_W`，再多也保证全部标签都能被点到），文本按各自宽度截断加省略号。
+/// - 超出时所有标签等宽收缩分摊（成员很多时先压缩间距再压宽度，保证标签条整体不越出围栏），文本按各自宽度截断加省略号。
 pub fn layout_tabs(w: i32, labels: &[(u32, String)], measure: &dyn Fn(&str) -> f32) -> Vec<TabRect> {
     let n = labels.len();
     if n == 0 {
@@ -296,12 +296,19 @@ pub fn layout_tabs(w: i32, labels: &[(u32, String)], measure: &dyn Fn(&str) -> f
     }
     let gaps = (n as i32 - 1).max(0) * TAB_GAP;
     let total: i32 = want.iter().sum::<i32>() + gaps;
-    let (start, widths, shrunk): (i32, Vec<i32>, bool) = if total <= avail {
-        (TAB_SIDE_PAD + (avail - total) / 2, want, false)
+    let (start, widths, gap, shrunk): (i32, Vec<i32>, i32, bool) = if total <= avail {
+        (TAB_SIDE_PAD + (avail - total) / 2, want, TAB_GAP, false)
     } else {
-        // 等宽收缩分摊可用宽度：所有标签都保留（保证任意成员标签都能点到），文本按各自宽度截断
-        let each = ((avail - gaps) / n as i32).max(1);
-        (TAB_SIDE_PAD, vec![each; n], true)
+        // 等宽收缩分摊可用宽度：所有标签都保留（保证任意成员标签都能点到），文本按各自宽度截断。
+        // 可用宽度连「1px 标签 + 间距」都放不下（成员极多）时先把标签间距压到 0 再算宽度，
+        // 保证标签条整体不越出围栏矩形（越出的标签既画不出来也点不到）。
+        let mut gap = TAB_GAP;
+        let mut each = ((avail - gaps) / n as i32).max(1);
+        if each * n as i32 + gaps > avail {
+            gap = 0;
+            each = (avail / n as i32).max(1);
+        }
+        (TAB_SIDE_PAD, vec![each; n], gap, true)
     };
     let mut out = Vec::with_capacity(n);
     let mut x = start;
@@ -319,7 +326,7 @@ pub fn layout_tabs(w: i32, labels: &[(u32, String)], measure: &dyn Fn(&str) -> f
             w: tw,
             label,
         });
-        x += tw + TAB_GAP;
+        x += tw + gap;
     }
     out
 }
@@ -347,6 +354,15 @@ impl App {
 
     /// 重新校验标签组一致性（成员 <2 / 跨页拆组）并清理失效激活记录；返回是否有围栏 `tab_group` 变化。
     pub fn normalize_tab_groups(&mut self) -> bool {
+        // 拆组（成员 <2 / 跨页）前先把各组激活成员的折叠态同步给全组，
+        // 被拆成独立围栏的成员才不会带着过期的折叠态突然展开 / 收起
+        let groups: Vec<u32> = {
+            let mut seen = HashSet::new();
+            self.cfg.fences.iter().map(|f| f.tab_group).filter(|g| *g != 0 && seen.insert(*g)).collect()
+        };
+        for g in groups {
+            self.sync_group_collapsed_from_active(g);
+        }
         let changed = normalize_groups(&mut self.cfg.fences);
         self.prune_tab_active();
         changed
@@ -358,9 +374,9 @@ impl App {
         if !tab_group_valid(group, &self.cfg.fences) {
             return false;
         }
-        let Some(pos) = self.cfg.fences.iter().position(|f| f.id == member_id && f.tab_group == group) else {
+        if !self.cfg.fences.iter().any(|f| f.id == member_id && f.tab_group == group) {
             return false;
-        };
+        }
         let old = self.tab_active_id(group, &self.cfg.fences);
         if old == member_id {
             return false;
@@ -372,7 +388,13 @@ impl App {
             .find(|f| f.id == old)
             .map(|f| f.collapsed)
             .unwrap_or(false);
-        self.cfg.fences[pos].collapsed = old_collapsed;
+        // 共享面板同一份折叠态：全组成员一起对齐到切换前激活成员的状态，
+        // 非激活成员不能残留旧值（否则之后拆组 / 删掉激活成员时显隐会跳变）
+        for f in &mut self.cfg.fences {
+            if f.tab_group == group {
+                f.collapsed = old_collapsed;
+            }
+        }
         self.tab_active.insert(group, member_id);
         true
     }
@@ -385,6 +407,9 @@ impl App {
         if group == 0 {
             return Vec::new();
         }
+        // 拆组前把激活成员的折叠态同步给同组全部成员：非激活成员平时不参与卷折，
+        // 折叠态可能过期，拆组后各自独立显示，必须沿用同一份共享折叠态
+        self.sync_group_collapsed_from_active(group);
         let members = ungroup(&mut self.cfg.fences, group);
         self.tab_active.remove(&group);
         self.prune_tab_active();
@@ -392,6 +417,24 @@ impl App {
             self.save();
         }
         members
+    }
+
+    /// 把标签组激活成员的折叠态同步给同组所有成员（组无效或无成员时无操作）。
+    /// 共享面板只有一份折叠态：非激活成员跳过悬停卷折，容易残留旧值，
+    /// 切换激活成员 / 拆组 / 删除成员 / 规范化之前都要靠它对齐。
+    pub fn sync_group_collapsed_from_active(&mut self, group: u32) {
+        if group == 0 || !tab_group_valid(group, &self.cfg.fences) {
+            return;
+        }
+        let active = resolve_active(group, &self.cfg.fences, &self.tab_active);
+        let Some(collapsed) = self.cfg.fences.iter().find(|f| f.id == active).map(|f| f.collapsed) else {
+            return;
+        };
+        for f in &mut self.cfg.fences {
+            if f.tab_group == group {
+                f.collapsed = collapsed;
+            }
+        }
     }
 
     /// 把 (x, y, w, h, collapsed) 从 `source_id` 同步给同组全部成员（几何联动；非有效组只动自己）。
@@ -899,5 +942,145 @@ mod tests {
         assert!(app.cfg.fences.iter().all(|f| f.tab_group == 0));
         assert!(app.tab_active.is_empty());
         assert_eq!((app.fence(1).unwrap().x, app.fence(1).unwrap().y), (f1.x, f1.y));
+    }
+
+    #[test]
+    fn layout_tabs_many_labels_stay_inside_fence_when_gap_must_shrink() {
+        let measure = |s: &str| s.chars().count() as f32 * 10.0;
+        // 最小宽度围栏 200：可用 136px；60 个标签按「2px 间距 + 至少 1px 宽」会占 178px 越界
+        let labels: Vec<(u32, String)> = (0..60).map(|i| (i + 1, format!("成员{i}"))).collect();
+        let rects = layout_tabs(200, &labels, &measure);
+        assert_eq!(rects.len(), 60);
+        for (i, r) in rects.iter().enumerate() {
+            assert!(r.w >= 1, "标签宽度至少 1px: {r:?}");
+            assert!(r.x >= TAB_SIDE_PAD, "越出左侧留白: {r:?}");
+            assert!(r.x + r.w <= 200 - TAB_SIDE_PAD, "越出右侧留白: {r:?}");
+            if i > 0 {
+                assert!(r.x >= rects[i - 1].x + rects[i - 1].w, "标签重叠: {r:?}");
+            }
+        }
+        // 每个成员 id 都还在标签条上（可点击切换）
+        assert!(labels.iter().all(|(id, _)| rects.iter().any(|r| r.id == *id)));
+    }
+
+    #[test]
+    fn switching_or_ungrouping_syncs_shared_collapsed_to_all_members() {
+        let mut app = grouped_app();
+        app.tab_active.insert(9, 1);
+        // 激活成员被卷起，非激活成员还留着旧折叠态
+        app.cfg.fences[0].collapsed = true;
+        app.cfg.fences[1].collapsed = false;
+        assert!(app.set_tab_active(9, 2));
+        assert!(app.cfg.fences.iter().all(|f| f.collapsed), "切标签后全组折叠态应一致");
+        // 模拟展开后再次只保留一个成员的不同折叠态，再拆组
+        app.cfg.fences[1].collapsed = false;
+        let members = app.ungroup_tabs(1);
+        assert_eq!(members.len(), 2);
+        assert!(app.cfg.fences.iter().all(|f| !f.collapsed), "拆组后所有成员沿用激活成员折叠态");
+        // 跨页拆组同样对齐
+        let mut app = grouped_app();
+        let pid = app.add_page();
+        app.cfg.fences[0].collapsed = true;
+        app.cfg.fences[1].collapsed = false;
+        let g = app.cfg.fences[0].tab_group;
+        app.tab_active.insert(g, 1);
+        assert!(app.assign_fence_page(2, pid));
+        assert!(app.cfg.fences.iter().all(|f| f.tab_group == 0));
+        assert!(app.cfg.fences.iter().all(|f| f.collapsed), "跨页拆组后折叠态也应一致");
+    }
+
+    #[test]
+    fn refresh_rollup_keeps_group_members_collapsed_in_sync() {
+        use crate::config::set_edge_tops;
+        let mut app = grouped_app();
+        for f in &mut app.cfg.fences {
+            f.y = 0;
+        }
+        set_edge_tops(vec![0]);
+        app.cfg.settings.rollup_enabled = true;
+        // 悬停激活成员 → 展开，非激活成员也同步成展开
+        app.refresh_rollup(1);
+        assert!(app.cfg.fences.iter().all(|f| !f.collapsed));
+        assert!(app.cfg.fences.iter().all(|f| f.collapsed == app.cfg.fences[0].collapsed));
+        // 移开悬停 → 卷起，全组一致
+        app.rollup_anims.clear();
+        app.refresh_rollup(0);
+        assert!(app.cfg.fences.iter().all(|f| f.collapsed));
+    }
+
+    #[test]
+    fn switching_tabs_takes_collapsed_from_previous_active_and_rejects_foreign_member() {
+        let mut app = grouped_app();
+        // 第三个围栏在别的组里：不能把它设进 9 号组
+        let mut other = fence(3, 800, 100, 300, 200, 1);
+        other.tab_group = 12;
+        let mut other2 = fence(4, 800, 100, 300, 200, 1);
+        other2.tab_group = 12;
+        app.cfg.fences.push(other);
+        app.cfg.fences.push(other2);
+        app.tab_active.insert(9, 1);
+        app.cfg.fences[0].collapsed = true; // 当前激活成员 1 已折叠
+        app.cfg.fences[1].collapsed = false; // 非激活成员残留旧值
+        assert!(!app.set_tab_active(9, 3), "别组成员不能设为激活");
+        assert!(!app.set_tab_active(9, 0));
+        assert!(!app.set_tab_active(10, 1), "无效组不能切换");
+        // 切到 2：沿用切换前激活成员 1 的折叠态 true 给全组（其余无关组不受影响）
+        assert!(app.set_tab_active(9, 2));
+        assert!(app.cfg.fences[..2].iter().all(|f| f.collapsed));
+        assert!(app.cfg.fences[2..].iter().all(|f| !f.collapsed));
+        // 激活成员 2 展开后切回 1：全组跟随展开
+        app.cfg.fences[1].collapsed = false;
+        assert!(app.set_tab_active(9, 1));
+        assert!(app.cfg.fences[..2].iter().all(|f| !f.collapsed));
+    }
+
+    #[test]
+    fn normalize_and_next_group_id_boundaries() {
+        let mut fences = vec![
+            FenceConfig { id: 1, tab_group: 4, ..Default::default() },
+            FenceConfig { id: 2, tab_group: 4, ..Default::default() },
+        ];
+        assert_eq!(next_group_id(&fences), 5);
+        // 中间有空号也取最大值 +1，保证不会与现有组冲突
+        fences[1].tab_group = 9;
+        assert_eq!(next_group_id(&fences), 10);
+        // 达到上限 1_000_000 后再无可用组 id → 0（调用方拒绝新建组）
+        let capped = vec![FenceConfig { id: 1, tab_group: 1_000_000, ..Default::default() }];
+        assert_eq!(next_group_id(&capped), 0);
+        // normalize_groups：跨页 / 单成员清理，返回是否有变化；幂等
+        let mut mixed = vec![
+            FenceConfig { id: 1, tab_group: 3, page: 0, ..Default::default() },
+            FenceConfig { id: 2, tab_group: 3, page: 0, ..Default::default() },
+            FenceConfig { id: 3, tab_group: 3, page: 1, ..Default::default() },
+            FenceConfig { id: 4, tab_group: 8, page: 0, ..Default::default() },
+        ];
+        assert!(normalize_groups(&mut mixed));
+        assert!(mixed.iter().all(|f| f.tab_group == 0));
+        assert!(!normalize_groups(&mut mixed));
+    }
+
+    #[test]
+    fn ensure_tab_group_fits_moves_group_up_inside_work_and_caps_to_work_height() {
+        // 围栏放在工作区底部：长高后底边超出 1080 → 整组上移，仍完整留在工作区
+        let mut a = fence(1, 100, 900, 206, 120, 2);
+        a.tab_group = 3;
+        let mut b = fence(2, 100, 900, 206, 120, 20);
+        b.tab_group = 3;
+        let mut app = app_with(vec![a, b]);
+        assert!(app.ensure_tab_group_fits(3, None));
+        let f1 = app.fence(1).unwrap().clone();
+        let f2 = app.fence(2).unwrap().clone();
+        assert_eq!((f1.x, f1.y, f1.w, f1.h), (f2.x, f2.y, f2.w, f2.h));
+        assert!(f1.y >= 0 && f1.y + f1.h <= 1080, "长高后必须完整在工作区内: {f1:?}");
+        // 图标极多需要的理想高度超过工作区高度：高度封顶在工作区高度，不越界
+        let mut c = fence(1, 100, 900, 206, 120, 2);
+        c.tab_group = 3;
+        let mut d = fence(2, 100, 900, 206, 120, 500);
+        d.tab_group = 3;
+        let mut app = app_with(vec![c, d]);
+        let _ = app.ensure_tab_group_fits(3, Some(2));
+        let f = app.fence(1).unwrap().clone();
+        assert_eq!(f.h, 1080);
+        assert_eq!(f.y, 0);
     }
 }

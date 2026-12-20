@@ -143,6 +143,17 @@ pub fn resolve_move_overlap<T: FenceLike>(desired: Rect, prev: (i32, i32), other
         x = nx;
         y = ny;
     }
+    // 多块围栏围成的窄缝里左右推挤会来回振荡、12 轮仍重叠：此时退回拖动前（合法）位置，
+    // 绝不停在与邻居重叠的状态——否则拖动会让两块围栏叠在一起
+    let cur = (x, y, w, h);
+    if others.iter().any(|o| overlaps(cur, o.rect())) {
+        let bx = prev.0.clamp(work.0, max_x);
+        let by = prev.1.clamp(work.1, max_y);
+        let back = (bx, by, w, h);
+        if !others.iter().any(|o| overlaps(back, o.rect())) {
+            return back;
+        }
+    }
     (x, y, w, h)
 }
 
@@ -207,7 +218,9 @@ pub fn find_free_spot<T: FenceLike>(pref: Rect, others: &[T], work: WorkArea) ->
     // 非贴顶围栏不要被"就近"摆到顶边卷折区里，除非首选位置本身就在顶边。
     // 顶边相对 work.1 计算，兼容副屏负坐标 / 上下错位的显示器工作区。
     let top = work.1;
-    let y_floor = if pref.1 <= top + EDGE_SNAP { top } else { top + EDGE_SNAP + 1 };
+    // 只有「首选位置本身就在顶边吸附带内」才允许落到顶边卷折区；远在工作区上方
+    // （例如从已拔掉的副屏遗留的负 y）仍按普通位置钳进工作区，不能被当成贴顶围栏
+    let y_floor = if (pref.1 - top).abs() <= EDGE_SNAP { top } else { top + EDGE_SNAP + 1 };
     let max_y = max_y.max(y_floor);
     let px = pref.0.clamp(work.0, max_x);
     let py = pref.1.clamp(y_floor, max_y);
@@ -382,6 +395,23 @@ mod tests {
     }
 
     #[test]
+    fn find_free_spot_treats_far_above_pref_as_non_top() {
+        // 首选 y 远在工作区上方（残留负坐标/拔屏遗留）：不是贴顶围栏，不能落进顶边卷折带
+        let r = find_free_spot((100, -100, 300, 200), &[] as &[FenceConfig], WORK);
+        assert_eq!(r, (100, EDGE_SNAP + 1, 300, 200));
+        let r = find_free_spot((100, -4096, 300, 200), &[] as &[FenceConfig], WORK);
+        assert_eq!(r.1, EDGE_SNAP + 1);
+        // 首选本身就在顶边吸附带内（含略高于顶边）→ 允许贴顶
+        for y in [0, 4, EDGE_SNAP, -3, -EDGE_SNAP] {
+            let r = find_free_spot((100, y, 300, 200), &[] as &[FenceConfig], WORK);
+            assert_eq!(r.1, y.max(0), "y={y} 应留在顶边吸附带内（钳进工作区但不被踢出顶边）");
+            assert!(r.1 <= EDGE_SNAP, "y={y} 不该被推到非顶边位置");
+        }
+        let r = find_free_spot((100, EDGE_SNAP + 1, 300, 200), &[] as &[FenceConfig], WORK);
+        assert_eq!(r.1, EDGE_SNAP + 1);
+    }
+
+    #[test]
     fn find_free_spot_uses_secondary_monitor_work_with_negative_origin() {
         // 左置副屏工作区：负坐标、底部扣任务栏
         let work = (-1920, 0, 0, 1040);
@@ -396,5 +426,66 @@ mod tests {
         assert_eq!(r, (-1500, -200, 300, 200), "首选本身在顶边时应贴屏顶而不是 y=9");
         let r = find_free_spot((-1500, 50, 300, 200), &[] as &[FenceConfig], work_top);
         assert!(r.1 > work_top.1 + EDGE_SNAP && r.1 + r.3 <= work_top.3, "{r:?}");
+    }
+
+    #[test]
+    fn move_overlap_resolution_from_valid_start_never_leaves_overlap() {
+        // 三块围栏围成凹形：从任意合法起点拖到任意目标位置，结果都不得与别块重叠且落在工作区内
+        let others = vec![fc(2, 100, 100, 200, 200), fc(3, 320, 100, 200, 200), fc(4, 200, 320, 220, 200)];
+        let (w, h) = (180, 180);
+        let clear = |x: i32, y: i32| {
+            let r = (x, y, w, h);
+            x >= 0
+                && y >= 0
+                && x + w <= 1920
+                && y + h <= 1080
+                && others.iter().all(|o| !overlaps(r, fence_rect(o)))
+        };
+        let mut prevs: Vec<(i32, i32)> = Vec::new();
+        for y in (0..=1080 - h).step_by(60) {
+            for x in (0..=1920 - w).step_by(60) {
+                if clear(x, y) {
+                    prevs.push((x, y));
+                }
+            }
+        }
+        assert!(prevs.len() > 10, "测试前置：必须存在足够多合法起点");
+        for &(dx, dy) in &[(100, 120), (250, 120), (330, 140), (210, 340), (500, 100), (90, 500), (1100, 700)] {
+            for &(px, py) in &prevs {
+                let r = resolve_move_overlap((dx, dy, w, h), (px, py), &others, WORK);
+                assert!(r.0 >= 0 && r.0 + w <= 1920 && r.1 >= 0 && r.1 + h <= 1080, "越出工作区: {r:?}");
+                assert!(
+                    !others.iter().any(|o| overlaps(r, fence_rect(o))),
+                    "移动后仍重叠 {r:?}（期望 {dx},{dy} 起点 {px},{py}）"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resize_hits_common_neighbor_without_overlap() {
+        // 单独一块邻居时，缩放被拖的边精确停在邻居边缘
+        let others = vec![fc(2, 400, 80, 200, 400)];
+        // 起点矩形 (60,80,260,200) 不重叠邻居；拉右边到 460 撞到邻居左缘 400
+        let (l, t, r, b) = resolve_resize_overlap(60, 80, 460, 280, EDGE_R, &others, WORK);
+        assert_eq!((r, l, t, b), (400, 60, 80, 280));
+        // 拉底边撞到下方邻居上缘 400
+        let below = vec![fc(2, 60, 400, 260, 200)];
+        let (l, t, r, b) = resolve_resize_overlap(60, 80, 320, 480, EDGE_B, &below, WORK);
+        assert_eq!((b, l, t, r), (400, 60, 80, 320));
+        // 从上向下拉顶边撞邻居下缘：被挡在 80，不压进邻居
+        let above = vec![fc(2, 60, 20, 260, 60)];
+        let (l, t, r, b) = resolve_resize_overlap(60, 40, 320, 280, EDGE_T, &above, WORK);
+        assert_eq!((l, t, r, b), (60, 80, 320, 280));
+    }
+
+    #[test]
+    fn find_free_spot_when_completely_crowded_falls_back_inside_work() {
+        // 工作区被一块同尺寸大围栏完全占满：找不到空位时应退回钳制后的首选（仍在工作区内）
+        let others = vec![fc(2, 0, 0, 1920, 1080)];
+        let r = find_free_spot((50, 50, 300, 200), &others, WORK);
+        assert_eq!(r, (50, 50, 300, 200), "极端拥挤时退回钳制后的首选位置，不越出工作区");
+        let r = find_free_spot((-500, 5000, 300, 200), &others, WORK);
+        assert_eq!(r, (0, 880, 300, 200));
     }
 }

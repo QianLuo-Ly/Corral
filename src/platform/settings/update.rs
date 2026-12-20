@@ -22,6 +22,14 @@ use windows::core::PCWSTR;
 
 const GH_ACCEPT: &str = "application/vnd.github+json";
 
+/// 安装包体积上限：防止异常 / 恶意服务器无限流把磁盘写满
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Windows 保留设备名：即使带扩展名（CON.exe）也不能作为文件名
+const RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// GitHub Release 里可下载的安装包资产
 #[derive(Clone)]
 pub(crate) struct Asset {
@@ -270,6 +278,45 @@ fn resolve_url(base: &str, location: &str) -> String {
     }
 }
 
+/// 是否为 https:// 开头的地址（忽略大小写）
+fn scheme_is_https(url: &str) -> bool {
+    url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+/// 是否带显式协议前缀（`scheme:`，RFC 3986 形式）。用于识别 `file:` / `javascript:` 等
+/// 非 http(s) 重定向目标——`resolve_url` 只认 http(s)，不识别的话会把它们当相对路径拼到站点后面。
+fn has_explicit_scheme(s: &str) -> bool {
+    let Some(colon) = s.find(':') else { return false };
+    let scheme = &s[..colon];
+    let mut it = scheme.chars();
+    it.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && it.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// 解析重定向目标并做安全校验：
+/// - 目标必须是合法的 http(s) 绝对地址（file: / javascript: 等协议一律拒绝）；
+/// - 当前是 HTTPS 而目标是明文 HTTP 时拒绝：防止中间人把 API / 下载降级到明文，令牌与安装包都不该走明文。
+fn resolve_redirect(cur: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if strip_scheme(loc).is_none() && has_explicit_scheme(loc) {
+        return Err(format!("拒绝非 http(s) 协议的重定向：{loc}"));
+    }
+    let next = resolve_url(cur, loc);
+    let Some((host, _, _, secure)) = parse_url(&next) else {
+        return Err(format!("拒绝无效的重定向地址：{next}"));
+    };
+    if scheme_is_https(cur) && !secure {
+        return Err(format!("拒绝从 HTTPS 降级到明文 HTTP 的重定向（{host}）"));
+    }
+    Ok(next)
+}
+
+/// 浏览器可安全打开的外部链接：只允许 http:// / https://
+/// （页面链接来自 Release 元数据或自定义更新清单，不能把 file: / 自定义协议交给系统外壳去执行）
+pub(super) fn safe_browser_url(url: &str) -> bool {
+    parse_url(url).is_some()
+}
+
 // ---------------------------------------------------------------- 令牌
 
 fn clean_token(t: &str) -> String {
@@ -320,8 +367,9 @@ struct Resp {
 
 unsafe fn read_body_all(req: RawHandle, max: usize) -> Result<Vec<u8>, String> {
     let mut body: Vec<u8> = Vec::new();
+    // 缓冲放循环外复用，避免每次读取都在栈上重新清零 8KB
+    let mut buf = [0u8; 8192];
     loop {
-        let mut buf = [0u8; 8192];
         let mut read: u32 = 0;
         if let Err(e) = unsafe {
             WinHttpReadData(req, buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len() as u32, &mut read)
@@ -490,8 +538,10 @@ fn get_text(url: &str, token: Option<&str>, accept: Option<&str>, max_body: usiz
                 headers.push_str("X-GitHub-Api-Version: 2022-11-28\r\n");
             }
         }
+        // 只把令牌发给 GitHub 主机，且必须是 HTTPS：明文 HTTP 下绝不附带 Authorization
         if let Some(t) = token.as_deref()
-            && github_host(&url) {
+            && github_host(&url)
+            && scheme_is_https(&url) {
                 headers.push_str(&format!("Authorization: Bearer {t}\r\n"));
             }
         let resp = unsafe { send_get(&url, &headers, 20000)? };
@@ -499,7 +549,7 @@ fn get_text(url: &str, token: Option<&str>, accept: Option<&str>, max_body: usiz
             let Some(loc) = resp.location.as_deref() else {
                 return Ok((resp.status, Vec::new()));
             };
-            let next = resolve_url(&url, loc);
+            let next = resolve_redirect(&url, loc)?;
             if !same_host(&url, &next) {
                 token = None;
             }
@@ -677,7 +727,8 @@ fn safe_file_name(name: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
     let s = s.trim_matches('.').to_string();
-    if s.is_empty() || s.contains("..") {
+    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if s.is_empty() || s.contains("..") || RESERVED_DEVICE_NAMES.contains(&stem.as_str()) {
         "Corral-Setup.exe".to_string()
     } else {
         s
@@ -705,6 +756,9 @@ fn download(
     let dir = updates_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败（{}）：{e}", dir.display()))?;
     let final_path = dir.join(safe_file_name(name));
+    if expected > MAX_DOWNLOAD_BYTES {
+        return Err(format!("安装包大小超过上限（{} 字节），拒绝下载", expected));
+    }
     // 之前已经下载好且大小一致的直接用，不重复下
     if expected > 0 && std::fs::metadata(&final_path).map(|m| m.len() == expected).unwrap_or(false) {
         DL_DONE.store(expected, Ordering::Relaxed);
@@ -723,8 +777,10 @@ fn download(
             "User-Agent: Corral/{}\r\nAccept: application/octet-stream\r\n",
             env!("CARGO_PKG_VERSION")
         );
+        // 只把令牌发给 GitHub 主机，且必须是 HTTPS：明文 HTTP 下绝不附带 Authorization
         if let Some(t) = token.as_deref()
-            && github_host(&url) {
+            && github_host(&url)
+            && scheme_is_https(&url) {
                 headers.push_str(&format!("Authorization: Bearer {t}\r\n"));
             }
         let resp = unsafe { send_get(&url, &headers, 30000)? };
@@ -732,7 +788,7 @@ fn download(
             let Some(loc) = resp.location.as_deref() else {
                 return Err(format!("下载重定向缺少 Location（HTTP {}）", resp.status));
             };
-            let next = resolve_url(&url, loc);
+            let next = resolve_redirect(&url, loc)?;
             if !same_host(&url, &next) {
                 token = None;
             }
@@ -755,15 +811,19 @@ fn download(
     };
     let clen = unsafe { query_content_length(resp.req.0) };
     let want = if expected > 0 { expected } else { clen.unwrap_or(0) };
+    if want > MAX_DOWNLOAD_BYTES {
+        return Err(format!("安装包大小超过上限（{want} 字节），拒绝下载"));
+    }
     if want > 0 {
         DL_TOTAL.store(want, Ordering::Relaxed);
     }
 
     let mut file = std::fs::File::create(&part_path).map_err(|e| format!("创建临时文件失败：{e}"))?;
+    // 256KB 堆缓冲循环外复用：块更大、WinHTTP 读取与文件写入调用更少，也不在每轮循环清零
+    let mut buf = vec![0u8; 256 * 1024];
     let mut total: u64 = 0;
     let mut last_post = Instant::now();
     loop {
-        let mut buf = [0u8; 65536];
         let mut read: u32 = 0;
         if let Err(e) = unsafe {
             WinHttpReadData(resp.req.0, buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len() as u32, &mut read)
@@ -781,6 +841,11 @@ fn download(
             return Err(format!("写入下载文件失败：{e}"));
         }
         total += read as u64;
+        if total > MAX_DOWNLOAD_BYTES {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("安装包超过最大允许大小（{MAX_DOWNLOAD_BYTES} 字节），已中止下载"));
+        }
         DL_DONE.store(total, Ordering::Relaxed);
         if last_post.elapsed() >= Duration::from_millis(120) {
             last_post = Instant::now();
@@ -913,5 +978,106 @@ mod tests {
         assert_eq!(safe_file_name("a/b\\c:d.exe"), "abcd.exe");
         assert_eq!(safe_file_name("..."), "Corral-Setup.exe");
         assert_eq!(safe_file_name(""), "Corral-Setup.exe");
+        // Windows 保留设备名（带不带扩展名都不行）一律回退到安全默认名
+        assert_eq!(safe_file_name("CON.exe"), "Corral-Setup.exe");
+        assert_eq!(safe_file_name("nul"), "Corral-Setup.exe");
+        assert_eq!(safe_file_name("LPT1.bat"), "Corral-Setup.exe");
+        assert_eq!(safe_file_name("COM0.exe"), "COM0.exe");
+        // 多点 / 中间带点的普通文件名不误伤
+        assert_eq!(safe_file_name("Corral-Setup-0.4.0.exe"), "Corral-Setup-0.4.0.exe");
+    }
+
+    #[test]
+    fn redirects_never_downgrade_to_plain_http_or_foreign_scheme() {
+        // HTTPS → HTTP：拒绝（无论是否同一主机）
+        assert!(resolve_redirect("https://api.github.com/repos/o/r/releases/latest", "http://api.github.com/x").is_err());
+        assert!(resolve_redirect("https://api.github.com/repos/o/r/releases/latest", "http://evil.example/x").is_err());
+        // https 下的协议相对地址自动继承 https，放行
+        assert_eq!(
+            resolve_redirect("https://api.github.com/a/b", "//objects.githubusercontent.com/x").unwrap(),
+            "https://objects.githubusercontent.com/x"
+        );
+        // 相对路径保持 https
+        assert_eq!(
+            resolve_redirect("https://api.github.com/a/b", "c").unwrap(),
+            "https://api.github.com/a/c"
+        );
+        // 非 http(s) 协议一律拒绝
+        assert!(resolve_redirect("https://api.github.com/a", "file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(resolve_redirect("https://api.github.com/a", "javascript:alert(1)").is_err());
+        assert!(resolve_redirect("https://api.github.com/a", "ftp://evil.example/x").is_err());
+        // 从 http 升到 https 允许
+        assert_eq!(resolve_redirect("http://example.com/a", "https://example.com/b").unwrap(), "https://example.com/b");
+        // 方案校验：只放行 http / https
+        assert!(safe_browser_url("https://github.com/o/r/releases"));
+        assert!(safe_browser_url("http://example.com/update.json"));
+        assert!(!safe_browser_url("file:///C:/evil.exe"));
+        assert!(!safe_browser_url("javascript:alert(1)"));
+        assert!(!safe_browser_url("ftp://example.com/x"));
+        assert!(!safe_browser_url(""));
+        // 令牌只发给 https 的 github 主机：明文 http://github.com 不满足 scheme_is_https
+        assert!(scheme_is_https("https://api.github.com/x"));
+        assert!(!scheme_is_https("http://api.github.com/x"));
+        // 两个条件必须同时成立：https 但不是 github 主机 / 是 github 主机但走 http 都不附带令牌
+        assert!(!(github_host("https://evil.example/x") && scheme_is_https("https://evil.example/x")));
+        assert!(!(github_host("http://api.github.com/x") && scheme_is_https("http://api.github.com/x")));
+        assert!(github_host("https://api.github.com/x") && scheme_is_https("https://api.github.com/x"));
+    }
+
+    #[test]
+    fn version_and_manifest_boundaries() {
+        // 段数不同按缺省 0 比较；非法段按 0；前后空白与 v 前缀忽略；相等不算更新
+        assert!(!version_gt("1.0", "1.0.0"));
+        assert!(version_gt("1.0.0.1", "1.0"));
+        assert!(version_gt("  v1.2.3 ", "1.2.2"));
+        assert!(!version_gt("1.2.x", "1.2.0"));
+        assert!(version_gt("1.2.1", "1.2.x"));
+        assert!(!version_gt("", ""));
+        // 清单：缺 version 明确报错；正常解析成功并比较是否更新
+        let err = parse_manifest(br#"{"url":"https://example.com/x"}"#);
+        assert!(err.error.is_some());
+        let r = parse_manifest(br#"{"version":"v99.0.0","url":"https://example.com/dl","notes":"notes"}"#);
+        assert!(r.error.is_none());
+        assert_eq!(r.version, "99.0.0");
+        assert_eq!(r.page_url, "https://example.com/dl");
+        assert!(r.asset.is_none());
+        assert!(r.newer, "99.0.0 应比当前版本新");
+        let r = parse_manifest(br#"{"version":"0.0.1"}"#);
+        assert!(r.error.is_none() && !r.newer, "0.0.1 不应比当前版本新");
+        assert!(parse_manifest(b"not json").error.is_some());
+        // 发布页缺少 html_url 时退回仓库 releases 页
+        let r = parse_release(br#"{"tag_name":"v0.5.0","assets":[]}"#, "o", "r");
+        assert_eq!(r.page_url, "https://github.com/o/r/releases");
+        assert!(r.asset.is_none());
+        assert!(r.newer);
+        // 缺 tag_name 报错
+        assert!(parse_release(b"{}", "o", "r").error.is_some());
+        // 资产筛选优先级：精确版本 > 其他 setup exe > 任意 exe > zip；无资产返回 None
+        let mk = |name: &str| Asset { name: name.into(), size: 1, api_url: "https://api.github.com/x".into() };
+        let assets = vec![mk("Corral-0.5.0.zip"), mk("other.exe"), mk("Corral-Setup-0.4.0.exe"), mk("Corral-Setup-0.5.0.EXE")];
+        assert_eq!(pick_asset(&assets, "0.5.0").unwrap().name, "Corral-Setup-0.5.0.EXE");
+        let assets = vec![mk("Corral-0.5.0.zip"), mk("other.exe"), mk("Corral-Setup-0.4.0.exe")];
+        assert_eq!(pick_asset(&assets, "0.5.0").unwrap().name, "Corral-Setup-0.4.0.exe");
+        let assets = vec![mk("Corral-0.5.0.zip"), mk("portable.exe")];
+        assert_eq!(pick_asset(&assets, "0.5.0").unwrap().name, "portable.exe");
+        let assets = vec![mk("Corral-0.5.0.zip")];
+        assert_eq!(pick_asset(&assets, "0.5.0").unwrap().name, "Corral-0.5.0.zip");
+        assert!(pick_asset(&[], "0.5.0").is_none());
+    }
+
+    #[test]
+    fn redirect_and_repo_validation_edges() {
+        // 相对路径基于上级目录；无路径 base 也能拼出根路径；协议相对保留 https
+        assert_eq!(resolve_url("https://a.com/updates/corral.json", "next.json"), "https://a.com/updates/next.json");
+        assert_eq!(resolve_url("https://a.com", "x.json"), "https://a.com/x.json");
+        assert_eq!(resolve_url("http://a.com/x/y", "//b.com/z"), "http://b.com/z");
+        assert_eq!(resolve_url("http://a.com/x", "https://c.com/z"), "https://c.com/z");
+        // 非法仓库形态
+        assert!(github_repo("https://github.com/o").is_none());
+        assert!(github_repo("https://gitlab.com/o/r").is_none());
+        assert!(github_repo("https://api.github.com/users/o").is_none());
+        assert!(github_repo("o/r/extra").is_none());
+        assert!(github_repo("https://github.com/坏/r").is_none());
+        assert!(github_repo("owner/").is_none());
     }
 }

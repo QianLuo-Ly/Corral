@@ -13,7 +13,7 @@
 //! 所有写入都是 append + flush，日志量很小不会成为瓶颈；写文件失败时静默忽略，绝不影响主流程。
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +36,6 @@ const FILE_SUFFIX: &str = ".log";
 
 static INIT: Once = Once::new();
 static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// panic hook 重入保护
 static IN_PANIC_HOOK: AtomicBool = AtomicBool::new(false);
 /// 异常过滤器重入保护
@@ -86,22 +85,25 @@ macro_rules! log_info {
 
 /// 日志目录（默认 `%LOCALAPPDATA%\Corral\logs`，不存在会创建）
 pub fn log_dir() -> PathBuf {
-    LOG_DIR
-        .get_or_init(|| {
-            let dir = std::env::var_os("CORRAL_LOG_DIR")
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| {
-                    let base = std::env::var_os("LOCALAPPDATA")
-                        .map(PathBuf::from)
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(std::env::temp_dir);
-                    base.join("Corral").join("logs")
-                });
-            let _ = fs::create_dir_all(&dir);
-            dir
-        })
-        .clone()
+    log_dir_ref().to_path_buf()
+}
+
+fn log_dir_ref() -> &'static Path {
+    LOG_DIR.get_or_init(|| {
+        let dir = std::env::var_os("CORRAL_LOG_DIR")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                let base = std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(std::env::temp_dir);
+                base.join("Corral").join("logs")
+            });
+        let _ = fs::create_dir_all(&dir);
+        dir
+    })
+    .as_path()
 }
 
 /// 当前这一天的日志文件路径
@@ -137,8 +139,7 @@ fn file_name(st: &SYSTEMTIME) -> String {
     )
 }
 
-fn stamp() -> String {
-    let st = unsafe { GetLocalTime() };
+fn stamp_of(st: &SYSTEMTIME) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
@@ -162,27 +163,48 @@ pub fn format_line(stamp: &str, tag: &str, pid: u32, msg: &str) -> String {
 }
 
 /// 追加写文件（一行 / 一次 emit 一把锁，写完立刻 flush，崩溃也不丢已写内容）
+#[cfg(test)]
 fn append(dir: &Path, name: &str, text: &str) -> bool {
-    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    match OpenOptions::new().create(true).append(true).open(dir.join(name)) {
-        Ok(mut f) => {
-            let _ = f.write_all(text.as_bytes());
-            let _ = f.flush();
-            true
+    append_cached(dir, name, text)
+}
+
+/// 复用打开着的日志文件句柄，跨天（路径变化）/ 写失败时自动重开；每行仍立刻 flush 保证崩溃不丢
+struct Sink {
+    path: PathBuf,
+    file: File,
+}
+static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+
+fn append_cached(dir: &Path, name: &str, text: &str) -> bool {
+    let path = dir.join(name);
+    let mut sink = match SINK.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if !matches!(sink.as_ref(), Some(s) if s.path == path) {
+        match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => *sink = Some(Sink { path, file }),
+            Err(_) => return false,
         }
-        Err(_) => false,
     }
+    let Some(s) = sink.as_mut() else { return false };
+    if s.file.write_all(text.as_bytes()).is_err() || s.file.flush().is_err() {
+        *sink = None;
+        return false;
+    }
+    true
 }
 
 /// 写一条带级别标签的记录到当天的日志文件（不碰 stderr）
 fn emit(tag: &str, msg: &str) {
-    let dir = log_dir();
-    let name = file_name(&unsafe { GetLocalTime() });
-    let line = format_line(&stamp(), tag, std::process::id(), msg);
-    if !append(&dir, &name, &line) {
+    let dir = log_dir_ref();
+    let now = unsafe { GetLocalTime() };
+    let name = file_name(&now);
+    let line = format_line(&stamp_of(&now), tag, std::process::id(), msg);
+    if !append_cached(dir, &name, &line) {
         // 目录被外部清掉了：重建一次再试
-        let _ = fs::create_dir_all(&dir);
-        let _ = append(&dir, &name, &line);
+        let _ = fs::create_dir_all(dir);
+        let _ = append_cached(dir, &name, &line);
     }
 }
 

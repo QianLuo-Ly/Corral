@@ -365,7 +365,8 @@ pub fn set_panel(pf: PanelFrame) -> bool {
         slot.drawn = true;
         d.panel_inflight = d.panel_inflight.saturating_add(1);
         d.last_panel_at = Some(Instant::now());
-        d.last_panel_ver = d.version.wrapping_add(2);
+        // 与 write_shared 的版本号推进保持一致：始终按偶数版本记账（seqlock 奇数只代表写入中）
+        d.last_panel_ver = d.version.wrapping_add(2) & !1;
         true
     }
 }

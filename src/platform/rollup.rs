@@ -66,21 +66,20 @@ pub(crate) unsafe fn update_rollup(pt: (i32, i32), drag: bool) {
             // 调试钉住中（corral.exe --hover <id>）：忽略真实鼠标，直到 --hover 0 解除
             return;
         }
-        let (enabled, hover_pad) = match app::app().try_borrow() {
-            Ok(a) => (a.cfg.settings.rollup_enabled, a.cfg.settings.rollup_hover_pad),
+        // 一次借用同时读设置与做命中；未开启卷帘直接归零（下面 swap 无变化即返回）
+        let hovered = match app::app().try_borrow() {
+            Ok(a) => {
+                if !a.cfg.settings.rollup_enabled {
+                    0
+                } else {
+                    let pad = a.cfg.settings.rollup_hover_pad.clamp(0, 40);
+                    // 命中区域与两段式选择（精确命中优先于外扩命中）见 `pick_rollup_target`
+                    app::pick_rollup_target(&a.cfg.fences, pt, pad, drag, |f| {
+                        !a.fence_quick_hidden(f) && !a.fence_page_hidden(f) && !a.fence_tab_hidden(f)
+                    })
+                }
+            }
             Err(_) => return,
-        };
-        let hovered = if !enabled {
-            0
-        } else {
-            let pad = hover_pad.clamp(0, 40);
-            let Ok(a) = app::app().try_borrow() else {
-                return;
-            };
-            // 命中区域与两段式选择（精确命中优先于外扩命中）见 `pick_rollup_target`
-            app::pick_rollup_target(&a.cfg.fences, pt, pad, drag, |f| {
-                !a.fence_quick_hidden(f) && !a.fence_page_hidden(f) && !a.fence_tab_hidden(f)
-            })
         };
         apply_rollup_hover(hovered);
     }

@@ -162,9 +162,13 @@ pub(super) enum ButtonId {
     AddRule,
     CheckUpdate,
     OpenDownload,
-    /// 更新页：下载 Release 里的安装包资产
+    /// 更新页：一键更新（下载后自动静默安装并重新启动 Corral）
+    UpdateNow,
+    /// 更新页：只下载 Release 里的安装包资产（手动安装 / 安装向导）
     DownloadUpdate,
-    /// 更新页：下载完成后运行安装程序
+    /// 更新页：下载完成后静默安装并自动重新启动 Corral
+    InstallNow,
+    /// 更新页：下载完成后打开安装向导（逐步选择安装选项）
     RunInstaller,
     OpenConfigDir,
     /// 弹出系统取色对话框写入 custom_color
@@ -236,10 +240,16 @@ pub(super) enum UpdateStatus {
     },
     Downloading {
         version: String,
+        /// true =「一键更新」：下载完成后自动静默安装并重启，不展示下载完成 / 向导按钮
+        auto: bool,
     },
     Downloaded {
         version: String,
         path: String,
+    },
+    /// 已拉起静默安装程序：安装器会关闭 Corral、替换文件并自动重新启动
+    Installing {
+        version: String,
     },
     Failed(String),
 }
@@ -996,9 +1006,17 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_APP_UPDATE_DL_DONE => {
                 let st = state_of(hwnd);
                 if !st.is_null() && lparam.0 != 0 {
+                    let auto = matches!((*st).update, UpdateStatus::Downloading { auto: true, .. });
                     let res = *Box::from_raw(lparam.0 as *mut update::DownloadResult);
                     (*st).update = match res.error {
                         Some(err) => UpdateStatus::Failed(err),
+                        None if auto => match actions::launch_silent_installer(&res.path) {
+                            Ok(()) => {
+                                log_info!("已自动启动静默安装程序：{}", res.path);
+                                UpdateStatus::Installing { version: res.version }
+                            }
+                            Err(e) => UpdateStatus::Failed(format!("启动静默安装失败：{e}")),
+                        },
                         None => UpdateStatus::Downloaded { version: res.version, path: res.path },
                     };
                     let _ = InvalidateRect(Some(hwnd), None, true);

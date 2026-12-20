@@ -97,8 +97,9 @@ pub struct IconInfo {
     /// ListView 客户区坐标
     pub x: i32,
     pub y: i32,
-    /// LVM_GETITEMPOSITION 读到的同一位置（与 Shell 视图坐标对照用）
-    pub lvm: (i32, i32),
+    /// 仅对照模式（`--dump-icons`）才读取的 ListView 坐标（LVM_GETITEMPOSITION）。
+    /// 常规同步走 Shell 视图接口时不再逐图标多查一次，省一次跨进程 SendMessageTimeout。
+    pub lvm: Option<(i32, i32)>,
 }
 
 /// 远程进程缓冲区布局：0..256 LVITEMW，512..1032 文本，1024 会冲突——分开定义
@@ -291,11 +292,13 @@ impl Desktop {
                 spacing = (75, 103);
             }
 
-            // 开机刚登录 / explorer 正忙 OLE 拖放时 Shell 视图接口会短暂不可用，
-            // 失败一次就永久退回 LVM 消息会让图标位置彻底失控；多试几次再降级
+            // 开机刚登录 / explorer 正忙 OLE 拖放时 Shell 视图接口会短暂不可用。
+            // 这里只做一次快速重试（最坏多等 200ms），不在启动路径上长时间 sleep：
+            // 仍失败时先退回 LVM 位置，运行中由同步定时器每拍调用 `ensure_view` 延迟补齐
+            // （补齐后 `retry_desktop_view` 会重新关闭自动排列 / 对齐网格并重绘）。
             let mut view = None;
             let mut last_err: Option<String> = None;
-            for attempt in 0..6 {
+            for attempt in 0..2 {
                 match ShellView::open() {
                     Ok(v) => {
                         view = Some(v);
@@ -311,7 +314,7 @@ impl Desktop {
                         } else {
                             msg
                         });
-                        if attempt < 5 {
+                        if attempt == 0 {
                             std::thread::sleep(std::time::Duration::from_millis(200));
                         }
                     }
@@ -319,7 +322,7 @@ impl Desktop {
             }
             if view.is_none() {
                 let e = last_err.unwrap_or_default();
-                log_error!("Shell 视图接口不可用（{e}），图标位置退回 LVM 消息（刷新后可能错乱）");
+                log_warn!("Shell 视图接口暂不可用（{e}），先退回 LVM 位置并在后台自动补齐");
             }
 
             Ok(Desktop {
@@ -334,6 +337,27 @@ impl Desktop {
                 spacing,
                 view,
             })
+        }
+    }
+
+    /// Shell 视图接口（IFolderView2 / IShellView2）是否已拿到；没有时退回 LVM 消息（功能降级）
+    pub fn has_view(&self) -> bool {
+        self.view.is_some()
+    }
+
+    /// Explorer 重启 / 刚登录时 Shell 视图接口可能晚于桌面窗口就绪：补拿一次接口。
+    /// 返回 true 表示刚补齐（调用方需要重新应用「关闭自动排列 / 对齐网格」等标志）。
+    pub fn ensure_view(&mut self) -> bool {
+        if self.view.is_some() {
+            return true;
+        }
+        match unsafe { ShellView::open() } {
+            Ok(v) => {
+                self.view = Some(v);
+                log_info!("Shell 视图接口已就绪（延迟补齐）");
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -449,13 +473,24 @@ impl Desktop {
 
     /// 全量读取桌面图标（名称 + 位置）。跨进程查询超时 / 失败返回 None（调用方跳过本轮，
     /// 绝不能把读失败当成「桌面没有图标」去清空围栏归属）。
+    ///
+    /// 位置优先走 Shell 视图接口；拿得到时不再为每个图标额外发一次
+    /// `LVM_GETITEMPOSITION` + `ReadProcessMemory`（几十个图标就是几十次多余的跨进程调用）。
     pub fn read_icons(&self) -> Option<Vec<IconInfo>> {
+        self.read_icons_impl(false)
+    }
+
+    /// 同 `read_icons`，同时读出 ListView 位置供 `--dump-icons` 与 Shell 视图位置对照。
+    pub fn read_icons_with_lvm(&self) -> Option<Vec<IconInfo>> {
+        self.read_icons_impl(true)
+    }
+
+    fn read_icons_impl(&self, with_lvm: bool) -> Option<Vec<IconInfo>> {
         unsafe {
             let count = send_timeout(self.lv, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0))? as i32;
             let item_ptr = (self.remote as *mut u8).add(OFF_ITEM);
             let text_ptr = (self.remote as *mut u8).add(OFF_TEXT);
-            let pt_ptr = (self.remote as *mut u8).add(OFF_POINT);
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(count.max(0) as usize);
 
             for i in 0..count {
                 let item = LvItemW {
@@ -514,34 +549,55 @@ impl Desktop {
                     return None;
                 }
 
-                send_timeout(
-                    self.lv,
-                    LVM_GETITEMPOSITION,
-                    WPARAM(i as usize),
-                    LPARAM(pt_ptr as isize),
-                )?;
-                let mut pt = POINT::default();
-                let _ = ReadProcessMemory(
-                    self.proc_handle,
-                    pt_ptr as *const c_void,
-                    &mut pt as *mut POINT as *mut c_void,
-                    size_of::<POINT>(),
-                    None,
-                );
                 // 位置优先从 Shell 视图读（与写位置用同一套坐标）；读不到再用 ListView 的
+                // 只有在需要对照（--dump-icons）或没有 Shell 视图时才查 LVM 坐标
+                let lvm = if with_lvm || self.view.is_none() {
+                    Some(self.lvm_position(i)?)
+                } else {
+                    None
+                };
                 let (px, py) = match self.view.as_ref().and_then(|v| v.position(i)) {
                     Some(p) => p,
-                    None => (pt.x, pt.y),
+                    None => match lvm {
+                        Some(p) => p,
+                        None => self.lvm_position(i)?,
+                    },
                 };
                 out.push(IconInfo {
                     index: i,
                     name,
                     x: px,
                     y: py,
-                    lvm: (pt.x, pt.y),
+                    lvm,
                 });
             }
             Some(out)
+        }
+    }
+
+    /// ListView 客户区坐标（LVM_GETITEMPOSITION），跨进程未找到/失败返回 None
+    unsafe fn lvm_position(&self, index: i32) -> Option<(i32, i32)> {
+        unsafe {
+            let pt_ptr = (self.remote as *mut u8).add(OFF_POINT);
+            let ok = send_timeout(
+                self.lv,
+                LVM_GETITEMPOSITION,
+                WPARAM(index as usize),
+                LPARAM(pt_ptr as isize),
+            )?;
+            if ok == 0 {
+                return None;
+            }
+            let mut pt = POINT::default();
+            ReadProcessMemory(
+                self.proc_handle,
+                pt_ptr as *const c_void,
+                &mut pt as *mut POINT as *mut c_void,
+                size_of::<POINT>(),
+                None,
+            )
+            .ok()?;
+            Some((pt.x, pt.y))
         }
     }
 
@@ -578,29 +634,8 @@ impl Desktop {
             && let Some((x, y)) = unsafe { v.position(index) } {
                 return Some((x + self.lv_origin.0, y + self.lv_origin.1));
             }
-        unsafe {
-            let pt_ptr = (self.remote as *mut u8).add(OFF_POINT);
-            let ok = send_timeout(
-                self.lv,
-                LVM_GETITEMPOSITION,
-                WPARAM(index as usize),
-                LPARAM(pt_ptr as isize),
-            )
-            .unwrap_or(0);
-            if ok == 0 {
-                return None;
-            }
-            let mut pt = POINT::default();
-            ReadProcessMemory(
-                self.proc_handle,
-                pt_ptr as *const c_void,
-                &mut pt as *mut POINT as *mut c_void,
-                size_of::<POINT>(),
-                None,
-            )
-            .ok()?;
-            Some((pt.x + self.lv_origin.0, pt.y + self.lv_origin.1))
-        }
+        let (x, y) = unsafe { self.lvm_position(index)? };
+        Some((x + self.lv_origin.0, y + self.lv_origin.1))
     }
 
     /// 读单个 ListView 项的显示名（只跨进程读写一次）

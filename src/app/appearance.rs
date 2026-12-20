@@ -416,4 +416,30 @@ mod tests {
         // 输出始终在 0..=255（u8 天然不越界，这里再核对结果不等于原图，确实发生了变换）
         assert_ne!(m1, bg);
     }
+
+    #[test]
+    fn grid_centering_and_hit_ranges_match_icon_visual_box() {
+        // 可视内容整体居中：左右留白相等（±1px 取整误差）
+        for w in [324, 360, 420, 600] {
+            let (cell_w, vw) = (76, 60);
+            let cols = ((w - 2 * super::super::CELL_PAD_X) / cell_w).max(1);
+            let offset = grid_left_offset(w, cols, cell_w, vw);
+            let cx = icon_center_offset(vw);
+            let left = offset + cx - vw / 2;
+            let span = (cols - 1) * cell_w + vw;
+            let right = w - (left + span);
+            assert!((left - right).abs() <= 1, "w={w} cols={cols} left={left} right={right}");
+            // 真实命中框以图标中心居中，宽度恰好等于桌面列宽
+            let (x0, x1) = icon_item_x_range(offset, cell_w, vw);
+            assert_eq!(x1 - x0, cell_w);
+            let center = offset + icon_center_offset(vw);
+            assert!((center - x0) == cell_w / 2 || (x1 - center) == cell_w / 2);
+        }
+        // 极端过窄围栏不应产生越出面板右侧的底板
+        let mut tiny = fence(3);
+        tiny.w = crate::config::MIN_W;
+        tiny.scroll_row = 99;
+        let rects = tint_plate_rects(&tiny, 91, 91, 60);
+        assert!(rects.iter().all(|&(x, y, w, h)| x >= 0 && y >= 0 && x + w <= tiny.w && y + h <= tiny.h));
+    }
 }

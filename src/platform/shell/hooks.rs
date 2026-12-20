@@ -5,7 +5,9 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
         unsafe { hide_drop_highlight() };
         return false;
     }
-    {
+    // 菜单 / 改名 / 速隐提示期间不接管鼠标；同一次借用里顺手取出是否正在拖围栏，
+    // 避免在每次系统鼠标事件上都重复进 App 借两次
+    let drag_active = {
         let a = app::app();
         match a.try_borrow() {
             Ok(a) => {
@@ -16,10 +18,11 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                     unsafe { hide_drop_highlight() };
                     return false;
                 }
+                a.drag.is_some()
             }
             Err(_) => return false,
         }
-    }
+    };
     // 新一轮左键按下：先清掉上一轮可能残留的图标按下态（例如上一次松手时钩子恰好被系统摘掉）
     if msg == WM_LBUTTONDOWN
         && let Ok(mut d) = DRAG_ICON.lock() {
@@ -27,17 +30,10 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
         }
     // 已经由我们发起的交互（围栏拖动 / 右键拖框 / 菜单等待）必须继续接管到结束，
     // 否则鼠标划过别的窗口时拖动会断掉、状态会残留。
-    let busy = {
-        let a = app::app();
-        match a.try_borrow() {
-            Ok(a) => {
-                a.drag.is_some()
-                    || PENDING_MENU.load(Ordering::Relaxed) != 0
-                    || PENDING_DESKTOP.load(Ordering::Relaxed)
-            }
-            Err(_) => false,
-        }
-    } || RIGHT_DRAG.lock().map(|r| r.down).unwrap_or(false);
+    let busy = drag_active
+        || PENDING_MENU.load(Ordering::Relaxed) != 0
+        || PENDING_DESKTOP.load(Ordering::Relaxed)
+        || RIGHT_DRAG.lock().map(|r| r.down).unwrap_or(false);
     // 左键按在桌面/图标之后、松手之前：鼠标可能滑到别的顶层窗口上（比如拖进贴顶围栏时弹出的华为中转站）。
     // 这段时间必须继续处理指针事件，否则 LButtonUp 会因 over_desktop_context=false 被放走，整次拖放丢失。
     // 但它不算「围栏拖动」，贴顶围栏的悬停展开仍要照常工作。

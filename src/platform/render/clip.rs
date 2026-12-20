@@ -135,6 +135,8 @@ static ICON_VISUAL: Mutex<Vec<(i32, i32, i32, i32)>> = Mutex::new(Vec::new());
 /// 上次提交给绘制钩子的归属图标：(项索引, 所属围栏有效格子宽, 高, 标志位)
 /// 标志位 `KEEP_FLAG_HIDDEN` = 非当前桌面页围栏的图标（钩子整项跳过并让点击穿透）
 type KeepItem = (u32, i32, i32, u8);
+/// 屏幕矩形 (x0, y0, x1, y1)：面板可视网格 / 隐藏区
+type ScreenRect = (i32, i32, i32, i32);
 static ICON_KEEP: Mutex<Vec<KeepItem>> = Mutex::new(Vec::new());
 
 /// 计算并提交「图标应被面板盖住的区域」（逐帧，跟随卷帘 / 拖动 / 缩放后的实时几何）。
@@ -142,7 +144,7 @@ static ICON_KEEP: Mutex<Vec<KeepItem>> = Mutex::new(Vec::new());
 /// 所以图标只允许画在 [0, vis_h-TITLE_H] 内 —— 面板往下走，图标一行一行被「放出来」，
 /// 而不是等动画结束才整块冒出。
 pub(crate) fn push_visual_clip() {
-    let (visual, keep): (Vec<(i32, i32, i32, i32)>, Vec<KeepItem>) =
+    let (visual, keep): (Vec<ScreenRect>, Vec<KeepItem>) =
         match app::app().try_borrow() {
         Ok(a) => {
             // 隐藏矩区统一由 App::icon_hidden_rects 计算（与点击命中 icon_hit_cached 共用同一份）。
@@ -159,7 +161,7 @@ pub(crate) fn push_visual_clip() {
             // 归属图标：允许画在面板之上的真实列表项（面板会盖住其余不归属任何围栏的图标）。
             // 溢出滚动时被滚出可见区的行（停放点）不列入 keep：它们停在围栏左上角面板可见区内，
             // 由面板 cover 规则整项跳过绘制与命中，绝不露到桌面上。
-            let mut keep: Vec<KeepItem> = Vec::new();
+            let mut keep: Vec<KeepItem> = Vec::with_capacity(a.cfg.fences.iter().map(|f| f.icons.len()).sum());
             for f in &a.cfg.fences {
                 // Tab 组非激活成员：图标已停放到虚拟桌面之外，不列入 keep（避免参与面板裁切 / 重画）
                 if a.fence_tab_hidden(f) {
@@ -207,7 +209,10 @@ pub(crate) fn push_visual_clip() {
                     keep.push((idx, base_cw, base_ch, 0));
                 }
             }
-            keep.sort_unstable_by_key(|x| x.0);
+            // 大多数情况下图标本身已按项索引有序（按桌面列表顺序配置），有序就跳过多余排序
+            if !keep.is_sorted_by_key(|x| x.0) {
+                keep.sort_unstable_by_key(|x| x.0);
+            }
             keep.dedup_by_key(|x| x.0);
             (visual, keep)
         }
@@ -235,21 +240,38 @@ pub(crate) fn push_visual_clip() {
             if *last == keep {
                 (false, Vec::new())
             } else {
+                // 两边都已按项索引排序：线性归并求对称差，替代逐项线性查找的 O(n²)
                 let mut c: Vec<KeepItem> = Vec::new();
-                for &(idx, cw, ch, fl) in &keep {
-                    match last.iter().find(|x| x.0 == idx) {
-                        Some(&old) if old == (idx, cw, ch, fl) => {}
-                        _ => c.push((idx, cw, ch, fl)),
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < keep.len() || j < last.len() {
+                    match (keep.get(i), last.get(j)) {
+                        (Some(&k), Some(&l)) => {
+                            if k.0 < l.0 {
+                                c.push(k);
+                                i += 1;
+                            } else if k.0 > l.0 {
+                                // 被移出 keep 的项没有新格子尺寸：按旧尺寸算它的重画脏区
+                                c.push(l);
+                                j += 1;
+                            } else {
+                                if k != l {
+                                    c.push(k);
+                                }
+                                i += 1;
+                                j += 1;
+                            }
+                        }
+                        (Some(&k), None) => {
+                            c.push(k);
+                            i += 1;
+                        }
+                        (None, Some(&l)) => {
+                            c.push(l);
+                            j += 1;
+                        }
+                        (None, None) => break,
                     }
                 }
-                for &(idx, cw, ch, fl) in last.iter() {
-                    if !keep.iter().any(|x| x.0 == idx) {
-                        // 被移出 keep 的项没有新格子尺寸：按旧尺寸算它的重画脏区
-                        c.push((idx, cw, ch, fl));
-                    }
-                }
-                c.sort_unstable_by_key(|x| x.0);
-                c.dedup_by_key(|x| x.0);
                 *last = keep.clone();
                 (true, c)
             }

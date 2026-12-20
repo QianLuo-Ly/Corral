@@ -524,4 +524,52 @@ mod tests {
         assert_eq!(rule_target_in(&rules, &fences, "draft.pdf", &mut ctx), Some(0));
         assert_eq!(rule_target_in(&rules, &fences, "photo.png", &mut ctx), None);
     }
+
+    #[test]
+    fn equality_boundaries_and_full_width_separators() {
+        let day = 86400u64;
+        let mb = 1024u64 * 1024;
+        let exact = IconInfo {
+            found: true,
+            is_dir: false,
+            size: Some(mb),
+            modified: Some(NOW - day),
+            created: Some(NOW - 2 * day),
+            ext: "txt".into(),
+        };
+        // 数值比较边界：== 精确（±0.5 容差），>= / <= 含等号，> / < 不含
+        assert!(rule_matches("size:==1MB", &exact, "a.txt", NOW));
+        assert!(rule_matches("size:=1024KB", &exact, "a.txt", NOW));
+        assert!(!rule_matches("size:==1MB", &info(true, false, Some(mb + 1), "txt"), "a.txt", NOW));
+        assert!(rule_matches("size:>=1MB", &exact, "a.txt", NOW));
+        assert!(rule_matches("size:<=1MB", &exact, "a.txt", NOW));
+        assert!(!rule_matches("size:>1MB", &exact, "a.txt", NOW));
+        assert!(!rule_matches("size:<1MB", &exact, "a.txt", NOW));
+        // 小数与单位（1.5MB = 1572864B）
+        let one_half = info(true, false, Some(1_572_864), "bin");
+        assert!(rule_matches("size:>=1.5MB", &one_half, "a.bin", NOW));
+        assert!(rule_matches("size:<=1.5MB", &one_half, "a.bin", NOW));
+        assert!(rule_matches("size:>1.4MB", &one_half, "a.bin", NOW));
+        // 年龄边界：恰好 1 天
+        assert!(rule_matches("modified:>=1d", &exact, "a.txt", NOW));
+        assert!(rule_matches("modified:<=1d", &exact, "a.txt", NOW));
+        assert!(!rule_matches("modified:>1d", &exact, "a.txt", NOW));
+        assert!(!rule_matches("modified:<1d", &exact, "a.txt", NOW));
+        assert!(rule_matches("created:>=2d", &exact, "a.txt", NOW));
+        // 全角分隔符 / 大小写 / 多值 ext 子句
+        assert!(rule_matches("TYPE:IMAGE；EXT:txt，md", &exact, "a.txt", NOW));
+        assert!(rule_matches("type:image|video，ext:txt", &exact, "a.txt", NOW));
+        assert!(!rule_matches("type:image|video，ext:pdf", &exact, "a.txt", NOW));
+        // 多个排除子句：任一命中即不命中；纯排除时未命中任何排除才命中
+        assert!(!rule_matches("!*.tmp; !*.txt", &exact, "a.txt", NOW));
+        assert!(rule_matches("!*.tmp; !*.log", &exact, "a.txt", NOW));
+        assert!(rule_matches("type:doc, !*.tmp, !*.log", &exact, "a.txt", NOW));
+        // 隐藏扩展名的显示名仍按元数据真实扩展名判定 ext
+        assert!(rule_matches("ext:txt", &exact, "年度报告", NOW));
+        assert!(rule_matches("type:doc", &exact, "年度报告", NOW));
+        // 未来时间 / 时钟回拨：saturating_sub 得 0，不应误判成超大年龄
+        let future = IconInfo { modified: Some(NOW + 10 * day), created: Some(NOW + 10 * day), ..exact.clone() };
+        assert!(!rule_matches("modified:>30d", &future, "a.txt", NOW));
+        assert!(rule_matches("modified:<1s", &future, "a.txt", NOW));
+    }
 }

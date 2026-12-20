@@ -143,6 +143,24 @@ pub(crate) unsafe fn create_font(face: &str, px: i32, weight: i32) -> HFONT {
     }
 }
 
+/// 进程内共享的字体缓存：同一（字族, 像素高度, 字重）只 CreateFontW 一次，进程生命周期内复用。
+/// 覆盖门户标签 / 设置页各字号 / 各处统一取字体的场景，避免各模块各写一份缓存（或漏删句柄）。
+/// 调用方不得 DeleteObject 返回的句柄。
+pub(crate) fn cached_font(face: &'static str, px: i32, weight: i32) -> HFONT {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type FontCache = Mutex<HashMap<(&'static str, i32, i32), isize>>;
+    static CACHE: std::sync::OnceLock<FontCache> = std::sync::OnceLock::new();
+    let m = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&h) = g.get(&(face, px, weight)) {
+        return HFONT(h as *mut c_void);
+    }
+    let h = unsafe { create_font(face, px, weight) };
+    g.insert((face, px, weight), h.0 as isize);
+    h
+}
+
 /// 缓存单色实心画刷（懒创建，进程生命周期内复用）
 pub(crate) fn cached_brush(slot: &AtomicIsize, rgb: [u8; 3]) -> HBRUSH {
     let v = slot.load(Ordering::Relaxed);

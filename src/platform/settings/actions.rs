@@ -7,6 +7,15 @@ use std::os::windows::process::CommandExt;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 拉起下载好的安装包做静默安装（`--silent`）：安装器会先优雅退出 Corral、替换文件、
+/// 恢复快捷方式与自启动，再自动启动新版本（见 installer/src/main.rs 静默分支）。
+pub(super) fn launch_silent_installer(path: &str) -> std::io::Result<()> {
+    std::process::Command::new(path)
+        .arg("--silent")
+        .spawn()
+        .map(|_| ())
+}
+
 fn refresh_list(ids: &[u32]) {
     for id in ids {
         unsafe { refresh_by_id(*id) };
@@ -474,6 +483,12 @@ fn open_dir(path: &std::path::Path) {
 }
 
 fn open_url(url: &str) {
+    let url = url.trim();
+    // 链接来自 Release 元数据或自定义更新清单：只允许 http(s)，禁止 file: / 自定义协议进系统外壳
+    if !update::safe_browser_url(url) {
+        log_warn!("拒绝打开非 http(s) 链接: {url}");
+        return;
+    }
     let _ = std::process::Command::new("rundll32.exe")
         .args(["url.dll,FileProtocolHandler", url])
         .creation_flags(CREATE_NO_WINDOW)
@@ -504,7 +519,8 @@ pub(super) fn press_button(hwnd: HWND, st: &mut SettingsState, b: ButtonId) {
             st.update = UpdateStatus::Checking;
             update::spawn_check(hwnd, url, token);
         }
-        ButtonId::DownloadUpdate => {
+        ButtonId::UpdateNow | ButtonId::DownloadUpdate => {
+            let auto = b == ButtonId::UpdateNow;
             let token = app::app()
                 .try_borrow()
                 .map(|a| a.cfg.settings.github_token.clone())
@@ -519,11 +535,32 @@ pub(super) fn press_button(hwnd: HWND, st: &mut SettingsState, b: ButtonId) {
                 UpdateStatus::Available { version, .. } => version.clone(),
                 _ => String::new(),
             };
-            st.update = UpdateStatus::Downloading { version: version.clone() };
+            st.update = UpdateStatus::Downloading { version: version.clone(), auto };
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, true);
             }
             update::spawn_download(hwnd, api_url, name, size, token, version);
+        }
+        ButtonId::InstallNow => {
+            let (version, path) = match &st.update {
+                UpdateStatus::Downloaded { version, path } => (version.clone(), path.clone()),
+                _ => return,
+            };
+            match launch_silent_installer(&path) {
+                Ok(()) => {
+                    log_info!("已启动静默安装程序：{path}");
+                    st.update = UpdateStatus::Installing { version };
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                }
+                Err(e) => {
+                    st.update = UpdateStatus::Failed(format!("启动静默安装失败：{e}"));
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                }
+            }
         }
         ButtonId::RunInstaller => {
             let path = match &st.update {
@@ -531,7 +568,7 @@ pub(super) fn press_button(hwnd: HWND, st: &mut SettingsState, b: ButtonId) {
                 _ => return,
             };
             match std::process::Command::new(&path).spawn() {
-                Ok(_) => log_info!("已启动安装程序：{path}"),
+                Ok(_) => log_info!("已启动安装向导：{path}"),
                 Err(e) => {
                     st.update = UpdateStatus::Failed(format!("启动安装程序失败：{e}"));
                     unsafe {
@@ -668,6 +705,10 @@ pub(super) fn layout_apply(_hwnd: HWND, idx: usize) {
         let mut a = app::app().borrow_mut();
         crate::app::profiles::backup_before_apply(&mut a.cfg, unix_now());
         crate::app::profiles::apply_layout_data(&mut a.cfg, &profile);
+        // 布局里的围栏 id 可能远大于当前计数器：同步 next_id 避免以后新建围栏撞号；
+        // 运行时激活的标签页对旧围栏已无意义，清空让新布局回到默认激活成员
+        a.resync_next_id();
+        a.tab_active.clear();
         let keep: Vec<u32> = a.cfg.fences.iter().map(|f| f.id).collect();
         // 旧窗口里布局已不存在的：取走 hwnd 供随后销毁，并清掉运行时状态
         let mut removed: Vec<(u32, isize)> = Vec::new();
@@ -868,6 +909,12 @@ pub(super) fn layout_import(hwnd: HWND) {
     let Some(path) = (unsafe { layout_file_dialog(hwnd, false, "导入布局", &default) }) else {
         return;
     };
+    // 导入文件大小设上限：避免误选超大文件 / 恶意构造文件把进程读爆
+    const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_IMPORT_BYTES) {
+        log_error!("布局文件过大（超过 {MAX_IMPORT_BYTES} 字节），拒绝导入: {}", path.display());
+        return;
+    }
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => {

@@ -579,6 +579,11 @@ pub(crate) unsafe fn exec_cmd(hwnd: HWND, fence_id: u32, cmd: usize, anchor: Opt
                 let leftover: Vec<u32> = {
                     let mut a = app::app().borrow_mut();
                     let group = a.fence(fence_id).map(|f| f.tab_group).unwrap_or(0);
+                    // 删除前先把激活成员的折叠态同步给全组：如果删掉的正是激活成员，
+                    // 回退 / 拆组的其他成员才不会带着过期折叠态显示
+                    if group != 0 {
+                        a.sync_group_collapsed_from_active(group);
+                    }
                     a.cfg.fences.retain(|f| f.id != fence_id);
                     a.hwnds.remove(&fence_id);
                     a.frames.remove(&fence_id);

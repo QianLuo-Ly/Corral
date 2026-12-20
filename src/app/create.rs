@@ -51,7 +51,7 @@ impl App {
         let w = 340i32;
         let h = 240i32;
         // 点击点所在显示器的工作区（点到负坐标副屏上也能正确落在副屏里）
-        let work = crate::platform::work_for_rect(&self.monitors, (ax, ay, ax + 1, ay + 1), self.work_area);
+        let work = crate::monitors::work_for_rect(&self.monitors, (ax, ay, ax + 1, ay + 1), self.work_area);
         let (wl, wt, wr, wb) = work;
         let x = (ax - w / 2).clamp(wl, (wr - w).max(wl));
         let y = (ay - 24).clamp(wt, (wb - h).max(wt));

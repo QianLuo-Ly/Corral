@@ -66,8 +66,8 @@ Corral 是用 Rust 写的 Windows 桌面图标分区工具，对标 Stardock Fen
 
 | 参数 | 说明 |
 | --- | --- |
-| `--silent` / `/S` | 静默模式 |
-| `--dir <路径>` | 指定安装目录 |
+| `--silent` / `/S` | 静默模式（装完且未指定 `--no-launch` 时自动启动 Corral） |
+| `--dir <路径>` | 指定安装目录（不指定时：升级沿用已安装位置，全新安装用默认位置） |
 | `--no-desktop` | 不创建桌面快捷方式 |
 | `--no-autostart` | 不写开机自启 |
 | `--no-launch` | 安装完成后不启动 |
@@ -92,6 +92,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 ```
 
 产物为 `dist/Corral-Setup-<Cargo.toml 里的 version>.exe`（安装器内嵌 exe 与 DLL）。
+
+签名：打包会先给 `corral.exe` 与 `corral_dock.dll` 签名、再构建并签名安装器（内嵌的也是已签名文件）。证书是本机自签名代码签名证书 `CN=Corral Code Signing`（当前用户证书存储），首次打包自动创建并加入当前用户「受信任的根证书颁发机构 / 受信任的发布者」，所以本机安装 / 更新显示已验证发布者；换机器打包会重新生成该机证书。签名用 Windows SDK 的 `signtool.exe`（SHA256 + DigiCert 时间戳，失败时回退为不带时间戳或 `Set-AuthenticodeSignature`），所有产物签名后都会校验 `Valid` 才继续。
 
 测试：`cargo test --workspace`。
 
@@ -136,7 +138,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 
 ## 检查更新
 
-设置 → 更新页，默认仓库 `https://github.com/QianLuo-Ly/Corral`，走 GitHub `releases/latest`。私有仓库需填写 GitHub PAT（只发给 GitHub 主机）；也支持自定义 JSON 清单（`{"version","url","notes"}`）。检测到新版本后下载 `Corral-Setup-<ver>.exe`（跟随 302、跨主机不带令牌），可一键运行安装程序。
+设置 → 更新页，默认仓库 `https://github.com/QianLuo-Ly/Corral`，走 GitHub `releases/latest`。私有仓库需填写 GitHub PAT（只发给 GitHub 主机）；也支持自定义 JSON 清单（`{"version","url","notes"}`）。检测到新版本后下载 `Corral-Setup-<ver>.exe`（跟随 302、跨主机不带令牌）：
+
+- **一键更新**：下载完成后自动以 `--silent` 运行安装包——安装器优雅关闭当前 Corral、替换文件并自动启动新版本，中途无需点击向导；
+- **仅下载 / 立即更新 / 安装向导**：也可先只下载，再选择静默更新或逐步向导安装；「打开下载页」直接用浏览器打开 Release 页面。
 
 ## 与 Stardock Fences 共存
 

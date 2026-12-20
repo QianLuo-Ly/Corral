@@ -395,7 +395,10 @@ pub(crate) unsafe fn draw_panels(lv: HWND, hdc: HDC, snap: &Snap) {
             if p.flags & 1 == 0 || p.w <= 0 || p.h <= 0 || p.vis_h <= 0 {
                 continue;
             }
-            if (p.bd_off as usize) >= total || (p.img_off as usize) >= total {
+            // 共享内存描述符可能残留异常值（或来自其它进程的写入）：偏移与尺寸必须完整落在映射内
+            if !PanelDraw::pixels_fit(p.bd_off, p.w, p.h, total)
+                || !PanelDraw::pixels_fit(p.img_off, p.w, p.vis_h.min(p.h), total)
+            {
                 continue;
             }
             let mut org = POINT { x: p.x, y: p.y };

@@ -409,7 +409,7 @@ mod tests {
         let mut f2 = FenceConfig { id: 2, title: "manual".into(), x: 500, y: 100, ..Default::default() };
         f2.icons = vec!["z".into(), "y".into()];
         cfg.fences = vec![f1, f2];
-        let mut app = App::new(cfg, PathBuf::new(), None, None);
+        let mut app = App::new(cfg, PathBuf::new(), None, None, crate::app::test_util::test_env());
         app.cfg.open_counts.insert("x".into(), 3);
         assert!(app.resort_fence(1));
         assert_eq!(app.cfg.fences[0].icons, vec!["a", "b"]);

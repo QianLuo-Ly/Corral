@@ -8,6 +8,7 @@ const MOVE_GRACE_MS: u64 = 900;
 /// 把一次拖放要提交的图标移动拆成两组：
 /// - `slides`：需要 180ms 滑行补间的（从桌面当前位置滑到目标格）；
 /// - `direct`：直接落位提交的（溢出隐藏行的停放点不做滑行，以及实际位置缺失/已到位的保守项）。
+///
 /// 关键：即使有图标在滑行，直接落位的那部分也必须立刻提交，不能跟着补间一起丢到下一拍轮询。
 fn split_slide_moves(
     moves: &[(i32, i32, i32)],
@@ -46,12 +47,14 @@ fn prune_missing_icons(
         pending.clear();
         return false;
     }
+    // 桌面图标名单建哈希集合：归属图标再多也只查一次，不再对每个图标线性扫一遍 actual
+    let present: HashSet<&str> = actual.iter().map(|(_, name, _, _)| name.as_str()).collect();
     let mut still_pending = HashSet::new();
     let mut changed = false;
     for f in fences.iter_mut() {
         let before = f.icons.len();
         f.icons.retain(|n| {
-            if actual.iter().any(|(_, name, _, _)| name == n) {
+            if present.contains(n.as_str()) {
                 return true;
             }
             if pending.contains(n) {
@@ -172,13 +175,19 @@ impl App {
             changed = true;
         }
 
-        // 3. 把归属图标摆回围栏格子的真实桌面坐标（位置固定，与折叠/动画无关）
-        let lookup = |name: &str| -> Option<(i32, i32, i32)> {
-            actual
-                .iter()
-                .find(|(_, n, _, _)| n == name)
-                .map(|(idx, _, x, y)| (*idx, *x, *y))
-        };
+        // 3. 把归属图标摆回围栏格子的真实桌面坐标（位置固定，与折叠/动画无关）。
+        // 名称 -> (索引, 屏幕x, 屏幕y) 建一次哈希索引：不再对每个归属图标线性扫 actual 列表（O(n²)）
+        let pos_by_name: HashMap<&str, (i32, i32, i32)> = actual
+            .iter()
+            .map(|(idx, n, x, y)| (n.as_str(), (*idx, *x, *y)))
+            .collect();
+        // 各标签组成员数预计算，避免每个围栏都重新数一遍
+        let mut group_sizes: HashMap<u32, usize> = HashMap::new();
+        for g in &self.cfg.fences {
+            if g.tab_group != 0 {
+                *group_sizes.entry(g.tab_group).or_insert(0) += 1;
+            }
+        }
         let mut moves: Vec<(i32, i32, i32)> = Vec::new(); // (ListView 项索引, 屏幕 x, 屏幕 y)
         let mut new_expected: HashMap<String, (i32, i32)> = HashMap::new();
 
@@ -193,7 +202,7 @@ impl App {
             // Tab 组共享几何：只有激活成员按自己的图标行数长高，并把新几何同步给全组；
             // 非激活成员不能按自己的行数改共享矩形（否则几何不一致 / 切标签时面板变形）。
             let group = f.tab_group;
-            let in_group = group != 0 && self.cfg.fences.iter().filter(|g| g.tab_group == group).count() >= 2;
+            let in_group = group != 0 && group_sizes.get(&group).copied().unwrap_or(0) >= 2;
             let active_in_group = in_group && self.tab_active_id(group, &self.cfg.fences) == f.id;
             if f.h < need_h && (!in_group || active_in_group) {
                 // 图标多了自动长高，但长高上限与上移回退按围栏所在显示器的工作区算
@@ -241,7 +250,7 @@ impl App {
                 new_expected.insert(name.clone(), (hx, hy));
                 // 真实图标落位后，换行补间的绘制锚点也回到格子本身
                 self.drawn_local.insert(name.clone(), (hx - f.x, hy - f.y));
-                if let Some((idx, ax, ay)) = lookup(name) {
+                if let Some(&(idx, ax, ay)) = pos_by_name.get(name.as_str()) {
                     // 已经对齐就别再写：1500ms 轮询反复 SelectAndPositionItems 会触发
                     // Explorer 的图标移动补间，也会抹掉用户在围栏里的手动微调。
                     if (ax - hx).abs() > 2 || (ay - hy).abs() > 2 {
@@ -301,7 +310,9 @@ impl App {
                     self.slides = slides;
                     self.slides_hold = None;
                     self.publish_slide_pins(now);
-                    unsafe { crate::platform::ensure_reflow_timer() };
+                    if let Some(hook) = self.on_need_anim_timer {
+                        hook();
+                    }
                     started = true;
                     // 不滑行的项（如被挤到停放点的隐藏行图标）必须立即落位：
                     // 不能因为别的图标在滑行就丢给 1500ms 轮询，那会让它停在旧位置一会儿
@@ -317,6 +328,8 @@ impl App {
                 }
         }
         self.expected = new_expected;
+        // 已不属于任何围栏的旧图标不再需要移动宽限期记录，别让表随拖入拖出一直变大
+        self.move_pending.retain(|name, _| self.expected.contains_key(name));
         self.icon_screen = self
             .expected
             .iter()
@@ -487,8 +500,9 @@ impl App {
             if !pins.is_empty() {
                 crate::dock::set_pins(&pins);
             }
-            if lv_origin.is_some() && self.reflows.contains_key(&id) {
-                unsafe { crate::platform::ensure_reflow_timer() };
+            if lv_origin.is_some() && self.reflows.contains_key(&id)
+                && let Some(hook) = self.on_need_anim_timer {
+                    hook();
             }
             return;
         }

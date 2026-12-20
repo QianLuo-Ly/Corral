@@ -159,6 +159,8 @@ impl App {
                 }
             }
             if split {
+                // 拆组前对齐共享折叠态，避免非激活成员带着过期折叠态变成独立围栏
+                self.sync_group_collapsed_from_active(group);
                 for g in &mut self.cfg.fences {
                     if g.tab_group == group {
                         g.tab_group = 0;

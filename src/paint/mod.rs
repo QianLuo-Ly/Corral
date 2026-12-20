@@ -10,10 +10,10 @@ use crate::text;
 use crate::wallpaper::Wallpaper;
 
 // ---- 对外 API：子模块实现统一从 paint 门面暴露 ----
-pub use blur::{BackdropStyle, blit_over, composite_opaque_rows_style, composite_opaque_style};
+pub use blur::{BackdropStyle, blit_over, composite_opaque_rows_style, composite_opaque_style, composite_opaque_style_into};
 pub use fence::{
     TITLE_PLACEHOLDER, draw_fence_decor_with_tabs, drawn_title, render_fence, render_fence_base_ex,
-    render_fence_ex_with, title_text_hit_rect, title_text_width,
+    title_text_hit_rect, title_text_width,
 };
 pub use selection::{render_select_preview, SELECT_PAD};
 

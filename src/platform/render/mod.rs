@@ -472,7 +472,19 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
                         epoch,
                     };
                     let body = body_composite(id, &body_key, Some(wp), || {
-                        let bf = paint::render_fence_ex_with(f, false, Some(h), false, &plates);
+                        // 主体底图只跟围栏尺寸 / 样式有关，与屏幕位置无关：拖动时每帧位置都变，
+                        // 但底图走 BASE_CACHE 直接复用，不再每帧重跑圆角 SDF 光栅
+                        let base_key = BaseKey {
+                            w,
+                            disp_h: h,
+                            edge_top,
+                            base,
+                            opacity: f.opacity.to_bits(),
+                            tint_sig,
+                        };
+                        let bf = cached_base_frame(id, &base_key, || {
+                            paint::render_fence_base_ex(f, Some(h), &plates)
+                        });
                         paint::composite_opaque_style(&bf, wp, sx, sy, bg_style)
                     });
                     let title_top = if edge_top { (vis_h - TITLE_H).max(0) as usize } else { 0 };
@@ -537,8 +549,9 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
                         v[title_end * fw..].copy_from_slice(&body[title_end * fw..frame.h * fw]);
                         v
                     } else {
-                        let _ = reused.take();
-                        paint::composite_opaque_style(&frame, wp, sx, sy, bg_style)
+                        let mut v = reused.take().unwrap_or_default();
+                        paint::composite_opaque_style_into(&frame, wp, sx, sy, bg_style, &mut v);
+                        v
                     }
                 }
                 None => {

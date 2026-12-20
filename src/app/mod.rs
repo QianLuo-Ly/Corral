@@ -1,7 +1,7 @@
 use crate::config::{Config, FenceConfig, IconPos, MIN_H, MIN_W, SHADOW_PAD, TITLE_CTRL_W, TITLE_H};
 use crate::desktop::Desktop;
+use crate::monitors::{MonitorInfo, ScreenEnv};
 use crate::paint::Frame;
-use crate::platform::MonitorInfo;
 use crate::wallpaper::Wallpaper;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -24,6 +24,7 @@ mod rollup;   // 贴顶卷绕动画与图标隐藏矩区
 pub use rollup::pick_rollup_target;
 pub mod tabs; // Tab 组（标签组）：合并判定 / 激活成员 / 标签条布局 / 屏幕外停放
 mod sync;     // 与桌面 Explorer 图标归属同步
+pub mod visibility; // 可见性纯判定：速隐 / 桌面页 / Tab 组
 pub mod rules;  // 自动归类规则引擎（扩展语法）
 pub mod sort;   // 排序 9 种与图标元数据解析
 
@@ -75,25 +76,36 @@ impl SlideItem {
     }
 }
 
-/// 单线程 GUI 全局状态：RefCell 外面包一层 Sync 包装才放得进 static
-struct AppCell(RefCell<App>);
-// SAFETY: 只在主线程（窗口消息循环所在线程）访问
+/// 单线程 GUI 全局状态：RefCell + 初始化它的主线程 ID。
+/// 后台线程（更新检查 / 下载 / DLL 注入）绝不能触碰 App：`try_app` / `app` 会校验线程，
+/// 非主线程直接返回 None / panic，让下面 `unsafe impl Sync` 的承诺真正成立。
+struct AppCell {
+    owner: std::thread::ThreadId,
+    inner: RefCell<App>,
+}
+// SAFETY: 所有访问必须经 `try_app` / `app`，它们只在调用线程 == owner 时才交出 RefCell 引用
 unsafe impl Sync for AppCell {}
 unsafe impl Send for AppCell {}
 
 static APP: OnceLock<AppCell> = OnceLock::new();
 
 pub fn init(app: App) -> bool {
-    APP.set(AppCell(RefCell::new(app))).is_ok()
+    APP.set(AppCell { owner: std::thread::current().id(), inner: RefCell::new(app) }).is_ok()
+}
+
+/// 仅在主线程可用时返回全局 App 单元；后台线程拿到 None
+fn cell_on_owner_thread() -> Option<&'static RefCell<App>> {
+    let cell = APP.get()?;
+    (std::thread::current().id() == cell.owner).then_some(&cell.inner)
 }
 
 pub fn app() -> &'static RefCell<App> {
-    &APP.get().expect("App 尚未初始化").0
+    cell_on_owner_thread().expect("App 只能在创建它的主线程访问（当前是后台线程）")
 }
 
-/// App 可能尚未初始化时（诊断进程）使用
+/// App 可能尚未初始化（诊断进程）或在后台线程调用时使用
 pub fn try_app() -> Option<&'static RefCell<App>> {
-    APP.get().map(|c| &c.0)
+    cell_on_owner_thread()
 }
 
 /// 边缘缩放方向位掩码：左/右/上/下，可组合（四个角）
@@ -285,22 +297,33 @@ pub struct App {
     /// 上一拍同步里没读到、但还没确认消失的归属图标名：连续两拍都缺失才移除归属，
     /// 避免 Explorer 刷新 / 重建桌面视图瞬间读到空或残缺图标列表时一次性清空所有围栏归属
     pub ownership_missing: HashSet<String>,
+    /// 平台注入的动画定时器钩子：需要逐帧推进换行 / 拖放补间时由 App 主动通知平台起表。
+    /// 用回调注入而不是直接调 platform，保持 app 纯逻辑层不依赖 Win32 平台层（测试里为 None）
+    pub on_need_anim_timer: Option<fn()>,
 }
 
 
 impl App {
-    pub fn new(cfg: Config, path: PathBuf, desk: Option<Desktop>, wallpaper: Option<Wallpaper>) -> Self {
+    /// 构造 App：显示环境（屏幕 / 工作区 / 显示器列表）由调用方经 `env` 传入，
+    /// 平台层负责采集，测试可直接注入假环境——`app` 模块不直接查询 Win32。
+    pub fn new(
+        cfg: Config,
+        path: PathBuf,
+        desk: Option<Desktop>,
+        wallpaper: Option<Wallpaper>,
+        env: ScreenEnv,
+    ) -> Self {
         let next_id = cfg.next_id();
         // Fences 贴顶自动卷起：贴顶围栏初始按折叠态启动（只剩标题条），
         // 鼠标移到上面再由平台层展开。非贴顶围栏一律全展开。
         let mut cfg = cfg;
-        let screen = crate::platform::screen_size();
-        let work = crate::platform::work_area();
-        let monitors = crate::platform::monitors();
         let rollup_on = cfg.settings.rollup_enabled;
         // 启动校正：按每个围栏自己所在显示器的工作区钳制（副屏负坐标 / 不同分辨率不会被拽回主屏），
         // 顶边吸附到所在屏顶边；旧配置里拖到顶边外导致的负坐标一并拉回
-        normalize_fences(&mut cfg.fences, &monitors, work, rollup_on);
+        normalize_fences(&mut cfg.fences, &env.monitors, env.work_area, rollup_on);
+        let screen = env.screen;
+        let work = env.work_area;
+        let monitors = env.monitors.clone();
         let mut app = Self {
             cfg,
             path,
@@ -340,14 +363,16 @@ impl App {
             drag_cursor: (0, 0),
             drag_kind_last: None,
             ownership_missing: HashSet::new(),
+            on_need_anim_timer: None,
         };
-        app.apply_desktop(desk);
+        app.apply_desktop(desk, env);
         app
     }
 
     /// 绑定（或更换）桌面图标层并同步由桌面派生的几何参数：
     /// 首次启动与 Explorer 重启后的重连共用，保证步进 / 原点 / 工作区跟着新桌面刷新。
-    pub fn apply_desktop(&mut self, desk: Option<Desktop>) {
+    /// `env` 由平台层在重连时重新采集传入。
+    pub fn apply_desktop(&mut self, desk: Option<Desktop>, env: ScreenEnv) {
         let (host_origin, cell_w, cell_h, fence_cell_w, fence_cell_h) = match desk.as_ref() {
             Some(d) => {
                 // Fences 的围栏图标间距独立于桌面网格：本机 Fences 7 设置里
@@ -364,18 +389,18 @@ impl App {
         self.cell_h = cell_h;
         self.fence_cell_w = fence_cell_w;
         self.fence_cell_h = fence_cell_h;
-        self.screen = crate::platform::screen_size();
-        self.work_area = crate::platform::work_area();
-        // 重连桌面时顺带重新枚举显示器：分辨率 / 拓扑 / 任务栏工作区可能已变
-        self.monitors = crate::platform::refresh_monitors();
+        self.screen = env.screen;
+        self.work_area = env.work_area;
+        // 重连桌面时顺带刷新显示器快照：分辨率 / 拓扑 / 任务栏工作区可能已变
+        self.monitors = env.monitors;
     }
 
     /// 显示器拓扑 / 分辨率 / 工作区变化：刷新快照并把所有围栏重新校正到所在屏工作区。
     /// 返回几何（位置/尺寸/折叠态）发生变化的围栏 id，调用方据此重绘。
-    pub fn on_monitors_changed(&mut self, monitors: Vec<MonitorInfo>) -> Vec<u32> {
-        self.monitors = monitors;
-        self.screen = crate::platform::screen_size();
-        self.work_area = crate::platform::work_area();
+    pub fn on_monitors_changed(&mut self, env: ScreenEnv) -> Vec<u32> {
+        self.monitors = env.monitors;
+        self.screen = env.screen;
+        self.work_area = env.work_area;
         let monitors = self.monitors.clone();
         let rollup_on = self.cfg.settings.rollup_enabled;
         normalize_fences(&mut self.cfg.fences, &monitors, self.work_area, rollup_on)
@@ -394,7 +419,7 @@ impl App {
     /// 该围栏当前是否被「快速隐藏（速隐）」隐藏：速隐遮盖时除排除项外全部隐藏；
     /// Peek 浮空预览期间（`peek_showing`）临时按正常展开态显示全部围栏（`icons_hidden` 保持 true）。
     pub fn fence_quick_hidden(&self, f: &FenceConfig) -> bool {
-        crate::platform::quickhide::fence_hidden_by_quick_hide(f, self.quick_hide_covering())
+        visibility::fence_hidden_by_quick_hide(f, self.quick_hide_covering())
     }
 
     /// 重建 `icon_screen` 的名称 → 下标索引
@@ -419,6 +444,12 @@ impl App {
             log_error!("保存配置失败: {e:#}");
         }
     }
+
+    /// 配置里的围栏列表被整体替换（例如应用布局快照）后，重新对齐新建围栏 id 计数器：
+    /// 布局里可能带着比当前 `next_id` 更大的 id，不同步的话随后新建围栏会生成重复 id
+    pub fn resync_next_id(&mut self) {
+        self.next_id = self.next_id.max(self.cfg.next_id());
+    }
 }
 
 
@@ -437,20 +468,20 @@ fn normalize_fences(
     for f in fences.iter_mut() {
         let before = (f.x, f.y, f.w, f.h, f.collapsed);
         let (wl, wt, wr, wb) =
-            crate::platform::work_for_rect(monitors, (f.x, f.y, f.x + f.w, f.y + f.h), fallback_work);
+            crate::monitors::work_for_rect(monitors, (f.x, f.y, f.x + f.w, f.y + f.h), fallback_work);
         let max_w = (wr - wl).max(MIN_W);
         let max_h = (wb - wt).max(MIN_H);
         f.w = f.w.clamp(MIN_W, max_w);
         f.h = f.h.clamp(MIN_H, max_h);
         // 贴近任一屏顶边 → 精确落到该屏顶边（y=0 / 副屏负顶边 / 上方副屏正顶边都适用）
-        if let Some(top) = crate::platform::snap_top_edge(monitors, f.y, fallback_work.1) {
+        if let Some(top) = crate::monitors::snap_top_edge(monitors, f.y, fallback_work.1) {
             f.y = top;
         }
         f.x = f.x.clamp(wl, (wr - f.w).max(wl));
         f.y = f.y.clamp(wt, (wb - f.h).max(wt));
         // 启动校正只重置贴顶围栏的折叠态（贴顶在卷折开启时自动卷起、关闭时展开）；
         // 非贴顶围栏保留配置里手动卷起（视图 > 卷起）的状态，不能被启动覆盖
-        if crate::platform::is_top_edge(monitors, f.y) {
+        if crate::monitors::is_top_edge(monitors, f.y) {
             f.collapsed = rollup_on;
         }
         if (f.x, f.y, f.w, f.h, f.collapsed) != before {
@@ -460,7 +491,7 @@ fn normalize_fences(
     // 磁贴防重叠：按显示器分组，用各自所在屏工作区把后来者挪到最近空位
     let mut groups: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
     for (i, f) in fences.iter().enumerate() {
-        let key = crate::platform::monitor_for_rect(monitors, (f.x, f.y, f.x + f.w, f.y + f.h));
+        let key = crate::monitors::monitor_for_rect(monitors, (f.x, f.y, f.x + f.w, f.y + f.h));
         groups.entry(key).or_default().push(i);
     }
     for (key, idxs) in groups {
@@ -477,7 +508,7 @@ fn normalize_fences(
             if (fences[i].x, fences[i].y) != (subset[k].x, subset[k].y) {
                 fences[i].x = subset[k].x;
                 fences[i].y = subset[k].y;
-                if crate::platform::is_top_edge(monitors, fences[i].y) {
+                if crate::monitors::is_top_edge(monitors, fences[i].y) {
                     fences[i].collapsed = rollup_on;
                 }
                 changed.push(fences[i].id);
@@ -498,12 +529,17 @@ pub fn window_origin(f: &FenceConfig) -> (i32, i32) {
 #[cfg(test)]
 pub(crate) mod test_util {
     use super::*;
-    use crate::platform::MonitorInfo;
+    use crate::monitors::ScreenEnv;
     use std::path::PathBuf;
 
     /// 测试用单屏 1920x1080（工作区同尺寸，无任务栏）
     pub(crate) fn mono_monitor() -> MonitorInfo {
         MonitorInfo { rect: (0, 0, 1920, 1080), work: (0, 0, 1920, 1080), primary: true, dpi: 96 }
+    }
+
+    /// 测试用单屏显示环境快照（1920x1080，工作区同尺寸）
+    pub(crate) fn test_env() -> ScreenEnv {
+        ScreenEnv { screen: (1920, 1080), work_area: (0, 0, 1920, 1080), monitors: vec![mono_monitor()] }
     }
 
     /// 每个测试 App 用独立的临时配置路径：save 能成功落盘，不会触发 log_error 去初始化全局日志目录
@@ -521,7 +557,7 @@ pub(crate) mod test_util {
         if !skip_startup_normalize {
             cfg.fences = fences.clone();
         }
-        let mut app = App::new(cfg, tmp_cfg_path("app"), None, None);
+        let mut app = App::new(cfg, tmp_cfg_path("app"), None, None, test_env());
         if skip_startup_normalize {
             app.cfg.fences = fences;
         }

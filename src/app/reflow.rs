@@ -200,7 +200,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        App::new(cfg, PathBuf::new(), None, None)
+        App::new(cfg, PathBuf::new(), None, None, crate::app::test_util::test_env())
     }
 
     #[test]

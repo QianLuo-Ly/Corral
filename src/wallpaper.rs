@@ -36,7 +36,7 @@ pub struct Wallpaper {
 }
 
 fn spi_path() -> String {
-    let mut buf = vec![0u16; 520];
+    let mut buf = [0u16; 520];
     let r = unsafe {
         SystemParametersInfoW(
             SPI_GETDESKWALLPAPER,
@@ -60,22 +60,38 @@ fn reg_str(subkey: &str, name: &str) -> Option<String> {
 }
 
 fn parse_color(s: &str) -> [u8; 3] {
-    let v: Vec<u32> = s.split_whitespace().filter_map(|p| p.parse().ok()).collect();
-    if v.len() >= 3 {
-        [v[0].min(255) as u8, v[1].min(255) as u8, v[2].min(255) as u8]
-    } else {
-        [0, 0, 0]
+    let mut v = [0u32; 3];
+    let mut n = 0usize;
+    for p in s.split_whitespace().filter_map(|p| p.parse::<u32>().ok()) {
+        if n < 3 {
+            v[n] = p.min(255);
+            n += 1;
+        }
     }
+    if n >= 3 { [v[0] as u8, v[1] as u8, v[2] as u8] } else { [0, 0, 0] }
 }
 
 /// 当前系统壁纸铺放参数：样式（填充/适应/拉伸/平铺/居中）、是否平铺、背景色
 fn current_params() -> WallParams {
-    let style = reg_str("Control Panel\\Desktop", "WallpaperStyle")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(10);
-    let tile = reg_str("Control Panel\\Desktop", "TileWallpaper")
-        .map(|s| s.trim() == "1" || s == "2")
-        .unwrap_or(false);
+    // 同一注册表子键一次打开取两个值，少一次句柄打开
+    let (style, tile) = match RegKey::predef(HKEY_CURRENT_USER).open_subkey("Control Panel\\Desktop") {
+        Ok(k) => {
+            let style = k
+                .get_value::<String, _>("WallpaperStyle")
+                .ok()
+                .or_else(|| k.get_value::<u32, _>("WallpaperStyle").ok().map(|v| v.to_string()))
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(10);
+            let tile = k
+                .get_value::<String, _>("TileWallpaper")
+                .ok()
+                .or_else(|| k.get_value::<u32, _>("TileWallpaper").ok().map(|v| v.to_string()))
+                .map(|s| s.trim() == "1" || s == "2")
+                .unwrap_or(false);
+            (style, tile)
+        }
+        Err(_) => (10, false),
+    };
     let bg = reg_str("Control Panel\\Colors", "Background")
         .map(|s| parse_color(&s))
         .unwrap_or([0, 0, 0]);
@@ -241,9 +257,9 @@ impl Wallpaper {
             let dst_row = &mut dst[y * w..(y + 1) * w];
             if full_x {
                 let s = lx as usize;
-                dst_row.copy_from_slice(&src_row[s..s + w]);
-                for p in dst_row.iter_mut() {
-                    *p |= 0xFF00_0000;
+                let src = &src_row[s..s + w];
+                for (d, &sv) in dst_row.iter_mut().zip(src) {
+                    *d = 0xFF00_0000 | sv;
                 }
             } else {
                 for (x, p) in dst_row.iter_mut().enumerate() {
