@@ -452,10 +452,7 @@ fn backup_corrupt(path: &PathBuf) -> Option<PathBuf> {
 
 impl Config {
     pub fn default_path() -> PathBuf {
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("Corral").join("config.json")
+        crate::paths::config_file()
     }
 
     pub fn load(path: &PathBuf) -> Config {

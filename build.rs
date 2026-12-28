@@ -54,11 +54,25 @@ fn embed_icon(manifest_dir: &Path) {
     }
 }
 
+/// 全局唯一版本号来源：根目录 VERSION 文件。
+/// 所有运行时代码统一读 env!("CORRAL_VERSION")，打包脚本再把 Cargo.toml / 文档同步到同一值。
+fn corral_version(root: &Path) -> String {
+    let path = root.join("VERSION");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("读取版本号 {} 失败: {e}", path.display()));
+    let v = text.trim();
+    assert!(!v.is_empty(), "版本号文件 {} 不能为空", path.display());
+    println!("cargo:rustc-env=CORRAL_VERSION={v}");
+    v.to_string()
+}
+
 fn main() {
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    corral_version(&root);
     println!("cargo:rerun-if-changed=corral.manifest");
     println!("cargo:rerun-if-changed=assets/corral.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
         let manifest = root.join("corral.manifest");
         // 必须把 application manifest 嵌进 exe：没有 supportedOS 声明的进程会被系统按旧版兼容模式对待，
         // WS_EX_LAYERED 子窗口会被拒绝创建（ERROR_INVALID_HANDLE），桌面挂载直接失效。

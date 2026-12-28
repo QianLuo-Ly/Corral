@@ -55,12 +55,19 @@ impl App {
 
     /// 清空所有换行补间（围栏拖动结束提交真实位置时调用）；若拖放滑动补间还在跑，
     /// 一并把它的真实位置提交掉，避免留下带 pins 的半截动画。
+    /// 只清理围栏拖动与换行补间自己的 pins 分组，绝不动自由图标避让分组的 pins。
     pub fn stop_reflows(&mut self) {
+        let ids: Vec<u32> = self.reflows.keys().copied().collect();
         self.reflows.clear();
+        for id in ids {
+            self.clear_pin_group(id);
+        }
+        self.clear_pin_group(crate::dock::PIN_GROUP_FENCE_MOVE);
         self.finish_slides();
     }
 
-    /// 立即结束拖放滑动补间：提交真实位置并撤掉 pins
+    /// 立即结束拖放滑动补间：提交真实位置并撤掉本来源的 pins。
+    /// 后台异步写入时钉子延后到移动落地再撤（`clear_pin_group`），避免真实位置未就位先撤钉闪回。
     pub fn finish_slides(&mut self) {
         self.slides_hold = None;
         if self.slides.is_empty() {
@@ -68,10 +75,8 @@ impl App {
         }
         let slides = std::mem::take(&mut self.slides);
         let moves: Vec<(i32, i32, i32)> = slides.iter().map(|s| (s.idx, s.to.0, s.to.1)).collect();
-        if let Some(d) = self.desk.as_ref() {
-            d.apply_moves(&moves);
-        }
-        crate::dock::set_pins(&[]);
+        self.submit_moves(&moves);
+        self.clear_pin_group(crate::dock::PIN_GROUP_SLIDE);
     }
 
     /// 拖放滑动补间进行中？（期间全量同步与落位复核都要让路，别打断动画）
@@ -85,23 +90,26 @@ impl App {
         self.slides.iter().map(|s| s.idx as u32).collect()
     }
 
-    /// 按当前插值位置写 pins（屏幕坐标转 ListView 客户区坐标）
-    pub(super) fn publish_slide_pins(&self, now: Instant) {
+    /// 按当前插值位置写 pins（屏幕坐标转 ListView 客户区坐标），只写拖放滑动分组
+    pub(super) fn publish_slide_pins(&mut self, now: Instant) {
         let Some(lv_o) = self.desk.as_ref().map(|d| d.lv_origin) else { return };
-        let mut pins: Vec<(i32, i32, i32)> = Vec::with_capacity(self.slides.len());
+        let mut pins = std::mem::take(&mut self.pin_scratch);
+        pins.clear();
+        pins.reserve(self.slides.len());
         for s in &self.slides {
             let p = s.current(now);
             pins.push((s.idx, p.0 - lv_o.0, p.1 - lv_o.1));
         }
-        if !pins.is_empty() {
-            crate::dock::set_pins(&pins);
-        }
+        crate::dock::set_pin_group(crate::dock::PIN_GROUP_SLIDE, &pins);
+        pins.clear();
+        self.pin_scratch = pins;
     }
 
     /// 推进所有进行中的补间：到期清掉，并把当前插值位置重新写进 pins。
     /// 返回是否还有补间在跑（false 时调用方停表）。
     pub fn tick_reflows(&mut self) -> bool {
         let now = Instant::now();
+        let mut more = false;
         if !self.slides.is_empty() {
             if self.slides.iter().all(|s| s.done(now)) {
                 // 补间到终点：先把钉子落到最终格子并等 explorer 真正按这一版画完一帧，
@@ -120,16 +128,14 @@ impl App {
                 let painted = crate::dock::painted_version();
                 let reached = painted.wrapping_sub(ver) as i32 >= 0;
                 if !reached && started.elapsed().as_millis() < SLIDE_HOLD_MAX_MS as u128 {
-                    return true;
-                }
-                // 动画收尾：提交真实位置再撤 pins，由钩子的定格像素覆盖 Explorer 的移动补间
-                self.finish_slides();
-                if self.reflows.is_empty() {
-                    return false;
+                    more = true;
+                } else {
+                    // 动画收尾：提交真实位置再撤 pins，由钩子的定格像素覆盖 Explorer 的移动补间
+                    self.finish_slides();
                 }
             } else {
                 self.publish_slide_pins(now);
-                return true;
+                more = true;
             }
         }
         let ids: Vec<u32> = self.reflows.keys().copied().collect();
@@ -142,42 +148,54 @@ impl App {
             }
         }
         for id in finished {
-            // 收尾这一帧把 pins 落到最终格子，避免最后一帧停在插值中间
-            self.publish_reflow_pins(id, now);
-        }
-        if self.reflows.is_empty() {
-            return false;
-        }
-        // 剩下的补间（finished 已移除）逐围栏发布当前帧位置；沿用上面已收集的 id 列表，不再分配第二份
-        for &id in &ids {
-            if self.reflows.contains_key(&id) {
+            // 换行补间在拖动期间结束时不能立刻撤 pins：图标真实位置还没提交到格子（提交在松手时），
+            // 撤了会让图标掉回上一拍的旧位置闪一下。保留 pins 在最终格；松手时由 stop_reflows 统一清。
+            if self.drag.is_none() {
+                self.publish_reflow_pins(id, now);
+                self.clear_pin_group(id);
+            } else {
                 self.publish_reflow_pins(id, now);
             }
         }
-        true
+        if !self.reflows.is_empty() {
+            // 剩下的补间逐围栏发布当前帧位置
+            for &id in &ids {
+                if self.reflows.contains_key(&id) {
+                    self.publish_reflow_pins(id, now);
+                }
+            }
+            more = true;
+        }
+        // 自由图标避让补间与上面互不干扰，各自维护 pins 分组与真实位置提交
+        if self.tick_free_avoidance(now) {
+            more = true;
+        }
+        more
     }
 
     /// 按「进行中补间当前位置（没有补间就用目标格子）」重写某围栏的 pins
-    fn publish_reflow_pins(&self, id: u32, now: Instant) {
+    fn publish_reflow_pins(&mut self, id: u32, now: Instant) {
         // 只读借用配置，不克隆整份 FenceConfig（含标题与全部图标名）：16ms 动画每拍都会调用
-        let Some(f) = self.fence(id) else { return };
         let Some(lv_o) = self.desk.as_ref().map(|d| d.lv_origin) else { return };
-        let list = self.reflows.get(&id);
-        let mut pins: Vec<(i32, i32, i32)> = Vec::new();
-        for name in &f.icons {
-            let Some(&idx) = self.icon_indices.get(name) else { continue };
-            let local = list
-                .and_then(|l| l.iter().find(|r| &r.name == name))
-                .map(|r| r.current_local(now))
-                .or_else(|| self.drawn_local.get(name).copied())
-                .unwrap_or((0, 0));
-            let sx = f.x + local.0;
-            let sy = f.y + local.1;
-            pins.push((idx, sx - lv_o.0, sy - lv_o.1));
+        let mut pins = std::mem::take(&mut self.pin_scratch);
+        pins.clear();
+        if let Some(f) = self.fence(id) {
+            let list = self.reflows.get(&id);
+            for name in &f.icons {
+                let Some(&idx) = self.icon_indices.get(name) else { continue };
+                let local = list
+                    .and_then(|l| l.iter().find(|r| &r.name == name))
+                    .map(|r| r.current_local(now))
+                    .or_else(|| self.drawn_local.get(name).copied())
+                    .unwrap_or((0, 0));
+                let sx = f.x + local.0;
+                let sy = f.y + local.1;
+                pins.push((idx, sx - lv_o.0, sy - lv_o.1));
+            }
         }
-        if !pins.is_empty() {
-            crate::dock::set_pins(&pins);
-        }
+        crate::dock::set_pin_group(id, &pins);
+        pins.clear();
+        self.pin_scratch = pins;
     }
 }
 

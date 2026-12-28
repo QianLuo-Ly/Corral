@@ -1,0 +1,482 @@
+//! 异步桌面 I/O 调度：把对 explorer 的跨进程读取 / 写入全部交给后台线程，
+//! 主线程（同时承载全局低层鼠标钩子的 UI 线程）只处理内存状态与回执，永远不等 explorer。
+//!
+//! - 后台线程见 `desktop.rs`（`io_start` / `DeskReply`）
+//! - 这里维护请求上下文：同步先读后算、轮询预检、按下快照、移动计数与延后撤钉
+//! - 所有请求回执经 `WM_APP_DESK_IO` 投递到托盘窗口，由 `handle_desk_io` 统一处理
+
+use super::*;
+use crate::app;
+use crate::desktop::DeskReply;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+/// 桌面连接代次：explorer 重启 / 重建连接时递增，旧代次的回执全部丢弃
+static SYNC_EPOCH: AtomicU32 = AtomicU32::new(0);
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+static PROBE_INFLIGHT: AtomicBool = AtomicBool::new(false);
+static APPLYING_SYNC: AtomicBool = AtomicBool::new(false);
+/// 已交给后台线程、尚未收到 MovesDone 的图标移动批次数（钉子撤除依赖它）
+static MOVES_PENDING: AtomicUsize = AtomicUsize::new(0);
+/// 最近一次请求按下快照的 tick 与后台已完成回执的 tick
+static PRESS_SNAP_REQ: AtomicU64 = AtomicU64::new(0);
+static PRESS_SNAP_DONE: AtomicU64 = AtomicU64::new(0);
+
+struct PendingSync {
+    seq: u64,
+    initial: bool,
+    drop: Option<app::IconDrop>,
+    detect_sort: bool,
+}
+
+static SYNC_INFLIGHT: Mutex<Option<PendingSync>> = Mutex::new(None);
+static SYNC_QUEUE: Mutex<VecDeque<PendingSync>> = Mutex::new(VecDeque::new());
+/// 等真实图标位置落地后再撤的钉子分组（组 id 或 PIN_GROUP_* 常量）
+static PENDING_PIN_CLEARS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// 回执到达时 App 正被嵌套消息泵借用（如菜单/模态框）：暂存读回结果，下一轮消息循环再应用
+type ReadPayload = (PendingSync, Option<Vec<crate::desktop::IconInfo>>, Option<(u32, bool)>);
+static STUCK_READ: Mutex<Option<ReadPayload>> = Mutex::new(None);
+
+/// 启动 / 重连后台桌面 I/O 线程：清空旧代次上下文并把新桌面连接交给后台线程
+pub(crate) unsafe fn reset_desk_io() {
+    let link = app::try_app()
+        .and_then(|c| c.try_borrow().ok())
+        .and_then(|a| {
+            a.desk.as_ref().map(|d| crate::desktop::DeskLink {
+                lv: d.lv.0 as isize,
+                lv_origin: d.lv_origin,
+            })
+        });
+    let Some(link) = link else { return };
+    SYNC_EPOCH.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut g) = SYNC_INFLIGHT.lock() {
+        *g = None;
+    }
+    if let Ok(mut q) = SYNC_QUEUE.lock() {
+        q.clear();
+    }
+    if let Ok(mut g) = PENDING_PIN_CLEARS.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = STUCK_READ.lock() {
+        *g = None;
+    }
+    PROBE_INFLIGHT.store(false, Ordering::Release);
+    PROBE_SEQ.store(0, Ordering::Relaxed);
+    APPLYING_SYNC.store(false, Ordering::Release);
+    MOVES_PENDING.store(0, Ordering::Release);
+    PRESS_SNAP_REQ.store(0, Ordering::Release);
+    PRESS_SNAP_DONE.store(0, Ordering::Release);
+    crate::desktop::io_drop_replies();
+    crate::desktop::io_start(link, TRAY_HWND.load(Ordering::Relaxed), WM_APP_DESK_IO);
+}
+
+pub(crate) fn desk_io_active() -> bool {
+    crate::desktop::io_active()
+}
+
+fn sync_busy() -> bool {
+    APPLYING_SYNC.load(Ordering::Acquire)
+        || PROBE_INFLIGHT.load(Ordering::Acquire)
+        || SYNC_INFLIGHT.lock().map(|g| g.is_some()).unwrap_or(false)
+        || SYNC_QUEUE.lock().map(|q| !q.is_empty()).unwrap_or(false)
+}
+
+/// 平台注入给 App 的提交真实图标位置钩子：后台可用时排队到 I/O 线程并返回 true；
+/// 返回 false 时调用方退回同步写入（测试 / 后台线程未启动）
+pub(crate) fn apply_moves_async(moves: &[(i32, i32, i32)]) -> bool {
+    if moves.is_empty() {
+        return true;
+    }
+    if !crate::desktop::io_active() {
+        return false;
+    }
+    let epoch = SYNC_EPOCH.load(Ordering::Acquire);
+    let tag = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
+    MOVES_PENDING.fetch_add(1, Ordering::AcqRel);
+    if crate::desktop::io_apply_moves(epoch, tag, moves.to_vec()) {
+        true
+    } else {
+        let _ = MOVES_PENDING.try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1));
+        false
+    }
+}
+
+/// 撤掉一组钉子：若后台还有未落地的同步读 / 图标移动，延后到它们完成再撤，
+/// 避免「松手撤钉 → 真实位置还没写进 explorer」期间图标闪回旧位置
+pub(crate) fn clear_pin_group_settled(group: u32) {
+    if sync_busy() || MOVES_PENDING.load(Ordering::Acquire) > 0 {
+        if let Ok(mut g) = PENDING_PIN_CLEARS.lock()
+            && !g.contains(&group)
+        {
+            g.push(group);
+        }
+        return;
+    }
+    crate::dock::set_pin_group(group, &[]);
+}
+
+fn try_drain_deferred_pin_clears() {
+    if sync_busy() || MOVES_PENDING.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    let groups: Vec<u32> = match PENDING_PIN_CLEARS.lock() {
+        Ok(mut g) => std::mem::take(&mut *g),
+        Err(_) => return,
+    };
+    if groups.is_empty() {
+        return;
+    }
+    let mut cleared = false;
+    for g in groups {
+        // 新的拖动 / 补间已经接管同一组钉子时不要误清
+        let taken = match app::try_app() {
+            Some(c) => match c.try_borrow() {
+                Ok(a) => {
+                    if g == crate::dock::PIN_GROUP_AVOID {
+                        !a.avoid.is_empty()
+                    } else if g == crate::dock::PIN_GROUP_SLIDE {
+                        !a.slides.is_empty()
+                    } else {
+                        a.drag.is_some() || a.reflows.contains_key(&g)
+                    }
+                }
+                Err(_) => {
+                    if let Ok(mut p) = PENDING_PIN_CLEARS.lock()
+                        && !p.contains(&g)
+                    {
+                        p.push(g);
+                    }
+                    continue;
+                }
+            },
+            None => false,
+        };
+        if taken {
+            continue;
+        }
+        crate::dock::set_pin_group(g, &[]);
+        cleared = true;
+    }
+    if cleared {
+        crate::dock::flush();
+    }
+}
+
+/// 运行时全量同步入口（`sync_and_redraw` 走这里）：返回 true = 已交给后台异步执行；
+/// 返回 false = 后台线程未启用，调用方退回主线程同步实现
+pub(crate) fn desk_io_request_sync(initial: bool, drop: Option<app::IconDrop>) -> bool {
+    request_sync(initial, drop, false)
+}
+
+fn request_sync(initial: bool, drop: Option<app::IconDrop>, detect_sort: bool) -> bool {
+    if !crate::desktop::io_active() {
+        return false;
+    }
+    let Ok(mut q) = SYNC_QUEUE.lock() else { return false };
+    if drop.is_none()
+        && let Some(last) = q.back_mut()
+        && last.drop.is_none()
+    {
+        // 连续多次无上下文的同步请求（菜单操作 / 规则变化）合并为一次，读的是最新状态
+        last.initial |= initial;
+        last.detect_sort |= detect_sort;
+    } else {
+        q.push_back(PendingSync { seq: 0, initial, drop, detect_sort });
+    }
+    std::mem::drop(q);
+    dispatch_next_sync();
+    true
+}
+
+fn dispatch_next_sync() {
+    if APPLYING_SYNC.load(Ordering::Acquire) {
+        return;
+    }
+    if SYNC_INFLIGHT.lock().map(|g| g.is_some()).unwrap_or(true) {
+        return;
+    }
+    let Some(mut p) = SYNC_QUEUE.lock().ok().and_then(|mut q| q.pop_front()) else {
+        return;
+    };
+    let saved = app::try_app()
+        .and_then(|c| c.try_borrow().ok())
+        .map(|a| a.cfg.desktop_folder_flags.unwrap_or(0))
+        .unwrap_or(0);
+    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+    p.seq = seq;
+    let epoch = SYNC_EPOCH.load(Ordering::Acquire);
+    if crate::desktop::io_read_all(epoch, seq, saved) {
+        if let Ok(mut g) = SYNC_INFLIGHT.lock() {
+            *g = Some(p);
+        }
+    } else {
+        // 后台通道发送失败：退回主线程同步执行，保证状态不丢
+        fallback_sync(p);
+    }
+}
+
+fn schedule_desk_io_retry() {
+    let h = TRAY_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = SetTimer(Some(hwnd_from(h)), TIMER_DESK_IO_RETRY, 20, None);
+        }
+    } else {
+        post_any(WM_APP_DESK_IO);
+    }
+}
+
+/// 后台通道不可用时的同步兜底（与改造前行为一致）
+fn fallback_sync(p: PendingSync) {
+    let Some(c) = app::try_app() else { return };
+    let Ok(mut a) = c.try_borrow_mut() else {
+        // App 正被嵌套消息泵借用：放回队首，稍后重试，绝不能丢同步请求
+        if let Ok(mut q) = SYNC_QUEUE.lock() {
+            q.push_front(p);
+        }
+        schedule_desk_io_retry();
+        return;
+    };
+    a.detect_external_sort = p.detect_sort;
+    let dirty = a.sync_icons(p.initial, p.drop).0;
+    a.detect_external_sort = false;
+    let handled_sort = a.external_sort_handled;
+    a.external_sort_handled = false;
+    drop(a);
+    unsafe {
+        for id in dirty {
+            refresh_by_id(id);
+        }
+        update_icon_clipping();
+    }
+    crate::dock::flush();
+    if handled_sort {
+        settle_sort_watch();
+    }
+    dispatch_next_sync();
+    try_drain_deferred_pin_clears();
+}
+
+/// 同步定时器的异步轮询：后台轻量预检桌面图标数量与归属图标位置，不阻塞主线程
+pub(crate) fn desk_io_poll_tick() {
+    if !crate::desktop::io_active() {
+        return;
+    }
+    if PROBE_INFLIGHT.load(Ordering::Acquire) || APPLYING_SYNC.load(Ordering::Acquire) {
+        return;
+    }
+    if SYNC_INFLIGHT.lock().map(|g| g.is_some()).unwrap_or(true) {
+        return;
+    }
+    if SYNC_QUEUE.lock().map(|q| !q.is_empty()).unwrap_or(true) {
+        return;
+    }
+    let spec = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
+        Some(mut a) => a.prepare_poll_spec(),
+        None => return,
+    };
+    let Some(spec) = spec else { return };
+    issue_probe(spec);
+}
+
+/// 拖放收尾复核拍：后台轻量检查归属图标是否偏离期望位置，偏离才触发全量同步
+pub(crate) fn desk_io_owned_check() {
+    if !crate::desktop::io_active() {
+        return;
+    }
+    if PROBE_INFLIGHT.load(Ordering::Acquire) || APPLYING_SYNC.load(Ordering::Acquire) {
+        return;
+    }
+    if SYNC_INFLIGHT.lock().map(|g| g.is_some()).unwrap_or(true) {
+        return;
+    }
+    if SYNC_QUEUE.lock().map(|q| !q.is_empty()).unwrap_or(true) {
+        return;
+    }
+    let spec = app::try_app()
+        .and_then(|c| c.try_borrow().ok())
+        .and_then(|a| a.prepare_owned_probe());
+    if let Some(spec) = spec {
+        issue_probe(spec);
+    }
+}
+
+fn issue_probe(spec: app::PollSpec) {
+    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let epoch = SYNC_EPOCH.load(Ordering::Acquire);
+    PROBE_SEQ.store(seq, Ordering::Relaxed);
+    PROBE_INFLIGHT.store(true, Ordering::Release);
+    if !crate::desktop::io_probe(
+        epoch,
+        seq,
+        spec.known_len,
+        spec.immediate,
+        spec.force_full,
+        spec.owned,
+    ) {
+        PROBE_INFLIGHT.store(false, Ordering::Release);
+    }
+}
+
+/// 请求后台抓一次图标按下快照；返回 false 表示后台不可用（调用方应退回同步查询）
+pub(crate) fn desk_io_request_press_snapshot(tick: u64, x: i32, y: i32) -> bool {
+    if !crate::desktop::io_active() {
+        return false;
+    }
+    let epoch = SYNC_EPOCH.load(Ordering::Acquire);
+    PRESS_SNAP_REQ.store(tick, Ordering::Release);
+    crate::desktop::io_press_snapshot(epoch, tick, x, y)
+}
+
+/// 某次按下的快照是否仍在后台查询中（拖放落位要等它回来再判定归属）
+pub(crate) fn press_snapshot_pending(tick: u64) -> bool {
+    crate::desktop::io_active()
+        && PRESS_SNAP_REQ.load(Ordering::Acquire) == tick
+        && PRESS_SNAP_DONE.load(Ordering::Acquire) != tick
+}
+
+/// 在已拿到 App 独占借用的前提下应用后台读回的图标快照
+fn apply_read_locked(
+    a: &mut app::App,
+    p: &PendingSync,
+    icons: Option<Vec<crate::desktop::IconInfo>>,
+    flags: Option<(u32, bool)>,
+) -> (Vec<u32>, bool) {
+    APPLYING_SYNC.store(true, Ordering::Release);
+    a.detect_external_sort = p.detect_sort;
+    let (dirty, _changed) = a.apply_sync_icons(p.initial, p.drop.clone(), icons, flags);
+    a.detect_external_sort = false;
+    let handled_sort = a.external_sort_handled;
+    a.external_sort_handled = false;
+    APPLYING_SYNC.store(false, Ordering::Release);
+    (dirty, handled_sort)
+}
+
+fn after_read_applied(dirty: Vec<u32>, handled_sort: bool) {
+    unsafe {
+        for id in dirty {
+            refresh_by_id(id);
+        }
+        update_icon_clipping();
+        crate::dock::flush();
+    }
+    if handled_sort {
+        settle_sort_watch();
+    }
+    dispatch_next_sync();
+    try_drain_deferred_pin_clears();
+}
+
+/// 托盘窗口收到 `WM_APP_DESK_IO`：取走后台回执并在主线程应用（只改内存状态 / 提交通知）
+pub(crate) fn handle_desk_io() {
+    let replies = crate::desktop::io_take_replies();
+    let epoch = SYNC_EPOCH.load(Ordering::Acquire);
+    for reply in replies {
+        match reply {
+            DeskReply::Probe { epoch: e, seq, need } => {
+                if e != epoch {
+                    continue;
+                }
+                if !PROBE_INFLIGHT.load(Ordering::Acquire)
+                    || seq != PROBE_SEQ.load(Ordering::Relaxed)
+                {
+                    continue;
+                }
+                PROBE_INFLIGHT.store(false, Ordering::Release);
+                if need {
+                    let _ = request_sync(false, None, true);
+                }
+                try_drain_deferred_pin_clears();
+            }
+            DeskReply::ReadAll { epoch: e, seq, icons, flags } => {
+                if e != epoch {
+                    continue;
+                }
+                let pending = match SYNC_INFLIGHT.lock() {
+                    Ok(mut g) => match g.as_ref() {
+                        Some(p) if p.seq == seq => g.take(),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                };
+                let Some(p) = pending else { continue };
+                let deferred = match app::try_app() {
+                    Some(c) => match c.try_borrow_mut() {
+                        Ok(mut a) => {
+                            let (dirty, handled_sort) = apply_read_locked(&mut a, &p, icons, flags);
+                            drop(a);
+                            after_read_applied(dirty, handled_sort);
+                            None
+                        }
+                        Err(_) => Some((p, icons, flags)),
+                    },
+                    None => None,
+                };
+                if let Some(payload) = deferred {
+                    // 嵌套消息泵里收到了回执（菜单 / 模态框）：暂存下来，下一轮消息循环再应用
+                    if let Ok(mut g) = STUCK_READ.lock() {
+                        *g = Some(payload);
+                    }
+                    schedule_desk_io_retry();
+                }
+            }
+            DeskReply::MovesDone { epoch: e, tag } => {
+                let _ = tag;
+                if e != epoch {
+                    continue;
+                }
+                let _ = MOVES_PENDING
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1));
+                try_drain_deferred_pin_clears();
+            }
+            DeskReply::PressSnapshot { epoch: e, tick, name, selected, ok } => {
+                let _ = ok;
+                if e != epoch {
+                    continue;
+                }
+                if let Ok(mut g) = PRESS_SNAPSHOT.lock() {
+                    *g = Some(PressSnapshot { tick, name, selected });
+                }
+                PRESS_SNAP_DONE.store(tick, Ordering::Release);
+                // 松手落位正在等这份快照：重新投递落位消息，resolve 即可取到快照
+                let waiting = PENDING_DESKTOP_DROP
+                    .lock()
+                    .map(|g| g.as_ref().is_some_and(|d| d.tick == tick))
+                    .unwrap_or(false);
+                if waiting {
+                    post_any(WM_APP_DESKTOP_DROP);
+                }
+            }
+        }
+    }
+    // 队列里还有因 App 被借用而退回的同步请求时继续派发
+    dispatch_next_sync();
+    // 上一轮因 App 被借用而暂存的读回结果：现在重试应用
+    loop {
+        let payload = match STUCK_READ.lock() {
+            Ok(mut g) => g.take(),
+            Err(_) => None,
+        };
+        let Some((p, icons, flags)) = payload else { break };
+        let Some(c) = app::try_app() else { break };
+        let failed = match c.try_borrow_mut() {
+            Ok(mut a) => {
+                let (dirty, handled_sort) = apply_read_locked(&mut a, &p, icons, flags);
+                drop(a);
+                after_read_applied(dirty, handled_sort);
+                None
+            }
+            Err(_) => Some((p, icons, flags)),
+        };
+        if let Some(payload) = failed {
+            if let Ok(mut g) = STUCK_READ.lock() {
+                *g = Some(payload);
+            }
+            schedule_desk_io_retry();
+            break;
+        }
+    }
+}

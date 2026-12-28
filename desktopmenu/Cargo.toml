@@ -1,0 +1,18 @@
+[package]
+name = "corral-desktopmenu"
+version = "0.1.0"
+edition = "2024"
+description = "Corral 桌面右键菜单扩展（在桌面空白处的原生右键菜单里加「配置 Corral」）"
+
+[lib]
+name = "corral_desktop_menu"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-core = "0.101"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+] }

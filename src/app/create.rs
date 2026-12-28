@@ -116,23 +116,23 @@ impl App {
     /// 新围栏标题留空，由创建后的命名输入框让用户自己填；与已有围栏重叠时就近挪到空位。
     pub fn create_fence_in_rect(&mut self, x0: i32, y0: i32, w: i32, h: i32) -> u32 {
         let mut icons: Vec<String> = Vec::new();
-        if let Some(d) = self.desk.as_ref() {
-            let lv_o = d.lv_origin;
+        if self.desk.is_some() {
+            // 用同步缓存里的图标屏幕位置（`icon_screen` 已含全部桌面图标的屏幕坐标），
+            // 主线程不再为拖框创建去跨进程读 explorer
             let vw = super::appearance::icon_visual_w(self.cell_w);
             let icon_cx = super::appearance::icon_center_offset(vw);
             let row_h = self.cell_h.max(1);
-            for ic in d.read_icons().unwrap_or_default() {
-                let (ix, iy) = (ic.x + lv_o.0, ic.y + lv_o.1);
-                let cx = ix + icon_cx;
-                let cy = iy + row_h / 2;
+            for (name, ix, iy) in &self.icon_screen {
+                let cx = *ix + icon_cx;
+                let cy = *iy + row_h / 2;
                 let in_rect = cx >= x0 && cx < x0 + w && cy >= y0 && cy < y0 + h;
                 let owned = self
                     .cfg
                     .fences
                     .iter()
-                    .any(|f| f.icons.iter().any(|n| n == &ic.name));
+                    .any(|f| f.icons.iter().any(|n| n == name));
                 if in_rect && !owned {
-                    icons.push(ic.name);
+                    icons.push(name.clone());
                 }
             }
         }

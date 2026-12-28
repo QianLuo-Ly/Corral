@@ -56,12 +56,26 @@ unsafe fn tray_notify_add(hwnd: HWND) {
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, SM_CXSMICON,
+        SM_CYSMICON,
+    };
     unsafe {
-        // 优先用 exe 内嵌的应用图标（MAKEINTRESOURCE(1)，见 build.rs / assets/corral.ico）；没有资源时退回系统默认图标
+        // 用 exe 内嵌真 logo（MAKEINTRESOURCE(1)，见 build.rs）；LoadIconW 在高 DPI 下取不到精确尺寸
         let hicon = GetModuleHandleW(None)
             .ok()
-            .and_then(|hm| LoadIconW(Some(HINSTANCE(hm.0)), PCWSTR(1 as *const u16)).ok())
+            .and_then(|hm| {
+                LoadImageW(
+                    Some(HINSTANCE(hm.0)),
+                    PCWSTR(1 as *const u16),
+                    IMAGE_ICON,
+                    GetSystemMetrics(SM_CXSMICON),
+                    GetSystemMetrics(SM_CYSMICON),
+                    LR_DEFAULTCOLOR,
+                )
+                .ok()
+                .map(|h| HICON(h.0))
+            })
             .or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
         let Some(hicon) = hicon else {
             return;
@@ -144,7 +158,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
+        activate_menu_host(hwnd);
         app::app().borrow_mut().menu_open = true;
         let cmd = TrackPopupMenu(
             menu,
@@ -158,6 +172,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         .0 as usize;
         app::app().borrow_mut().menu_open = false;
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        restore_menu_host(hwnd);
         let _ = DestroyMenu(menu);
         if cmd != 0 {
             exec_cmd(hwnd, 0, cmd, None);
@@ -198,6 +213,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 }
                 return LRESULT(0);
             }
+            WM_TIMER if wparam.0 == TIMER_DESK_IO_RETRY => {
+                let _ = KillTimer(Some(hwnd), TIMER_DESK_IO_RETRY);
+                handle_desk_io();
+                return LRESULT(0);
+            }
             WM_APP_TRAY => {
                 // 未设置 NOTIFYICON_VERSION_4 时，lparam 低 16 位就是鼠标消息
                 let ev = (lparam.0 as u32) & 0xFFFF;
@@ -225,6 +245,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 peek::sync_from_cursor();
                 return LRESULT(0);
             }
+            WM_APP_SELECTION_PREVIEW => {
+                // 右键拖框选区预览：低层钩子只投递矩形，主线程异步重绘
+                flush_selection_preview();
+                return LRESULT(0);
+            }
             WM_APP_CREATE_FENCE => {
                 finish_pending_fence();
                 return LRESULT(0);
@@ -233,23 +258,39 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 open_settings();
                 return LRESULT(0);
             }
+            WM_APP_DESK_IO => {
+                // 后台桌面 I/O 线程回执（同步读取 / 预检 / 移动完成 / 按下快照）：主线程只应用内存状态
+                handle_desk_io();
+                return LRESULT(0);
+            }
             WM_APP_PRESS_SNAPSHOT => {
-                // 主线程趁拖动刚开始（图标还在原位）用 LVM_HITTEST 拿到权威的被按图标名，
-                // 并抓一份 Explorer 当前选中集合（多选拖动整组处理）。
+                // 趁拖动刚开始（图标还在原位）拿到权威的被按图标名与 Explorer 选中集合（多选拖动整组处理）。
+                // 正常走后端桌面 I/O 线程异步查询，主线程绝不等 explorer；后台不可用时才退回同步查询。
                 // DRAG_ICON 已被清空说明按下其实落在围栏上，或松手消息已经先到，直接跳过。
                 let press = DRAG_ICON.lock().ok().and_then(|g| g.clone());
-                let snap = press.map(|p| {
-                    let (name, selected) = match app::app().try_borrow() {
-                        Ok(a) => match a.desk.as_ref() {
-                            Some(d) => (d.icon_name_at(p.x, p.y), d.selected_icon_names()),
-                            None => (None, Vec::new()),
-                        },
-                        Err(_) => (None, Vec::new()),
-                    };
-                    PressSnapshot { tick: p.tick, name, selected }
-                });
-                if let Ok(mut g) = PRESS_SNAPSHOT.lock() {
-                    *g = snap;
+                match press {
+                    Some(p) => {
+                        if let Ok(mut g) = PRESS_SNAPSHOT.lock() {
+                            *g = None;
+                        }
+                        if !desk_io_request_press_snapshot(p.tick, p.x, p.y) {
+                            let (name, selected) = match app::app().try_borrow() {
+                                Ok(a) => match a.desk.as_ref() {
+                                    Some(d) => (d.icon_name_at(p.x, p.y), d.selected_icon_names()),
+                                    None => (None, Vec::new()),
+                                },
+                                Err(_) => (None, Vec::new()),
+                            };
+                            if let Ok(mut g) = PRESS_SNAPSHOT.lock() {
+                                *g = Some(PressSnapshot { tick: p.tick, name, selected });
+                            }
+                        }
+                    }
+                    None => {
+                        if let Ok(mut g) = PRESS_SNAPSHOT.lock() {
+                            *g = None;
+                        }
+                    }
                 }
                 return LRESULT(0);
             }
@@ -258,11 +299,33 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 // 延迟再做归属判定，并连续多拍复核：归属逻辑幂等，位置被 Explorer 的收尾覆盖
                 // 也会被下一拍重新摆回格子。围栏内调整顺序时 Explorer 会把被拖图标压到目标格
                 // 上过渡，这里提前解析并缩短首拍延迟，让重排动画尽快接上，别让重叠画面停留。
-                let drop = PENDING_DESKTOP_DROP
-                    .lock()
-                    .ok()
-                    .and_then(|mut p| p.take())
-                    .and_then(resolve_desktop_drop);
+                let pending = match PENDING_DESKTOP_DROP.lock() {
+                    Ok(mut p) => {
+                        if let Some(d) = p.as_ref() {
+                            let ready = PRESS_SNAPSHOT
+                                .lock()
+                                .ok()
+                                .map(|g| g.as_ref().is_some_and(|s| s.tick == d.tick))
+                                .unwrap_or(false);
+                            if !ready {
+                                // 按下快照还在后台查询：先留着落位信息，等回执重新投递本消息
+                                if press_snapshot_pending(d.tick) {
+                                    return LRESULT(0);
+                                }
+                                // 极快的拖放（还没发过移动事件的快照请求）：
+                                // 主线程补请一次快照，避免退回缓存名而丢掉多选集合
+                                if desk_io_active()
+                                    && desk_io_request_press_snapshot(d.tick, d.press.0, d.press.1)
+                                {
+                                    return LRESULT(0);
+                                }
+                            }
+                        }
+                        p.take()
+                    }
+                    Err(_) => None,
+                };
+                let drop = pending.and_then(resolve_desktop_drop);
                 let fast = drop
                     .as_ref()
                     .map(|d| {
@@ -310,12 +373,17 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     // 复核拍：只在归属图标实时位置确实偏离期望（且不在 Explorer 补间宽限内）
                     // 时才重新同步。每拍全量跨进程读图标既卡主线程，又会在 Explorer 补间未结束
                     // 时重复提交位置，造成图标反复摆位的闪烁。
-                    let need = app::app()
-                        .try_borrow()
-                        .map(|a| a.owned_sync_needed())
-                        .unwrap_or(false);
-                    if need {
-                        sync_and_redraw(false, None);
+                    if desk_io_active() {
+                        // 后台轻量预检：主线程不等 explorer，偏离才会在回执后触发同步
+                        desk_io_owned_check();
+                    } else {
+                        let need = app::app()
+                            .try_borrow()
+                            .map(|a| a.owned_sync_needed())
+                            .unwrap_or(false);
+                        if need {
+                            sync_and_redraw(false, None);
+                        }
                     }
                 }
                 if left <= 1 {
@@ -480,11 +548,16 @@ fn resolve_desktop_drop(d: DropInfo) -> Option<app::IconDrop> {
     let (press_name, mut selected) = match snap {
         Some(s) => (s.name, s.selected),
         None => {
-            let a = app::app().borrow();
-            let desk = a.desk.as_ref()?;
-            let name = d.hint.clone().or_else(|| desk.icon_name_at(d.press.0, d.press.1));
-            let sel = desk.selected_icon_names();
-            (name, sel)
+            if crate::platform::desk_io_active() {
+                // 后台模式主线程不碰 explorer：快照缺失时只用钩子缓存名，绝不做同步查询
+                (d.hint.clone(), Vec::new())
+            } else {
+                let a = app::app().borrow();
+                let desk = a.desk.as_ref()?;
+                let name = d.hint.clone().or_else(|| desk.icon_name_at(d.press.0, d.press.1));
+                let sel = desk.selected_icon_names();
+                (name, sel)
+            }
         }
     };
     // 快照存在时它是权威：按下点确实不在图标上（桌面空白）就绝不能被过期的缓存名误收编
@@ -517,7 +590,9 @@ pub(crate) unsafe fn create_tray_window() {
         };
         let _ = RegisterClassExW(&wc);
         match CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            // WS_EX_LAYERED + 全透明：弹菜单时需要临时以 1x1 可见状态成为前台窗口，
+            // 而 Win32 规定 TrackPopupMenu 的宿主必须是前台，否则点击菜单外不会自动关闭。
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             tray_class(),
             w!("Corral Tray"),
             WS_POPUP,
@@ -531,6 +606,12 @@ pub(crate) unsafe fn create_tray_window() {
             None,
         ) {
             Ok(h) => {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes(
+                    h,
+                    COLORREF(0),
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::LWA_ALPHA,
+                );
                 TRAY_HWND.store(h.0 as isize, Ordering::Relaxed);
                 crate::dock::set_ack_hwnd(h.0 as isize);
                 tray_notify_add(h);
@@ -688,6 +769,8 @@ pub(crate) unsafe fn reattach_desktop() -> bool {
             a.hint_open = false;
             a.apply_desktop(Some(desk), crate::platform::capture_screen_env());
         }
+        // 后台桌面 I/O 线程切到新桌面连接（旧代次回执全部作废，得赶在下面清裁剪/钉子之前）
+        crate::platform::reset_desk_io();
         // 旧桌面重连后速隐状态已重置：提示窗也一并收起，避免残留半屏提示
         close_quick_hide_hint();
         // 旧 Explorer 的钩子已经消失：清掉共享状态里的裁剪 / 钉子 / 面板，并让绘制缓存全部作废
@@ -810,6 +893,8 @@ unsafe fn try_attach_desktop() -> bool {
             a.hint_open = false;
             a.apply_desktop(Some(desk), crate::platform::capture_screen_env());
         }
+        // 后台桌面 I/O 线程切到刚接入的桌面连接（旧代次回执全部作废）
+        crate::platform::reset_desk_io();
         // 纯窗口模式启动时没有加载壁纸（挂载模式合成假透明背景要用）
         let (vx, vy, vw, vh) = crate::platform::virtual_screen();
         let wallpaper = crate::wallpaper::Wallpaper::load(vx, vy, vw.max(1) as usize, vh.max(1) as usize);

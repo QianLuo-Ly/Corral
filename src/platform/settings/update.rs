@@ -3,7 +3,7 @@
 //!   来自设置页输入并存入本地配置，留空时回退环境变量 `GITHUB_TOKEN` / `GH_TOKEN`。
 //! - 兼容旧的自定义更新清单 JSON：`{"version":"x.y.z","url":"https://…","notes":"…"}`。
 //! - 下载安装包：GitHub 资产先经 API（带令牌）返回 302，跳到带签名的对象存储地址后**不再带令牌**，
-//!   流式写入 `%LOCALAPPDATA%\Corral\updates\`，过程中原子变量记进度并通知设置窗口重绘。
+//!   流式写入数据目录下的 `updates\`（默认 `<程序目录>\data\updates`），过程中原子变量记进度并通知设置窗口重绘。
 
 use super::*;
 use std::io::Write;
@@ -452,7 +452,7 @@ unsafe fn send_get(url: &str, headers: &str, recv_ms: i32) -> Result<Resp, Strin
     let Some((host, port, path, secure)) = parse_url(url) else {
         return Err("更新地址无效（需要 http:// 或 https:// 开头的完整地址）".to_string());
     };
-    let agent = format!("Corral/{}", env!("CARGO_PKG_VERSION"));
+    let agent = format!("Corral/{}", env!("CORRAL_VERSION"));
     let agent_w = to_wide(&agent);
     let session = unsafe {
         WinHttpOpen(
@@ -531,7 +531,7 @@ fn get_text(url: &str, token: Option<&str>, accept: Option<&str>, max_body: usiz
     let mut url = url.trim().to_string();
     let mut token = token.map(|t| t.to_string());
     for _hop in 0..6 {
-        let mut headers = format!("User-Agent: Corral/{}\r\n", env!("CARGO_PKG_VERSION"));
+        let mut headers = format!("User-Agent: Corral/{}\r\n", env!("CORRAL_VERSION"));
         if let Some(a) = accept {
             headers.push_str(&format!("Accept: {a}\r\n"));
             if a == GH_ACCEPT {
@@ -674,7 +674,7 @@ fn parse_release(body: &[u8], owner: &str, repo: &str) -> UpdateResult {
         }
     }
     let asset = pick_asset(&assets, &version);
-    let newer = version_gt(&version, env!("CARGO_PKG_VERSION"));
+    let newer = version_gt(&version, env!("CORRAL_VERSION"));
     UpdateResult { version, notes, page_url, asset, newer, error: None }
 }
 
@@ -696,7 +696,7 @@ fn parse_manifest(body: &[u8]) -> UpdateResult {
     }
     let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     let notes = v.get("notes").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-    let newer = version_gt(&version, env!("CARGO_PKG_VERSION"));
+    let newer = version_gt(&version, env!("CORRAL_VERSION"));
     UpdateResult { version, notes, page_url: url, asset: None, newer, error: None }
 }
 
@@ -714,10 +714,7 @@ fn check_manifest(url: &str) -> UpdateResult {
 // ---------------------------------------------------------------- 下载安装包
 
 fn updates_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("Corral").join("updates")
+    crate::paths::updates_dir()
 }
 
 /// 资产文件名只保留安全字符，防止路径穿越
@@ -775,7 +772,7 @@ fn download(
     for _hop in 0..6 {
         let mut headers = format!(
             "User-Agent: Corral/{}\r\nAccept: application/octet-stream\r\n",
-            env!("CARGO_PKG_VERSION")
+            env!("CORRAL_VERSION")
         );
         // 只把令牌发给 GitHub 主机，且必须是 HTTPS：明文 HTTP 下绝不附带 Authorization
         if let Some(t) = token.as_deref()
@@ -1046,7 +1043,7 @@ mod tests {
         assert!(r.error.is_none() && !r.newer, "0.0.1 不应比当前版本新");
         assert!(parse_manifest(b"not json").error.is_some());
         // 发布页缺少 html_url 时退回仓库 releases 页
-        let r = parse_release(br#"{"tag_name":"v0.5.0","assets":[]}"#, "o", "r");
+        let r = parse_release(br#"{"tag_name":"v99.0.0","assets":[]}"#, "o", "r");
         assert_eq!(r.page_url, "https://github.com/o/r/releases");
         assert!(r.asset.is_none());
         assert!(r.newer);

@@ -30,7 +30,8 @@ use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HMODULE, HWND, LPARAM, 
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BitBlt, ClientToScreen, CombineRgn, CreateCompatibleDC,
     CreateDIBSection, CreateRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    GetClipBox, GetDC, GetViewportOrgEx, HDC, InvalidateRgn, HGDIOBJ, HRGN, RGN_DIFF, RGN_OR, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, RestoreDC,
+    GetClipBox, GetDC, GetViewportOrgEx, HDC, InvalidateRgn, HGDIOBJ, HRGN, RGN_DIFF, RGN_OR, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, RestoreDC,
     SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn, SelectObject, SetRectRgn, SetViewportOrgEx, StretchDIBits, UpdateWindow,
 };
 
@@ -64,8 +65,9 @@ fn blend_premul_alpha() -> windows::Win32::Graphics::Gdi::BLENDFUNCTION {
 
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DefWindowProcW, FindWindowExW, PeekMessageW, PostMessageW, RegisterWindowMessageW,
-    SendMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HWND_MESSAGE, MSG, PM_REMOVE, WH_GETMESSAGE, WM_NULL,
+    CallNextHookEx, DefWindowProcW, FindWindowExW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterWindowMessageW, SendMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HWND_MESSAGE, MSG, PM_REMOVE,
+    WH_GETMESSAGE, WM_NULL,
 };
 
 use windows::Win32::UI::Controls::{
@@ -95,6 +97,7 @@ mod hook;
 mod paint;
 mod redraw;
 mod state;
+mod unload;
 
 pub(crate) use arrows::*;
 pub(crate) use ghost::*;
@@ -102,6 +105,7 @@ pub(crate) use hook::*;
 pub(crate) use paint::*;
 pub(crate) use redraw::*;
 pub(crate) use state::*;
+pub(crate) use unload::*;
 
 /// 常驻线程：建消息窗口、子类化 shell UI 线程上的 DefView，然后跑消息循环
 unsafe extern "system" fn dock_thread(_p: *mut c_void) -> u32 {
@@ -157,7 +161,8 @@ unsafe extern "system" fn dock_thread(_p: *mut c_void) -> u32 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        0
+        // 卸载请求（PostQuitMessage）之后退出消息循环：清理并把自己从 explorer 里卸载
+        unload_from_explorer()
     }
 }
 

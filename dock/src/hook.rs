@@ -214,37 +214,45 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                 }
             }
             if snap.pin_count > 0 {
-                let targets = FRAME_TARGETS.lock().map(|g| g.clone()).unwrap_or_default();
+                // 取走而非 clone（拖动每帧 POSTPAINT 都走这里），结束时清空把容量还回去复用
+                let mut targets = match FRAME_TARGETS.lock() {
+                    Ok(mut g) => std::mem::take(&mut *g),
+                    Err(_) => Vec::new(),
+                };
                 if !targets.is_empty() {
-                    let old = GHOSTS.lock().map(|g| g.clone()).unwrap_or_default();
-                    let old_all_hidden = !old.is_empty() && old.iter().all(|g| snap.fully_hidden(&g.rect));
                     let mut fresh: Vec<Ghost> = Vec::with_capacity(targets.len());
-                    for (spec, rc) in targets {
-                        if fresh.iter().any(|g| g.spec == spec) {
+                    let mut captured_specs: Vec<usize> = Vec::with_capacity(targets.len());
+                    for &(spec, rc) in &targets {
+                        if captured_specs.contains(&spec) {
                             continue;
                         }
+                        captured_specs.push(spec);
                         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
                         if w <= 0 || h <= 0 {
                             continue;
                         }
                         let mut px = Vec::with_capacity((w * h) as usize);
-                        if capture_hdc_rect(hdc, rc, &mut px) {
+                        if capture_hdc_rect(hdc, rc, &mut px) && has_icon_content(&px) {
                             fresh.push(Ghost { spec, rect: rc, w, h, px: Arc::new(px) });
                         }
                     }
-                    if !fresh.is_empty() {
-                        if let Ok(mut gs) = GHOSTS.lock() {
-                            *gs = fresh;
+                    if let Ok(mut gs) = GHOSTS.lock() {
+                        let old_all_hidden = !gs.is_empty() && gs.iter().all(|g| snap.fully_hidden(&g.rect));
+                        // 按项合并：本帧没重画到但仍被钉住的项保留上一帧像素，撤 pins 时才不会漏项闪一下；
+                        // 已经不再钉住的项（如避让结束撤销）立刻从 GHOSTS 移除，不残留旧像素。
+                        gs.retain(|g| !captured_specs.contains(&g.spec) && snap.pin_target(g.spec).is_some());
+                        gs.extend(fresh.into_iter());
+                        if !gs.is_empty() {
+                            GHOST_TICK.store(GetTickCount64(), Ordering::Relaxed);
+                            GHOST_ANY.store(true, Ordering::Relaxed);
+                        } else if old_all_hidden {
+                            GHOST_ANY.store(false, Ordering::Relaxed);
                         }
-                        GHOST_TICK.store(GetTickCount64(), Ordering::Relaxed);
-                        GHOST_ANY.store(true, Ordering::Relaxed);
-                    } else if old_all_hidden {
-                        // 这一帧所有钉住项都被裁掉了（例如拖到顶边折叠）：旧定格像素立刻作废
-                        if let Ok(mut gs) = GHOSTS.lock() {
-                            gs.clear();
-                        }
-                        GHOST_ANY.store(false, Ordering::Relaxed);
                     }
+                }
+                targets.clear();
+                if let Ok(mut g) = FRAME_TARGETS.lock() {
+                    *g = targets;
                 }
             }
             if special_frame {
@@ -299,12 +307,18 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                     dy = ty - pt.y;
                 }
             }
-            // 只给「真正被钉子移动的归属图标」截取定格像素：非归属图标（尤其被面板盖住整项跳过、
-            // 根本没画进 DC 的项）抓到的只会是空白黑像素，松手后浮窗会显示成黑块。
-            if pinned && (dx != 0 || dy != 0) && !snap.fully_hidden(&shift_rect(item, dx, dy))
-                && let Ok(mut ft) = FRAME_TARGETS.lock() {
-                    ft.push((spec, shift_rect(item, dx, dy)));
-                }
+            // 只给「真正被钉子平移、且目标位置未被面板遮掉」的项截取定格像素：
+            // 目标区与面板相交的非归属项会被面板盖住一部分，截下来的混合像素贴在桌面最上层
+            // 就会变成一块没有标签的色块（蓝方块残影的来源）。
+            let target_rect = shift_rect(item, dx, dy);
+            if pinned
+                && (dx != 0 || dy != 0)
+                && !snap.fully_hidden(&target_rect)
+                && (snap.is_kept(spec) || !snap.intersects_cover(&target_rect))
+                && let Ok(mut ft) = FRAME_TARGETS.lock()
+            {
+                ft.push((spec, target_rect));
+            }
             if snap.is_kept(spec) && snap.fully_hidden(&shift_rect(item, dx, dy)) {
                 // 归属图标整块落在围栏的隐藏区里（折叠态 / 卷帘未盖到的部分）：整项跳过。
                 // 非归属的普通桌面图标不受隐藏区约束 —— 折叠态围栏只有一条标题栏，
@@ -569,18 +583,24 @@ pub(crate) unsafe extern "system" fn listview_subclass(
             // Explorer 松手后的移动补间帧不经过 NM_CUSTOMDRAW（拿不到 PREPAINT），
             // 只走 ListView 自己的 WM_PAINT 把目标区擦空：这里在它画完后把最后一帧
             // 钉住绘制的图标像素补回窗口 DC，直到 Explorer 恢复该项的正常绘制。
+            // 硬性前提：pins 已全部撤掉且 GHOST 未过期。pins 还活跃时往窗口 DC 直接叠旧像素，
+            // 会盖住本帧刚画的图标并造成重影/闪烁（曾表现为桌面随机蓝方块与快捷方式偶发闪烁）。
             let snap = load_snap(hwnd);
-            let visible: Vec<Ghost> = GHOSTS
-                .lock()
-                .map(|gs| gs.iter().filter(|g| !snap.fully_hidden(&g.rect)).cloned().collect())
-                .unwrap_or_default();
-            if !visible.is_empty() {
-                let hdc = GetDC(Some(hwnd));
-                if !hdc.0.is_null() {
-                    for g in visible.iter() {
-                        draw_ghost_rect(hdc, g);
+            let fresh_ghost = GHOST_ANY.load(Ordering::Relaxed)
+                && GetTickCount64().saturating_sub(GHOST_TICK.load(Ordering::Relaxed)) <= GHOST_GRACE_MS;
+            if snap.pin_count == 0 && fresh_ghost && !REDRAW_OFF.load(Ordering::Relaxed) {
+                let visible: Vec<Ghost> = GHOSTS
+                    .lock()
+                    .map(|gs| gs.iter().filter(|g| !snap.fully_hidden(&g.rect)).cloned().collect())
+                    .unwrap_or_default();
+                if !visible.is_empty() {
+                    let hdc = GetDC(Some(hwnd));
+                    if !hdc.0.is_null() {
+                        for g in visible.iter() {
+                            draw_ghost_rect(hdc, g);
+                        }
+                        let _ = ReleaseDC(Some(hwnd), hdc);
                     }
-                    let _ = ReleaseDC(Some(hwnd), hdc);
                 }
             }
             ghost_overlay_sync(hwnd);

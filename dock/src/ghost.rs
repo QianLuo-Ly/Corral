@@ -353,6 +353,27 @@ pub(crate) unsafe fn capture_hdc_rect(hdc: HDC, rc: RECT, out: &mut Vec<u32>) ->
     }
 }
 
+/// 截下来的像素是否真的含有图标 / 文字内容。
+/// 钉住绘制时若该项被裁剪区切掉或恰好没画进 DC，BitBlt 截到的只有一片面板底色：
+/// 把这种纯色块当成定格浮窗贴到最上层，就是拖入后短暂残留的「灰竖条 / 一块底色」。
+pub(crate) fn has_icon_content(px: &[u32]) -> bool {
+    let Some(&bg) = px.first() else { return false };
+    let (br, bg_c, bb) = (bg & 0xFF, (bg >> 8) & 0xFF, (bg >> 16) & 0xFF);
+    let mut diff_px = 0usize;
+    for &p in px {
+        let dr = ((p & 0xFF) as i32 - br as i32).abs();
+        let dg = (((p >> 8) & 0xFF) as i32 - bg_c as i32).abs();
+        let db = (((p >> 16) & 0xFF) as i32 - bb as i32).abs();
+        if dr + dg + db > 36 {
+            diff_px += 1;
+            if diff_px >= 12 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) unsafe fn draw_ghost_rect(hdc: HDC, g: &Ghost) {
     unsafe {
         let bmi = bmi_32bpp(g.w, g.h);

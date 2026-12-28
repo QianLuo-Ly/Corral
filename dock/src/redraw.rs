@@ -160,6 +160,11 @@ pub(crate) fn has_dirty(s: &SharedState) -> bool {
 
 pub(crate) unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
+        if msg == WM_CORRAL_UNLOAD {
+            // 卸载器请求：退出消息循环（dock_thread 随后清理并把自己从 explorer 卸载）
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
         if msg == WM_TIMER && wparam.0 == PAINT_RETRY_TIMER_ID {
             // 补画重试：Explorer 尚未恢复重绘、或刚恢复还在自己刷新就等下一拍
             let ready = !REDRAW_OFF.load(Ordering::Acquire)

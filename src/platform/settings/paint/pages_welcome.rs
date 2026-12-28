@@ -23,18 +23,8 @@ pub(super) fn draw_welcome(st: &mut SettingsState, hdc: HDC) {
     let (cx, cw) = (260, 688);
 
     // ================================================================ 欢迎横幅
-    card(st, hdc, cx, 112, cw, 172, "Corral · 桌面围栏");
-    let logo = st.srect(284, 164, 56, 56);
-    fill_round(hdc, logo, st.s(13), th.accent, None);
-    text(
-        hdc,
-        "C",
-        logo,
-        st.s(30),
-        true,
-        [255, 255, 255],
-        flags(DT_CENTER, DT_SINGLELINE, DT_VCENTER),
-    );
+    card(st, hdc, cx, 112, cw, 172, "Corral");
+    brand_logo(st, hdc, 284, 164, 56);
     text(
         hdc,
         "欢迎使用 Corral",
@@ -44,7 +34,7 @@ pub(super) fn draw_welcome(st: &mut SettingsState, hdc: HDC) {
         th.text,
         flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER),
     );
-    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let ver = format!("v{}", env!("CORRAL_VERSION"));
     let pill = st.srect(834, 160, 74, 24);
     fill_round(hdc, pill, st.s(12), th.accent_soft, None);
     text(

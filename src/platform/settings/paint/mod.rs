@@ -38,6 +38,34 @@ use pages_about::draw_about;
 mod icons;
 use icons::nav_icon;
 
+/// 品牌 logo：直接使用 exe 内嵌的真实图标（资源 ID 1，见 build.rs），不再自绘蓝底白 C
+pub(crate) fn brand_logo(st: &SettingsState, hdc: HDC, x: i32, y: i32, size: i32) {
+    let r = st.srect(x, y, size, size);
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    unsafe {
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DI_NORMAL, DestroyIcon, DrawIconEx, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
+        };
+        use windows::core::PCWSTR;
+        if let Ok(hm) = GetModuleHandleW(None)
+            && let Ok(handle) = LoadImageW(
+                Some(HINSTANCE(hm.0)),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                w,
+                h,
+                LR_DEFAULTCOLOR,
+            )
+        {
+            let hicon = HICON(handle.0);
+            let _ = DrawIconEx(hdc, r.left, r.top, hicon, w, h, 0, None, DI_NORMAL);
+            let _ = DestroyIcon(hicon);
+        }
+    }
+}
+
 /// 设置窗口界面配色（浅色 / 深色两套），由 config.settings.theme 决定实际使用哪套
 #[derive(Clone, Copy)]
 pub(crate) struct Theme {
@@ -577,33 +605,14 @@ fn draw_sidebar(st: &mut SettingsState, hdc: HDC, ch: i32) {
         th.sidebar_line,
     );
     // 品牌区
-    let logo = st.srect(22, 24, 34, 34);
-    fill_round(hdc, logo, st.s(8), th.accent, None);
-    text(
-        hdc,
-        "C",
-        logo,
-        st.s(20),
-        true,
-        [255, 255, 255],
-        flags(DT_CENTER, DT_SINGLELINE, DT_VCENTER),
-    );
+    brand_logo(st, hdc, 22, 24, 34);
     text(
         hdc,
         "Corral",
-        st.srect(66, 22, 130, 24),
+        st.srect(66, 29, 130, 24),
         st.s(18),
         true,
         th.text,
-        flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER),
-    );
-    text(
-        hdc,
-        "桌面围栏",
-        st.srect(67, 44, 130, 18),
-        st.s(11),
-        false,
-        th.text_muted,
         flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER),
     );
     // 导航项：12 页，项高 36 / 间距 40（86..562，完整落在底部版本信息上方）
@@ -640,7 +649,7 @@ fn draw_sidebar(st: &mut SettingsState, hdc: HDC, ch: i32) {
     );
     text(
         hdc,
-        &format!("Corral v{}", env!("CARGO_PKG_VERSION")),
+        &format!("Corral v{}", env!("CORRAL_VERSION")),
         st.srect(24, WIN_H - 54, SIDEBAR_W - 40, 18),
         st.s(11),
         false,

@@ -45,12 +45,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if mounted {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
-                    let frame = app::app().try_borrow().ok().and_then(|a| {
-                        let id = a.id_by_hwnd(hwnd.0 as isize)?;
-                        a.frames.get(&id).map(|fr| (fr.w, fr.h, fr.data.clone()))
-                    });
-                    if let Some((fw, fh, data)) = frame {
-                        blit_frame(hdc, fw, fh, &data);
+                    // 直接借帧缓存 blit，不 clone 整块像素
+                    if let Ok(a) = app::app().try_borrow() {
+                        if let Some(id) = a.id_by_hwnd(hwnd.0 as isize) {
+                            if let Some(fr) = a.frames.get(&id) {
+                                blit_frame(hdc, fr.w, fr.h, &fr.data);
+                            }
+                        }
                     }
                     let _ = EndPaint(hwnd, &ps);
                     return LRESULT(0);
@@ -59,12 +60,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             // PrintWindow / 截图工具走 WM_PRINTCLIENT：把兜底画布同样画到给定 DC
             WM_PRINTCLIENT => {
                 let hdc = HDC(wparam.0 as *mut c_void);
-                let frame = app::app().try_borrow().ok().and_then(|a| {
-                    let id = a.id_by_hwnd(hwnd.0 as isize)?;
-                    a.frames.get(&id).map(|fr| (fr.w, fr.h, fr.data.clone()))
-                });
-                if let Some((fw, fh, data)) = frame {
-                    blit_frame(hdc, fw, fh, &data);
+                if let Ok(a) = app::app().try_borrow() {
+                    if let Some(id) = a.id_by_hwnd(hwnd.0 as isize) {
+                        if let Some(fr) = a.frames.get(&id) {
+                            blit_frame(hdc, fr.w, fr.h, &fr.data);
+                        }
+                    }
                 }
                 return LRESULT(0);
             }
@@ -167,6 +168,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 peek::sync_from_cursor();
                 return LRESULT(0);
             }
+            WM_APP_SELECTION_PREVIEW => {
+                // 右键拖框选区预览：低层钩子只投递矩形，主线程异步重绘
+                flush_selection_preview();
+                return LRESULT(0);
+            }
             WM_APP_DELETE_FENCE => {
                 let id = wparam.0 as u32;
                 exec_cmd(hwnd, id, CMD_DELETE, None);
@@ -229,6 +235,8 @@ pub fn run() -> Result<()> {
         let has_desk_window = app::app().borrow().desk.is_some();
         if has_desk_window {
             crate::dock::init();
+            // 后台桌面 I/O 线程：所有对 explorer 的跨进程读写都脱离主线程（钩子线程）
+            crate::platform::reset_desk_io();
         }
         for f in &fences {
             match create_fence_window(f) {
@@ -283,13 +291,16 @@ pub fn run() -> Result<()> {
                     continue;
                 }
                 if msg.message == WM_TIMER && msg.wParam.0 == SYNC_TIMER_ID.load(Ordering::Relaxed) {
+                    let fast = sort_watch_active();
                     // 告诉 explorer 里的绘制钩子 Corral 还活着（它据此判断钉住的图标是否还有效）
                     crate::dock::heartbeat();
                     // Explorer 重启 / 登录早期 Shell 视图接口可能晚于桌面窗口就绪：每拍补拿一次
                     retry_desktop_view();
                     // 图标按下/拖放落位复核期间绝不跑全量轮询：否则轮询会抢在归属判定前
-                    // 把刚拖出去的图标拽回围栏，或把刚拖进来的图标摆回旧位置
-                    if !desktop_drag_pending() {
+                    // 把刚拖出去的图标拽回围栏，或把刚拖进来的图标摆回旧位置。
+                    // 最近 250ms 内用户动过鼠标也不跑：主线程同时承载低层鼠标钩子，
+                    // 跨进程读取 explorer 一慢就会把点击/双击拖住（丢点击）。
+                    if !desktop_drag_pending() && !mouse_recently_active(250) {
                         // 拖动 / 缩放 / 卷帘 / 换行补间期间不做全量同步：跨进程读桌面图标
                         // 要几毫秒到十几毫秒，正好会卡在动画中间造成掉帧
                         let busy = app::app()
@@ -299,28 +310,49 @@ pub fn run() -> Result<()> {
                                     || !a.reflows.is_empty()
                                     || !a.rollup_anims.is_empty()
                                     || a.sliding()
+                                    || !a.avoid.is_empty()
                             })
                             .unwrap_or(false);
                         if !busy {
-                            // 先做轻量预检（单次 LVM_GETITEMCOUNT + 归属图标位置复核），
-                            // 只有真需要时才跨进程读全部图标名/坐标
-                            let need = app::app()
-                                .try_borrow_mut()
-                                .map(|mut a| a.poll_sync_needed())
-                                .unwrap_or(false);
-                            if need {
-                                sync_and_redraw(false, None);
+                            if crate::platform::desk_io_active() {
+                                // 正常路径：轮询预检交给后台 I/O 线程，主线程不阻塞等 explorer
+                                crate::platform::desk_io_poll_tick();
+                            } else {
+                                // 后台线程不可用（启动早期 / 发送失败）：退回主线程同步预检
+                                let need = app::app()
+                                    .try_borrow_mut()
+                                    .map(|mut a| a.poll_sync_needed())
+                                    .unwrap_or(false);
+                                if need {
+                                    // 轮询 / 右键排序后的快速检测窗口允许识别 Explorer 原生排序：
+                                    // 归属图标归位后顺带把自由图标按名称纵向补齐空位
+                                    app::app().borrow_mut().detect_external_sort = true;
+                                    sync_and_redraw(false, None);
+                                    let handled = {
+                                        let mut a = app::app().borrow_mut();
+                                        a.detect_external_sort = false;
+                                        let h = a.external_sort_handled;
+                                        a.external_sort_handled = false;
+                                        h
+                                    };
+                                    if handled {
+                                        settle_sort_watch();
+                                    }
+                                }
                             }
                         }
                     }
                     ensure_mounted_zorder();
                     // 每 4 拍（约 6s）低频检查一次显示器拓扑 / 分辨率 / 工作区变化（WM_DISPLAYCHANGE 之外兜底），
-                    // 以及壁纸是否更换；两者都要读注册表 / 枚举显示器，不必每 1.5s 都做
-                    if wall_poll.is_multiple_of(4) {
+                    // 以及壁纸是否更换；两者都要读注册表 / 枚举显示器，快速窗口内不跑
+                    if !fast && wall_poll.is_multiple_of(4) {
                         crate::platform::handle_display_change();
                         crate::platform::refresh_wallpaper_if_changed();
                     }
-                    wall_poll = wall_poll.wrapping_add(1);
+                    if !fast {
+                        wall_poll = wall_poll.wrapping_add(1);
+                    }
+                    apply_sync_timer_interval();
                 }
                 if msg.message == WM_TIMER && msg.wParam.0 == ATTACH_TIMER_ID.load(Ordering::Relaxed) {
                     // 纯窗口模式：Explorer 桌面就绪后延迟接入（限频 1s；成功接入后停表）

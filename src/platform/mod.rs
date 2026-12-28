@@ -23,7 +23,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
@@ -37,8 +37,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F2, VK_LBUTTON, VK_MENU,
-    VK_RBUTTON, VK_RETURN, VK_SHIFT,
+    GetAsyncKeyState, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, ReleaseCapture, SetCapture, SetFocus,
+    VK_CONTROL, VK_ESCAPE, VK_F2, VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN, VK_SHIFT, mouse_event,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -46,8 +46,8 @@ use windows::core::{PCWSTR, w};
 
 // ---- 跨职能共享接口（显式 re-export，避免兄弟模块互相私用） ----
 pub(crate) use overlay::draft::{
-    build_draft_snap, hide_selection_overlay, post_refresh_for_drag, preview_count,
-    select_proc, snapped_draft, update_selection_overlay,
+    build_draft_snap, flush_selection_preview, hide_selection_overlay, post_refresh_for_drag,
+    preview_count, select_proc, snapped_draft,
 };
 pub(crate) use overlay::rename::{rename_host_class, rename_host_proc, show_rename};
 pub(crate) use render::{
@@ -67,7 +67,10 @@ pub(crate) use shell::tray::{
     autostart_enabled, create_tray_window, exit_app, reattach_desktop, retry_desktop_view,
     selection_class, set_autostart,
 };
-pub(crate) use shell::menu::{exec_cmd, finish_pending_fence, show_create_menu, show_menu};
+pub(crate) use shell::menu::{
+    activate_menu_host, exec_cmd, finish_pending_fence, restore_menu_host, show_create_menu,
+    show_menu,
+};
 pub(crate) use shell::pages::switch_active_page;
 pub(crate) use shell::tabs::{post_tab_switch, switch_tab};
 /// Folder Portals 对外接口（菜单 / 其他模块接线用）
@@ -93,6 +96,7 @@ pub fn run() -> Result<()> {
 }
 
 // ---- 职能子模块 ----
+mod desk_io;
 mod gdi;
 mod overlay;
 mod render;
@@ -101,6 +105,13 @@ mod rollup;
 mod settings;
 mod shell;
 mod state;
+
+pub(crate) use desk_io::{
+    apply_moves_async, clear_pin_group_settled, desk_io_active, desk_io_poll_tick,
+    desk_io_owned_check, desk_io_request_press_snapshot, desk_io_request_sync, handle_desk_io,
+    press_snapshot_pending,
+    reset_desk_io,
+};
 
 // 子模块路径别名：外部仍按 `platform::portal` / `platform::quickhide` / `platform::peek` / `platform::rename` 访问
 pub(crate) use overlay::{peek, quickhide, rename};
@@ -249,6 +260,69 @@ static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
 static SYNC_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
 static WATCHDOG_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
 static ATTACH_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
+/// 右键桌面菜单出现后的排序警戒窗口：右键「排序方式」后短时高频预检，
+/// 把 Explorer 原生排序造成的中间乱排从最长 1.5s 压到约 120ms，平时仍保持低频不耗 CPU。
+const SORT_WATCH_MS: u64 = 8000;
+const SORT_FAST_INTERVAL_MS: u32 = 120;
+const SORT_IDLE_INTERVAL_MS: u32 = 1500;
+static SORT_WATCH_AT: AtomicU64 = AtomicU64::new(0);
+static SYNC_INTERVAL_MS: AtomicU32 = AtomicU32::new(SORT_IDLE_INTERVAL_MS);
+
+/// 右键抬起时开启排序警戒窗口（低层钩子里只写一个时间戳，零开销）
+pub(crate) fn begin_sort_watch() {
+    unsafe {
+        SORT_WATCH_AT.store(GetTickCount64(), Ordering::Relaxed);
+    }
+}
+
+/// 已确认并处理完一次 Explorer 原生排序：把 8s 警戒收短到 1.2s，
+/// 覆盖 Explorer 排序动画尾段（防止动画把刚归位的图标又拉走），随后恢复低频同步
+pub(crate) fn settle_sort_watch() {
+    unsafe {
+        let now = GetTickCount64();
+        let start = SORT_WATCH_AT.load(Ordering::Relaxed);
+        if start != 0 {
+            let tail = 1200u64;
+            let elapsed = now.saturating_sub(start);
+            if elapsed + tail < SORT_WATCH_MS {
+                SORT_WATCH_AT.store(now - (SORT_WATCH_MS - tail), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+pub(crate) fn sort_watch_active() -> bool {
+    let at = SORT_WATCH_AT.load(Ordering::Relaxed);
+    if at == 0 {
+        return false;
+    }
+    unsafe { GetTickCount64().saturating_sub(at) < SORT_WATCH_MS }
+}
+
+/// 最近 `ms` 毫秒内是否收到过真实鼠标事件（低层钩子心跳）。
+/// 主线程同时承载低层鼠标钩子和同步定时器：定时器里的跨进程查询一旦卡住主线程，
+/// 全系统鼠标输入都会跟着排队（点击/双击变迟钝），所以用户正在动鼠标时先跳过轮询同步。
+pub(crate) fn mouse_recently_active(ms: u64) -> bool {
+    let last = HOOK_LAST_EVENT.load(Ordering::Relaxed);
+    last != 0 && unsafe { GetTickCount64() }.saturating_sub(last) < ms
+}
+
+/// 按排序警戒状态幂等切换同步定时器间隔（120ms / 1500ms）
+pub(crate) unsafe fn apply_sync_timer_interval() {
+    unsafe {
+        let ms = if sort_watch_active() { SORT_FAST_INTERVAL_MS } else { SORT_IDLE_INTERVAL_MS };
+        if SYNC_INTERVAL_MS.load(Ordering::Relaxed) == ms {
+            return;
+        }
+        let id = SYNC_TIMER_ID.swap(0, Ordering::AcqRel);
+        if id != 0 {
+            let _ = KillTimer(None, id);
+        }
+        let new_id = SetTimer(None, TIMER_SYNC, ms, None);
+        SYNC_TIMER_ID.store(new_id, Ordering::Relaxed);
+        SYNC_INTERVAL_MS.store(ms, Ordering::Relaxed);
+    }
+}
 /// 看门狗上一次看到的光标位置与变化时刻
 static WATCHDOG_STATE: Mutex<(i32, i32, u64)> = Mutex::new((i32::MIN, i32::MIN, 0));
 
@@ -275,7 +349,7 @@ pub(crate) unsafe fn install_desk_runtime() {
         }
         // 线程定时器（hwnd = NULL）由系统分配实际 ID，未必等于传入的 nIDEvent，记录返回值供消息循环匹配
         if SYNC_TIMER_ID.load(Ordering::Relaxed) == 0 {
-            let id = SetTimer(None, TIMER_SYNC, 1500, None);
+            let id = SetTimer(None, TIMER_SYNC, SORT_IDLE_INTERVAL_MS, None);
             if id != 0 {
                 SYNC_TIMER_ID.store(id, Ordering::Relaxed);
             }
@@ -623,6 +697,9 @@ pub(crate) unsafe fn show_native_desktop_menu() {
             Err(_) => None,
         };
         let Some(dv) = defview else { return };
+        // 让桌面视图成为前台窗口：Explorer 弹新式菜单要以前台窗口身份才能正常激活、
+        // 命令上下文（如「新建 → 文件夹」）才完整；失败（本进程非前台）也不影响继续投递。
+        let _ = SetForegroundWindow(dv);
         let lp = LPARAM(((((pt.y as u32) & 0xFFFF) << 16) | ((pt.x as u32) & 0xFFFF)) as isize);
         let _ = PostMessageW(Some(dv), WM_CONTEXTMENU, WPARAM(dv.0 as usize), lp);
     }

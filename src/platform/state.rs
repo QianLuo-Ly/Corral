@@ -93,6 +93,10 @@ pub(crate) const WM_APP_SCROLL_FENCE: u32 = WM_APP + 19;
 pub(crate) const WM_APP_SWITCH_TAB: u32 = WM_APP + 20;
 /// Peek 浮空预览：低层鼠标钩子判定预览状态需要变化，投递给主线程按当前光标同步显隐
 pub(crate) const WM_APP_PEEK_SYNC: u32 = WM_APP + 21;
+/// 右键拖框选区预览：低层钩子只投递最新矩形，由主线程渲染分层窗口（钩子内同步渲染会卡住全局输入）
+pub(crate) const WM_APP_SELECTION_PREVIEW: u32 = WM_APP + 22;
+/// 后台桌面 I/O 线程完成读取 / 移动 / 快照后投递：主线程只取结果改内存状态，绝不阻塞等 explorer
+pub(crate) const WM_APP_DESK_IO: u32 = WM_APP + 23;
 
 // ---- 定时器 id（线程级 / 托盘窗口级） ----
 pub(crate) const TIMER_SYNC: usize = 1;
@@ -108,6 +112,8 @@ pub(crate) const TIMER_ROLLUP: usize = 9;
 pub(crate) const TIMER_REFLOW: usize = 10;
 /// 面板双缓冲占满时推迟的刷新重投（托盘窗口级，仅在推迟期间短暂运行）
 pub(crate) const TIMER_REFRESH_RETRY: usize = 11;
+/// 后台桌面 I/O 回执因 App 正被借用而暂存时的短延时重试（20ms 一次性）
+pub(crate) const TIMER_DESK_IO_RETRY: usize = 12;
 /// 启动时桌面图标层尚未就绪（开机自启早于 explorer / 登出重登）时的延迟接入重试（线程级，1s 一拍，接入后停掉）
 pub(crate) const TIMER_ATTACH: usize = 12;
 
@@ -117,6 +123,8 @@ pub(crate) static DRAG_DIRTY: AtomicBool = AtomicBool::new(false);
 pub(crate) static PENDING_MENU: AtomicU32 = AtomicU32::new(0);
 /// 右键按下在桌面空白处，抬起时弹桌面菜单
 pub(crate) static PENDING_DESKTOP: AtomicBool = AtomicBool::new(false);
+/// 本次物理右键按下是否被本程序吞掉（抬起必须一并吞掉，未接管的右键不能误伤）
+pub(crate) static RBTN_OWNED: AtomicBool = AtomicBool::new(false);
 /// 当前鼠标悬停在哪个围栏的标题栏上（0 = 无）；用于悬停控件与 F2 重命名
 pub(crate) static HOVER_TITLE: AtomicU32 = AtomicU32::new(0);
 /// 锁定围栏：锁定时禁止创建/移动/缩放/重命名，仍可解锁
@@ -251,6 +259,8 @@ pub(crate) static SELECT_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 选区预览上次渲染状态：(x, y, w, h, 图标数)
 pub(crate) type SelectLast = (i32, i32, i32, i32, usize);
 pub(crate) static SELECT_LAST: Mutex<Option<SelectLast>> = Mutex::new(None);
+/// 待主线程渲染的选区预览：Mutex<Option<(矩形, 图标数)>>，钩子只写不渲染
+pub(crate) static SELECTION_PENDING: Mutex<Option<((i32, i32, i32, i32), usize)>> = Mutex::new(None);
 /// 整屏大小的选区预览画布（复用 DIB，避免每次鼠标移动都重建 32MB 位图）
 pub(crate) struct SelectSurface {
     pub(crate) dc: HDC,

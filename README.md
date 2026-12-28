@@ -1,4 +1,4 @@
-# Corral（围栏）
+# Corral
 
 <img src="assets/corral_logo.png" width="132" align="right" alt="Corral logo" />
 
@@ -47,6 +47,7 @@ Corral 是用 Rust 写的 Windows 桌面图标分区工具：把散乱的桌面�
 **其他**
 
 - 托盘菜单、开机自启、单实例
+- 桌面空白处右键原生菜单含「配置 Corral」，点击直接打开设置面板（Windows 11 新式右键菜单）
 - 设置窗口 12 页：欢迎 / 外观 / 图标 / 卷折 / 隐私 / 页面 / 规则 / 布局 / 行为 / 门户 / 更新 / 关于
 - 布局管理：备份 / 应用 / 导入 / 导出
 - 多显示器、PerMonitorV2 高 DPI
@@ -60,7 +61,7 @@ Corral 是用 Rust 写的 Windows 桌面图标分区工具：把散乱的桌面�
 
 ## 安装
 
-从 Release 下载 `Corral-Setup-<版本>.exe`。默认安装到 `%LOCALAPPDATA%\Programs\Corral`（当前用户安装，无需管理员权限），创建桌面 / 开始菜单快捷方式，写入卸载项与开机自启（`HKCU\...\Run`）。
+从 Release 下载 `Corral-Setup-<版本>.exe`。默认安装到 `%LOCALAPPDATA%\Programs\Corral`（当前用户安装，无需管理员权限），创建桌面 / 开始菜单快捷方式，写入卸载项与开机自启（`HKCU\...\Run`），并注册桌面右键菜单扩展「配置 Corral」（首次注册若证书尚未受信，会请求一次管理员授权导入，之后升级不再需要）。
 
 安装器参数：
 
@@ -72,9 +73,11 @@ Corral 是用 Rust 写的 Windows 桌面图标分区工具：把散乱的桌面�
 | `--no-autostart` | 不写开机自启 |
 | `--no-launch` | 安装完成后不启动 |
 | `--uninstall` | 卸载（把 exe 改名为 `uninstall.exe` 效果相同） |
-| `--purge-config` | 卸载时一并删除 `%APPDATA%\Corral` 配置 |
+| `--purge-config` | 兼容旧参数；0.6.0 起卸载始终彻底清理，无需该参数 |
 
 安装 / 卸载前会自动优雅停掉运行中的 Corral。
+
+卸载（「设置 → 应用」里卸载，或运行安装目录下的 `uninstall.exe`）是彻底清理、不保留任何用户数据：程序文件、桌面右键菜单包、快捷方式、开机自启与卸载注册表项、全部配置与围栏数据（安装目录 `data`、旧版 `%LOCALAPPDATA%\Corral` 与 `%APPDATA%\Corral`）、安装器临时文件、自签代码签名证书全部删除。卸载前会让 explorer 里加载的绘制钩子 DLL 自我卸载，释放 `data\dock` 下 DLL 的文件锁；机器级证书与极少数被占用的残留文件需要一次管理员授权（UAC），删不掉的残留登记到重启后自动清除。
 
 ## 从源码构建
 
@@ -91,7 +94,7 @@ cargo build --release -p corral-dock   # 注入 explorer 的 DLL
 powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 ```
 
-产物为 `dist/Corral-Setup-<Cargo.toml 里的 version>.exe`（安装器内嵌 exe 与 DLL）。
+版本号只在根目录 `VERSION` 文件里维护（改这一处即可）：打包脚本会自动同步两份 `Cargo.toml` 与架构说明，两个 `build.rs` 把同一值作为 `CORRAL_VERSION` 注入主程序和安装器，`Cargo.lock` 由 cargo 自动更新。产物为 `dist/Corral-Setup-<VERSION 里的版本>.exe`（安装器内嵌 exe 与 DLL）。
 
 签名：打包会先给 `corral.exe` 与 `corral_dock.dll` 签名、再构建并签名安装器（内嵌的也是已签名文件）。证书是本机自签名代码签名证书 `CN=Corral Code Signing`（当前用户证书存储），首次打包自动创建并加入当前用户「受信任的根证书颁发机构 / 受信任的发布者」，所以本机安装 / 更新显示已验证发布者；换机器打包会重新生成该机证书。签名用 Windows SDK 的 `signtool.exe`（SHA256 + DigiCert 时间戳，失败时回退为不带时间戳或 `Set-AuthenticodeSignature`），所有产物签名后都会校验 `Valid` 才继续。
 
@@ -107,14 +110,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 - **贴顶卷折**：把围栏拖到屏幕顶边；悬停展开、移开收起。
 - **快速隐藏**：双击桌面空白切换，恢复后再双击。
 - **围栏 `≡` 菜单**：重命名、自动归类规则、视图、从"速隐"排除、隐私、不透明度、标题栏位置、调整间距、复制 / 粘贴 / 编辑颜色、背景颜色、排序方式、移动到页面、取消标签组、锁定、配置 Corral、Folder Portal、删除。
-- **桌面空白右键**：新建围栏、锁定围栏、整理桌面图标、快速隐藏桌面、还原桌面图标位置、桌面页、设置、退出。
+- **桌面空白右键**：Explorer 原生右键菜单（含「配置 Corral」，点击打开设置面板）；新建围栏走托盘菜单、框选或围栏菜单。
 
 ### 命令行
 
 | 参数 | 作用 |
 | --- | --- |
 | `--settings` | 打开设置窗口（已有实例运行时唤起它的设置页） |
-| `--config <path>` | 指定配置文件（默认 `%APPDATA%\Corral\config.json`） |
+| `--config <path>` | 指定配置文件（默认 `<安装目录>\data\config.json`，程序目录不可写时回退 `%APPDATA%\Corral\config.json`） |
 | `--shot <path>` | 不启动窗口，把当前配置渲染成 PNG 预览图 |
 | `--restore` | 按快照还原桌面图标位置后退出 |
 | `--arrange` | 按桌面当前排序整理图标后退出（不启动围栏） |
@@ -127,18 +130,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 
 ## 数据与日志
 
-| 内容 | 位置 |
-| --- | --- |
-| 配置 | `%APPDATA%\Corral\config.json`（v5；写临时文件再改名；损坏自动备份为 `config.json.corrupt-<时间戳>` 后退回默认） |
-| 日志 | `%LOCALAPPDATA%\Corral\logs\corral-YYYY-MM-DD.log`（保留 14 天） |
-| 注入 DLL 缓存 | `%LOCALAPPDATA%\Corral\dock\corral_dock_<内容哈希>.dll`（升级自动换名，避免 explorer 复用旧模块） |
-| 更新下载 | `%LOCALAPPDATA%\Corral\updates\` |
+默认都放在安装目录下的 `data` 文件夹里（安装到 D 盘就跟着 D 盘走，整个安装目录可直接备份 / 搬迁）；只有程序目录不可写（例如装进 `C:\Program Files`）时才回退原来的系统目录。环境变量 `CORRAL_DATA_DIR` 可强制指定数据目录。
+
+| 内容 | 默认位置（`<安装目录>\data\` 下） | 回退位置 |
+| --- | --- | --- |
+| 配置 | `config.json`（v5；写临时文件再改名；损坏自动备份为 `config.json.corrupt-<时间戳>` 后退回默认） | `%APPDATA%\Corral\config.json` |
+| 日志 | `logs\corral-YYYY-MM-DD.log`（保留 14 天） | `%LOCALAPPDATA%\Corral\logs\` |
+| 注入 DLL 缓存 | `dock\corral_dock_<内容哈希>.dll`（升级自动换名，避免 explorer 复用旧模块） | `%LOCALAPPDATA%\Corral\dock\` |
+| 更新下载 | `updates\` | `%LOCALAPPDATA%\Corral\updates\` |
+
+旧版数据（`%APPDATA%\Corral\config.json`）会在首次运行时自动复制到新数据目录，原文件保留方便回退后自行清理。
 
 改 `config.json` 前先退出 Corral（`--quit` 或托盘退出），否则退出时内存里的旧配置会把它覆盖回去。
 
 ## 检查更新
 
-设置 → 更新页，默认仓库 `https://github.com/QianLuo-Ly/Corral`，走 GitHub `releases/latest`。私有仓库需填写 GitHub PAT（只发给 GitHub 主机）；也支持自定义 JSON 清单（`{"version","url","notes"}`）。检测到新版本后下载 `Corral-Setup-<ver>.exe`（跟随 302、跨主机不带令牌）：
+设置 → 更新页默认只显示当前版本、检查按钮与更新状态；更新源默认 `https://github.com/QianLuo-Ly/Corral`（走 GitHub `releases/latest`），自定义地址与私有仓库 PAT 收在「高级设置」里（令牌只发给 GitHub 主机；也支持自定义 JSON 清单 `{"version","url","notes"}`）。检测到新版本后下载 `Corral-Setup-<ver>.exe`（跟随 302、跨主机不带令牌）：
 
 - **一键更新**：下载完成后自动以 `--silent` 运行安装包——安装器优雅关闭当前 Corral、替换文件并自动启动新版本，中途无需点击向导；
 - **仅下载 / 立即更新 / 安装向导**：也可先只下载，再选择静默更新或逐步向导安装；「打开下载页」直接用浏览器打开 Release 页面。

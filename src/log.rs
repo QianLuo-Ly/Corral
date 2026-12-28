@@ -1,7 +1,7 @@
 //! 全局运行日志与异常记录。
 //!
-//! 日志按天写在 `%LOCALAPPDATA%\Corral\logs\corral-YYYY-MM-DD.log`（可用 `CORRAL_LOG_DIR` 覆盖，
-//! 保留 14 天），每行带本地时间、级别、进程号。排查问题时直接看这个目录即可。
+//! 日志按天写在数据目录下的 `logs\corral-YYYY-MM-DD.log`（默认 `<程序目录>\data\logs`，
+//! 程序目录不可写时为 `%LOCALAPPDATA%\Corral\logs`；可用 `CORRAL_LOG_DIR` 覆盖，保留 14 天），每行带本地时间、级别、进程号。排查问题时直接看这个目录即可。
 //!
 //! 记录来源：
 //! - **panic**：`std::panic::set_hook` 捕获（包括跨 FFI 前就被 abort 的），记线程、位置、消息、回溯；
@@ -86,7 +86,7 @@ macro_rules! log_info {
     };
 }
 
-/// 日志目录（默认 `%LOCALAPPDATA%\Corral\logs`，不存在会创建）
+/// 日志目录（默认数据目录下的 `logs`，不存在会创建）
 pub fn log_dir() -> PathBuf {
     log_dir_path()
 }
@@ -95,13 +95,7 @@ fn resolve_log_dir() -> PathBuf {
     let dir = std::env::var_os("CORRAL_LOG_DIR")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| {
-            let base = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(std::env::temp_dir);
-            base.join("Corral").join("logs")
-        });
+        .unwrap_or_else(crate::paths::logs_dir);
     let _ = fs::create_dir_all(&dir);
     dir
 }

@@ -11,6 +11,7 @@ use std::time::Instant;
 
 // ---- 职能子模块（inherent impl 分散其中，方法均为 pub fn） ----
 pub mod appearance; // 外观增强纯逻辑：有效底色 / 图标着色格 / Chameleon / Mica
+mod avoid;    // 自由图标避让围栏的平滑让位补间
 mod create;   // 新建围栏 / 拖框创建
 mod drop;     // 图标拖放归属判定与桌面网格吸附
 mod geometry; // 命中测试与拖动/缩放几何
@@ -73,6 +74,27 @@ impl SlideItem {
     }
     pub fn done(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.start).as_millis() >= SLIDE_MS as u128
+    }
+}
+
+/// 自由图标避让围栏的平滑补间（屏幕坐标，ease-out-cubic，与换行补间同速 180ms）：
+/// 拖动/缩放围栏时目标格随围栏位置变化，目标没变就继续原补间，目标变了从当前插值位置重新补间，
+/// 避免「从旧位置重新计时」造成的走走停停。
+#[derive(Clone, Debug)]
+pub struct AvoidItem {
+    pub name: String,
+    pub idx: i32,
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    pub start: Instant,
+}
+impl AvoidItem {
+    pub fn current(&self, now: Instant) -> (i32, i32) {
+        let t = now.saturating_duration_since(self.start).as_millis() as f64 / REFLOW_MS as f64;
+        lerp_pt(self.from, self.to, ease_out_cubic(t))
+    }
+    pub fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start).as_millis() >= REFLOW_MS as u128
     }
 }
 
@@ -300,6 +322,32 @@ pub struct App {
     /// 平台注入的动画定时器钩子：需要逐帧推进换行 / 拖放补间时由 App 主动通知平台起表。
     /// 用回调注入而不是直接调 platform，保持 app 纯逻辑层不依赖 Win32 平台层（测试里为 None）
     pub on_need_anim_timer: Option<fn()>,
+    /// 平台注入：把一批真实图标移动交给后台桌面 I/O 线程（返回 true = 已排队；
+    /// false = 平台未启用 / 发送失败，调用方退回同步写入，测试里为 None）
+    pub on_apply_moves: Option<fn(&[(i32, i32, i32)]) -> bool>,
+    /// 平台注入：撤掉一组钉子（平台在后台同步 / 移动未落地时延后撤除，避免图标闪回旧位置）
+    pub on_clear_pin_group: Option<fn(u32)>,
+    /// 仅由轮询同步置位：允许用户桌面原生排序触发「归属图标归位 + 自由图标补空位」。
+    /// 拖动围栏松手 / 拖放落位等主动同步不置位，避免把正常的围栏位移误判成外部排序。
+    pub detect_external_sort: bool,
+    /// 最近一次同步确认处理了 Explorer 原生排序：平台据此提前结束右键后的高频警戒
+    pub external_sort_handled: bool,
+    /// 桌面自由图标网格锚点（同步时算一次，拖动围栏期间复用，避免每帧重算与锚点漂移）
+    pub free_anchor: Option<(i32, i32)>,
+    /// 拖动围栏松手后下一拍同步需要把自由图标按列优先重排落位
+    pub reflow_free_on_sync: bool,
+    /// 自由图标避让补间集合（同时充当「正在用避让 pins 绘制」的名单：不在集合里的自由图标不发 pin）
+    pub avoid: Vec<AvoidItem>,
+    /// 避让补间已到终点、等待 explorer 画完最终帧后提交真实位置的回执状态
+    pub avoid_hold: Option<(u32, Instant)>,
+    /// 上一拍同步的图标位置（图标名, 屏幕 x, y）：归属状态变化时用来同时标脏旧位置与新位置，
+    /// 避免旧格残留一条纯色竖条 / 图标残影。
+    pub last_icon_screen: Vec<(String, i32, i32)>,
+    /// 拖动热路径复用缓冲（不写盘）：围栏移动 pins / 自由图标避让 pins
+    pub pin_scratch: Vec<(i32, i32, i32)>,
+    pub avoid_pins_scratch: Vec<(i32, i32, i32)>,
+    /// 拖动吸附 / 防重叠计算用的「其他围栏矩形」复用缓冲
+    pub others_scratch: Vec<(i32, i32, i32, i32)>,
 }
 
 
@@ -364,6 +412,18 @@ impl App {
             drag_kind_last: None,
             ownership_missing: HashSet::new(),
             on_need_anim_timer: None,
+            on_apply_moves: None,
+            on_clear_pin_group: None,
+            detect_external_sort: false,
+            external_sort_handled: false,
+            free_anchor: None,
+            reflow_free_on_sync: false,
+            avoid: Vec::new(),
+            avoid_hold: None,
+            last_icon_screen: Vec::new(),
+            pin_scratch: Vec::new(),
+            avoid_pins_scratch: Vec::new(),
+            others_scratch: Vec::new(),
         };
         app.apply_desktop(desk, env);
         app
@@ -517,6 +577,44 @@ fn normalize_fences(
     changed.sort_unstable();
     changed.dedup();
     changed
+}
+
+/// 后台轮询预检所需的输入：归属图标里需要复核位置的那些（图标索引, 期望屏幕 x, y）
+pub struct PollSpec {
+    pub known_len: usize,
+    /// 有归属图标在 icon_indices 里查不到（索引缓存过期 / 图标刚换位）→ 需要全量同步
+    pub immediate: bool,
+    /// 每 4 拍一次的周期兜底全量复核
+    pub force_full: bool,
+    pub owned: Vec<(i32, i32, i32)>,
+}
+
+impl App {
+    /// 提交一批真实图标位置：平台注入了后台异步写入钩子时排队到 I/O 线程（不阻塞 UI / 钩子线程）；
+    /// 测试或后台未启用时退回同步写入。返回是否已异步排队。
+    pub fn submit_moves(&self, moves: &[(i32, i32, i32)]) -> bool {
+        if moves.is_empty() {
+            return true;
+        }
+        if let Some(hook) = self.on_apply_moves
+            && hook(moves)
+        {
+            return true;
+        }
+        if let Some(d) = self.desk.as_ref() {
+            d.apply_moves(moves);
+        }
+        false
+    }
+
+    /// 撤掉一组钉子（围栏换行补间分组 / 拖动分组 / 滑动 / 避让）。平台钩子会在后台移动
+    /// 尚未落地时延后撤除，避免真实位置还没写进 explorer 就撤钉造成图标闪回旧位置。
+    pub fn clear_pin_group(&self, group: u32) {
+        match self.on_clear_pin_group {
+            Some(hook) => hook(group),
+            None => crate::dock::set_pin_group(group, &[]),
+        }
+    }
 }
 
 /// 供 platform 层使用：窗口位置（屏幕坐标）= 围栏内容位置 - 阴影留白

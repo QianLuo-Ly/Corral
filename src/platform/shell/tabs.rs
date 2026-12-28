@@ -67,6 +67,7 @@ pub(crate) unsafe fn switch_tab(group_id: u32, member_id: u32) -> bool {
             // 拖动 / 换行补间 / 卷折动画全部安全终止
             a.drag = None;
             a.stop_reflows();
+            a.cancel_free_avoidance();
             a.rollup_anims.clear();
             // 目标成员图标行数更多时把共享几何长高（同步全组）
             a.ensure_tab_group_fits(group_id, Some(member_id));

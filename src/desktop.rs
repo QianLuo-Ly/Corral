@@ -10,10 +10,15 @@
 //! 会把这里写入的坐标在 200ms 内改回去。检测见 main.rs。
 
 use anyhow::{Result, anyhow};
+use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, IServiceProvider};
+use windows::Win32::System::Com::{
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IServiceProvider,
+};
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
@@ -28,7 +33,7 @@ use windows::Win32::UI::Shell::{
     SWC_DESKTOP, SWFO_NEEDDISPATCH, SVSI_POSITIONITEM, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetParent, GetWindowThreadProcessId, SendMessageTimeoutW,
+    FindWindowExW, FindWindowW, GetParent, GetWindowThreadProcessId, PostMessageW, SendMessageTimeoutW,
     SMTO_ABORTIFHUNG,
 };
 use windows::core::{IUnknown, Interface, w};
@@ -203,9 +208,18 @@ pub struct Desktop {
 /// 跨进程 SendMessage 超时（毫秒）：explorer 正忙 / 未响应时，主线程（钩子、动画定时器）
 /// 不能被无超时的 SendMessageW 永久卡住；超时即按调用失败处理，调用方跳过本轮或降级。
 const SEND_TIMEOUT_MS: u32 = 250;
+/// 轮询探针超时（图标数量预检）：explorer 一忙就立刻放弃本轮——主线程同时挂着低层鼠标钩子，
+/// 250ms 的等待足够吃掉一次点击/双击，宁可这拍不同步也不能卡输入。
+const PROBE_TIMEOUT_MS: u32 = 60;
+/// 只读同步（轮询全量读图标名/位置）的超时：超时同样整轮作废，下一拍再试
+const READ_TIMEOUT_MS: u32 = 100;
 
 /// 带超时的跨进程 SendMessage（失败/超时返回 None）
 fn send_timeout(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<usize> {
+    send_timeout_for(hwnd, msg, wp, lp, SEND_TIMEOUT_MS)
+}
+
+fn send_timeout_for(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, ms: u32) -> Option<usize> {
     let mut result = 0usize;
     let ok = unsafe {
         SendMessageTimeoutW(
@@ -214,7 +228,7 @@ fn send_timeout(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<usize> {
             wp,
             lp,
             SMTO_ABORTIFHUNG,
-            SEND_TIMEOUT_MS,
+            ms,
             Some(&mut result as *mut usize),
         )
     };
@@ -466,9 +480,10 @@ impl Desktop {
         out
     }
 
-    /// 当前桌面图标数量（单次轻量跨进程查询）：1500ms 轮询先用它判断要不要全量同步
+    /// 当前桌面图标数量（单次轻量跨进程查询）：1500ms 轮询先用它判断要不要全量同步。
+    /// 用短超时探针：Explorer 忙时快速放弃这一拍，绝不把挂鼠标钩子的主线程卡住。
     pub fn icon_count(&self) -> Option<usize> {
-        send_timeout(self.lv, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0))
+        send_timeout_for(self.lv, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0), PROBE_TIMEOUT_MS)
     }
 
     /// 全量读取桌面图标（名称 + 位置）。跨进程查询超时 / 失败返回 None（调用方跳过本轮，
@@ -487,7 +502,13 @@ impl Desktop {
 
     fn read_icons_impl(&self, with_lvm: bool) -> Option<Vec<IconInfo>> {
         unsafe {
-            let count = send_timeout(self.lv, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0))? as i32;
+            let count = send_timeout_for(
+                self.lv,
+                LVM_GETITEMCOUNT,
+                WPARAM(0),
+                LPARAM(0),
+                READ_TIMEOUT_MS,
+            )? as i32;
             let item_ptr = (self.remote as *mut u8).add(OFF_ITEM);
             let text_ptr = (self.remote as *mut u8).add(OFF_TEXT);
             let mut out = Vec::with_capacity(count.max(0) as usize);
@@ -525,11 +546,12 @@ impl Desktop {
                     // 不能拿残缺列表继续比对归属
                     return None;
                 }
-                send_timeout(
+                send_timeout_for(
                     self.lv,
                     LVM_GETITEMTEXTW,
                     WPARAM(i as usize),
                     LPARAM(item_ptr as isize),
+                    READ_TIMEOUT_MS,
                 )?;
                 let mut buf = [0u16; 260];
                 if ReadProcessMemory(
@@ -803,6 +825,626 @@ impl Drop for Desktop {
         unsafe {
             let _ = VirtualFreeEx(self.proc_handle, self.remote, 0, MEM_RELEASE);
             let _ = CloseHandle(self.proc_handle);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 后台桌面 I/O 线程
+//
+// 主线程同时承载全局低层鼠标钩子：只要它阻塞在等 explorer 的跨进程 SendMessage / COM 返回，
+// 全系统鼠标输入都会被拖住（Explorer 忙时点击 / 双击直接丢拍）。所以对 explorer 的跨进程
+// 读取 / 写入统一交给这条后台 STA 线程；主线程只收结果、改内存状态，永远不等 explorer。
+
+/// 主线程交给后台线程的桌面连接信息（hwnd 转成 isize 便于跨线程传递）
+#[derive(Clone, Copy)]
+pub(crate) struct DeskLink {
+    pub lv: isize,
+    pub lv_origin: (i32, i32),
+}
+
+/// 后台桌面 I/O 线程回传主线程的结果
+pub(crate) enum DeskReply {
+    /// 轮询预检结果：need = 本轮是否需要全量同步
+    Probe { epoch: u32, seq: u64, need: bool },
+    /// 全量读取结果：icons / flags 为 None 表示后台连接尚不可用
+    ReadAll {
+        epoch: u32,
+        seq: u64,
+        icons: Option<Vec<IconInfo>>,
+        flags: Option<(u32, bool)>,
+    },
+    /// 一批图标移动已提交完成（主线程据此撤掉延后的钉子）
+    MovesDone { epoch: u32, tag: u64 },
+    /// 拖动开始时的权威按下快照（命中图标名 + Explorer 当前选中集合）
+    PressSnapshot {
+        epoch: u32,
+        tick: u64,
+        name: Option<String>,
+        selected: Vec<String>,
+        ok: bool,
+    },
+}
+
+enum DeskJob {
+    Reset(DeskLink),
+    Probe {
+        epoch: u32,
+        seq: u64,
+        known_len: usize,
+        immediate: bool,
+        force_full: bool,
+        owned: Vec<(i32, i32, i32)>,
+    },
+    ReadAll {
+        epoch: u32,
+        seq: u64,
+        saved_flags: u32,
+    },
+    Moves {
+        epoch: u32,
+        tag: u64,
+        moves: Vec<(i32, i32, i32)>,
+    },
+    PressSnapshot {
+        epoch: u32,
+        tick: u64,
+        x: i32,
+        y: i32,
+    },
+}
+
+static IO_TX: OnceLock<Mutex<Option<mpsc::Sender<DeskJob>>>> = OnceLock::new();
+static IO_REPLIES: Mutex<VecDeque<DeskReply>> = Mutex::new(VecDeque::new());
+static IO_WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
+static IO_WAKE_MSG: AtomicU32 = AtomicU32::new(0);
+
+fn io_push_reply(reply: DeskReply) {
+    if let Ok(mut q) = IO_REPLIES.lock() {
+        q.push_back(reply);
+    }
+    let hwnd = IO_WAKE_HWND.load(Ordering::Relaxed);
+    let msg = IO_WAKE_MSG.load(Ordering::Relaxed);
+    if hwnd != 0 && msg != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn io_send(job: DeskJob) -> bool {
+    let Some(cell) = IO_TX.get() else { return false };
+    let Ok(guard) = cell.lock() else { return false };
+    match guard.as_ref() {
+        Some(tx) => tx.send(job).is_ok(),
+        None => false,
+    }
+}
+
+/// 启动（或复用）后台桌面 I/O 线程，并把桌面连接切到 `link`（旧连接与在途任务作废）
+pub(crate) fn io_start(link: DeskLink, wake_hwnd: isize, wake_msg: u32) {
+    IO_WAKE_HWND.store(wake_hwnd, Ordering::Relaxed);
+    IO_WAKE_MSG.store(wake_msg, Ordering::Relaxed);
+    let cell = IO_TX.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let (tx, rx) = mpsc::channel::<DeskJob>();
+        let spawned = std::thread::Builder::new()
+            .name("corral-desk-io".into())
+            .spawn(move || io_thread(rx))
+            .is_ok();
+        if spawned {
+            *guard = Some(tx);
+        }
+    }
+    if let Some(tx) = guard.as_ref() {
+        let _ = tx.send(DeskJob::Reset(link));
+    }
+}
+
+/// 后台线程是否已启动
+pub(crate) fn io_active() -> bool {
+    IO_TX
+        .get()
+        .map(|c| c.lock().map(|g| g.is_some()).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+/// 清空主线程尚未取走的回执（重连时丢弃旧连接的残留结果）
+pub(crate) fn io_drop_replies() {
+    if let Ok(mut q) = IO_REPLIES.lock() {
+        q.clear();
+    }
+}
+
+/// 取走后台线程产生的全部回执
+pub(crate) fn io_take_replies() -> Vec<DeskReply> {
+    match IO_REPLIES.lock() {
+        Ok(mut q) => q.drain(..).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 把一批图标移动交给后台线程提交（FIFO，完成后回 MovesDone）
+pub(crate) fn io_apply_moves(epoch: u32, tag: u64, moves: Vec<(i32, i32, i32)>) -> bool {
+    io_send(DeskJob::Moves { epoch, tag, moves })
+}
+
+/// 请求后台线程读回全部桌面图标（并顺带关掉桌面自动排列 / 对齐网格标志）
+pub(crate) fn io_read_all(epoch: u32, seq: u64, saved_flags: u32) -> bool {
+    io_send(DeskJob::ReadAll { epoch, seq, saved_flags })
+}
+
+/// 请求后台线程做一次轻量轮询预检
+pub(crate) fn io_probe(
+    epoch: u32,
+    seq: u64,
+    known_len: usize,
+    immediate: bool,
+    force_full: bool,
+    owned: Vec<(i32, i32, i32)>,
+) -> bool {
+    io_send(DeskJob::Probe { epoch, seq, known_len, immediate, force_full, owned })
+}
+
+/// 请求后台线程抓一次图标按下快照（LVM_HITTEST + 文本 + 当前选中集合）
+pub(crate) fn io_press_snapshot(epoch: u32, tick: u64, x: i32, y: i32) -> bool {
+    io_send(DeskJob::PressSnapshot { epoch, tick, x, y })
+}
+
+/// 后台线程自己的 explorer 连接：独立进程句柄、远程缓冲与 STA Shell 视图接口。
+/// 只在 I/O 线程内部使用；阻塞（COM / SendMessageTimeout）都发生在这里，绝不占主线程。
+struct IoConn {
+    lv: HWND,
+    proc_handle: HANDLE,
+    remote: *mut c_void,
+    lv_origin: (i32, i32),
+    view: Option<ShellView>,
+}
+
+impl Drop for IoConn {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = VirtualFreeEx(self.proc_handle, self.remote, 0, MEM_RELEASE);
+            let _ = CloseHandle(self.proc_handle);
+        }
+    }
+}
+
+impl IoConn {
+    fn open(link: DeskLink) -> Option<IoConn> {
+        unsafe {
+            let lv = HWND(link.lv as *mut c_void);
+            if lv.0.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(lv, Some(&mut pid));
+            if pid == 0 {
+                return None;
+            }
+            let proc_handle = OpenProcess(
+                PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION,
+                false,
+                pid,
+            )
+            .ok()?;
+            let remote = VirtualAllocEx(
+                proc_handle,
+                None,
+                REMOTE_SIZE,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            if remote.is_null() {
+                let _ = CloseHandle(proc_handle);
+                return None;
+            }
+            let view = ShellView::open().ok();
+            Some(IoConn { lv, proc_handle, remote, lv_origin: link.lv_origin, view })
+        }
+    }
+
+    fn icon_count(&self) -> Option<usize> {
+        send_timeout_for(self.lv, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0), SEND_TIMEOUT_MS)
+            .map(|v| v as usize)
+    }
+
+    unsafe fn lvm_position(&self, index: i32) -> Option<(i32, i32)> {
+        unsafe {
+            let pt_ptr = (self.remote as *mut u8).add(OFF_POINT);
+            let ok = send_timeout_for(
+                self.lv,
+                LVM_GETITEMPOSITION,
+                WPARAM(index as usize),
+                LPARAM(pt_ptr as isize),
+                SEND_TIMEOUT_MS,
+            )?;
+            if ok == 0 {
+                return None;
+            }
+            let mut pt = POINT::default();
+            ReadProcessMemory(
+                self.proc_handle,
+                pt_ptr as *const c_void,
+                &mut pt as *mut POINT as *mut c_void,
+                size_of::<POINT>(),
+                None,
+            )
+            .ok()?;
+            Some((pt.x, pt.y))
+        }
+    }
+
+    /// 单个图标屏幕坐标：优先 Shell 视图接口，失败退回 LVM（阻塞只发生在后台线程）
+    fn position(&self, index: i32) -> Option<(i32, i32)> {
+        if let Some(v) = self.view.as_ref()
+            && let Some((x, y)) = unsafe { v.position(index) }
+        {
+            return Some((x + self.lv_origin.0, y + self.lv_origin.1));
+        }
+        let (x, y) = unsafe { self.lvm_position(index)? };
+        Some((x + self.lv_origin.0, y + self.lv_origin.1))
+    }
+
+    unsafe fn read_icons(&self, with_lvm: bool) -> Option<Vec<IconInfo>> {
+        unsafe {
+            let count = send_timeout_for(
+                self.lv,
+                LVM_GETITEMCOUNT,
+                WPARAM(0),
+                LPARAM(0),
+                SEND_TIMEOUT_MS,
+            )? as i32;
+            let item_ptr = (self.remote as *mut u8).add(OFF_ITEM);
+            let text_ptr = (self.remote as *mut u8).add(OFF_TEXT);
+            let mut out = Vec::with_capacity(count.max(0) as usize);
+            for i in 0..count {
+                let item = LvItemW {
+                    mask: LVIF_TEXT,
+                    i_item: i,
+                    i_sub_item: 0,
+                    state: 0,
+                    state_mask: 0,
+                    psz_text: text_ptr as *mut u16,
+                    cch_text_max: 260,
+                    i_image: 0,
+                    l_param: 0,
+                    i_indent: 0,
+                    i_group_id: 0,
+                    c_groups: 0,
+                    psz_columns: std::ptr::null(),
+                    c_columns: 0,
+                    pu_columns: std::ptr::null(),
+                    pi_col_fmt: std::ptr::null(),
+                    i_group: 0,
+                };
+                if WriteProcessMemory(
+                    self.proc_handle,
+                    item_ptr as *const c_void,
+                    &item as *const LvItemW as *const c_void,
+                    size_of::<LvItemW>(),
+                    None,
+                )
+                .is_err()
+                {
+                    return None;
+                }
+                send_timeout_for(
+                    self.lv,
+                    LVM_GETITEMTEXTW,
+                    WPARAM(i as usize),
+                    LPARAM(item_ptr as isize),
+                    SEND_TIMEOUT_MS,
+                )?;
+                let mut buf = [0u16; 260];
+                if ReadProcessMemory(
+                    self.proc_handle,
+                    text_ptr as *const c_void,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() * 2,
+                    None,
+                )
+                .is_err()
+                {
+                    return None;
+                }
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let name = String::from_utf16_lossy(&buf[..len]);
+                if name.is_empty() {
+                    return None;
+                }
+                let lvm = if with_lvm || self.view.is_none() {
+                    Some(self.lvm_position(i)?)
+                } else {
+                    None
+                };
+                let (px, py) = match self.view.as_ref().and_then(|v| v.position(i)) {
+                    Some(p) => p,
+                    None => match lvm {
+                        Some(p) => p,
+                        None => self.lvm_position(i)?,
+                    },
+                };
+                out.push(IconInfo { index: i, name, x: px, y: py, lvm });
+            }
+            Some(out)
+        }
+    }
+
+    unsafe fn item_text(&self, index: i32) -> Option<String> {
+        unsafe {
+            let item_ptr = (self.remote as *mut u8).add(OFF_ITEM);
+            let text_ptr = (self.remote as *mut u8).add(OFF_TEXT);
+            let item = LvItemW {
+                mask: LVIF_TEXT,
+                i_item: index,
+                i_sub_item: 0,
+                state: 0,
+                state_mask: 0,
+                psz_text: text_ptr as *mut u16,
+                cch_text_max: 260,
+                i_image: 0,
+                l_param: 0,
+                i_indent: 0,
+                i_group_id: 0,
+                c_groups: 0,
+                psz_columns: std::ptr::null(),
+                c_columns: 0,
+                pu_columns: std::ptr::null(),
+                pi_col_fmt: std::ptr::null(),
+                i_group: 0,
+            };
+            if WriteProcessMemory(
+                self.proc_handle,
+                item_ptr as *const c_void,
+                &item as *const LvItemW as *const c_void,
+                size_of::<LvItemW>(),
+                None,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            send_timeout_for(
+                self.lv,
+                LVM_GETITEMTEXTW,
+                WPARAM(index as usize),
+                LPARAM(item_ptr as isize),
+                SEND_TIMEOUT_MS,
+            )?;
+            let mut buf = [0u16; 260];
+            if ReadProcessMemory(
+                self.proc_handle,
+                text_ptr as *const c_void,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() * 2,
+                None,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let name = String::from_utf16_lossy(&buf[..len]);
+            (!name.is_empty()).then_some(name)
+        }
+    }
+
+    unsafe fn hit_index(&self, sx: i32, sy: i32) -> Option<i32> {
+        unsafe {
+            let info = LvHitTestInfo {
+                pt: POINT {
+                    x: sx - self.lv_origin.0,
+                    y: sy - self.lv_origin.1,
+                },
+                ..Default::default()
+            };
+            let ptr = (self.remote as *mut u8).add(OFF_POINT);
+            if WriteProcessMemory(
+                self.proc_handle,
+                ptr as *const c_void,
+                &info as *const LvHitTestInfo as *const c_void,
+                size_of::<LvHitTestInfo>(),
+                None,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let r = send_timeout_for(
+                self.lv,
+                LVM_HITTEST,
+                WPARAM(0),
+                LPARAM(ptr as isize),
+                SEND_TIMEOUT_MS,
+            )? as i32;
+            (r >= 0).then_some(r)
+        }
+    }
+
+    unsafe fn icon_name_at(&self, sx: i32, sy: i32) -> Option<String> {
+        unsafe {
+            let idx = self.hit_index(sx, sy)?;
+            self.item_text(idx)
+        }
+    }
+
+    unsafe fn selected_icon_names(&self) -> Vec<String> {
+        unsafe {
+            let Some(count) = send_timeout_for(
+                self.lv,
+                LVM_GETSELECTEDCOUNT,
+                WPARAM(0),
+                LPARAM(0),
+                SEND_TIMEOUT_MS,
+            ) else {
+                return Vec::new();
+            };
+            if count == 0 {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            let mut idx = match send_timeout_for(
+                self.lv,
+                LVM_GETNEXTITEM,
+                WPARAM(usize::MAX),
+                LPARAM(LVNI_SELECTED),
+                SEND_TIMEOUT_MS,
+            ) {
+                Some(v) => v as i32,
+                None => return out,
+            };
+            while idx >= 0 && out.len() < 64 {
+                if let Some(name) = self.item_text(idx)
+                    && !out.contains(&name)
+                {
+                    out.push(name);
+                }
+                let next = match send_timeout_for(
+                    self.lv,
+                    LVM_GETNEXTITEM,
+                    WPARAM(idx as usize),
+                    LPARAM(LVNI_SELECTED),
+                    SEND_TIMEOUT_MS,
+                ) {
+                    Some(v) => v as i32,
+                    None => break,
+                };
+                if next == idx {
+                    break;
+                }
+                idx = next;
+            }
+            out
+        }
+    }
+
+    unsafe fn apply_moves(&self, moves: &[(i32, i32, i32)]) {
+        if moves.is_empty() {
+            return;
+        }
+        if let Some(v) = self.view.as_ref() {
+            let local: Vec<(i32, i32, i32)> = moves
+                .iter()
+                .map(|&(idx, sx, sy)| (idx, sx - self.lv_origin.0, sy - self.lv_origin.1))
+                .collect();
+            unsafe { v.apply(&local) };
+            return;
+        }
+        for &(index, sx, sy) in moves {
+            let lx = sx - self.lv_origin.0;
+            let ly = sy - self.lv_origin.1;
+            let lparam = ((ly as u16 as isize) << 16) | (lx as u16 as isize);
+            let _ = send_timeout_for(
+                self.lv,
+                LVM_SETITEMPOSITION,
+                WPARAM(index as usize),
+                LPARAM(lparam),
+                SEND_TIMEOUT_MS,
+            );
+        }
+    }
+
+    unsafe fn ensure_free_positioning(&self, saved: u32) -> (u32, bool) {
+        let Some(view) = self.view.as_ref() else {
+            return (saved, false);
+        };
+        unsafe {
+            let Ok(flags) = view.folder.GetCurrentFolderFlags() else {
+                return (saved, false);
+            };
+            let want = flags & !POSITION_FLAG_MASK;
+            if flags == want {
+                return (saved, true);
+            }
+            let orig = if saved & POSITION_FLAG_MASK != 0 { saved } else { flags };
+            let r = view.folder.SetCurrentFolderFlags(POSITION_FLAG_MASK, want & POSITION_FLAG_MASK);
+            if r.is_ok() { (orig, true) } else { (saved, false) }
+        }
+    }
+}
+
+fn io_thread(rx: mpsc::Receiver<DeskJob>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let mut link: Option<DeskLink> = None;
+    let mut conn: Option<IoConn> = None;
+    while let Ok(job) = rx.recv() {
+        match job {
+            DeskJob::Reset(l) => {
+                // 旧 explorer 连接作废：释放旧句柄重新连接，旧任务的结果由主线程按 epoch 丢弃
+                drop(conn.take());
+                link = Some(l);
+                conn = IoConn::open(l);
+            }
+            DeskJob::Probe { epoch, seq, known_len, immediate, force_full, owned } => {
+                if conn.is_none()
+                    && let Some(l) = link
+                {
+                    conn = IoConn::open(l);
+                }
+                let need = match conn.as_ref() {
+                    Some(c) => match c.icon_count() {
+                        None => false,
+                        Some(count) => {
+                            if count != known_len {
+                                true
+                            } else if force_full || immediate {
+                                true
+                            } else {
+                                let mut dev = false;
+                                for &(idx, ex, ey) in &owned {
+                                    match c.position(idx) {
+                                        Some((px, py)) => {
+                                            if (px - ex).abs() > 2 || (py - ey).abs() > 2 {
+                                                dev = true;
+                                                break;
+                                            }
+                                        }
+                                        None => {
+                                            dev = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                dev
+                            }
+                        }
+                    },
+                    None => false,
+                };
+                io_push_reply(DeskReply::Probe { epoch, seq, need });
+            }
+            DeskJob::ReadAll { epoch, seq, saved_flags } => {
+                if conn.is_none()
+                    && let Some(l) = link
+                {
+                    conn = IoConn::open(l);
+                }
+                let (icons, flags) = match conn.as_ref() {
+                    Some(c) => unsafe {
+                        let flags = c.ensure_free_positioning(saved_flags);
+                        let icons = c.read_icons(false);
+                        (icons, Some(flags))
+                    },
+                    None => (None, None),
+                };
+                io_push_reply(DeskReply::ReadAll { epoch, seq, icons, flags });
+            }
+            DeskJob::Moves { epoch, tag, moves } => {
+                if let Some(c) = conn.as_ref() {
+                    unsafe { c.apply_moves(&moves) };
+                }
+                io_push_reply(DeskReply::MovesDone { epoch, tag });
+            }
+            DeskJob::PressSnapshot { epoch, tick, x, y } => {
+                let (name, selected, ok) = match conn.as_ref() {
+                    Some(c) => unsafe { (c.icon_name_at(x, y), c.selected_icon_names(), true) },
+                    None => (None, Vec::new(), false),
+                };
+                io_push_reply(DeskReply::PressSnapshot { epoch, tick, name, selected, ok });
+            }
         }
     }
 }

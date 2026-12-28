@@ -52,8 +52,20 @@ fn embed_icon(manifest_dir: &Path) {
     }
 }
 
+/// 和主程序共用根目录 VERSION 文件，保证安装器显示/写入的版本不会与主程序漂移。
+fn corral_version(root: &Path) {
+    let path = root.join("..").join("VERSION");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("读取版本号 {} 失败: {e}", path.display()));
+    let v = text.trim();
+    assert!(!v.is_empty(), "版本号文件 {} 不能为空", path.display());
+    println!("cargo:rustc-env=CORRAL_VERSION={v}");
+}
+
 fn main() {
-    println!("cargo:rerun-if-env-changed=CORRAL_VERSION");
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    corral_version(&root);
     println!("cargo:rerun-if-changed=../assets/corral.ico");
     for name in ["corral.exe", "corral_dock.dll"] {
         let payload = Path::new("payload").join(name);
@@ -66,7 +78,6 @@ fn main() {
         }
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
         embed_icon(&root);
     }
 }

@@ -47,6 +47,7 @@ pub(crate) unsafe fn switch_active_page(page_id: u32) -> bool {
             // 拖动 / 换行补间 / 拖放滑动 / 卷折动画全部安全终止（丢弃半截拖动几何，不提交）
             a.drag = None;
             a.stop_reflows();
+            a.cancel_free_avoidance();
             a.rollup_anims.clear();
             let _ = a.set_active_page(page_id);
             a.cfg.fences.iter().map(|f| f.id).collect()

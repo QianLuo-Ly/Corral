@@ -5,6 +5,29 @@
 
 use super::*;
 
+/// 桌面系统虚拟图标：不是公共/用户桌面目录里的文件，按名称排序时 Explorer 固定排在最前。
+fn is_system_icon_name(name: &str) -> bool {
+    matches!(
+        name,
+        "此电脑" | "回收站" | "控制面板" | "网络" | "用户的文件"
+            | "This PC" | "Recycle Bin" | "Control Panel" | "Network" | "User's Files"
+    )
+}
+
+/// 自由图标排序比较器：系统虚拟图标在最前（彼此保持原相对顺序，依赖稳定排序）；
+/// 其余用 Explorer 同款 `StrCmpLogicalW` 全局排序（数字自然序、中文按拼音、英文在前）。
+/// **绝不能按 ListView 项索引排**：桌面是「系统项 + 公共桌面 + 用户桌面」合并视图，
+/// 项索引只是各来源目录内部的枚举顺序（公共桌面整组在前、用户桌面整组在后），
+/// 按它排会把 Corral / geek.exe 排到微信后面。
+pub(crate) fn free_icon_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    match (is_system_icon_name(a), is_system_icon_name(b)) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => super::sort::name_cmp(a, b),
+    }
+}
+
 impl App {
     /// 图标拖放归属判定。纯状态变更，不碰桌面。
     ///
@@ -137,40 +160,44 @@ impl App {
         )
     }
 
-    /// 从现有图标坐标反推桌面图标网格锚点：图标坐标对步进取余后的众数即网格边距。
-    /// Windows 的图标位置 = 网格原点 + 边距（随图标大小/主题/DPI 变化），不能硬编码。
-    fn grid_anchor<F: Fn(&str) -> bool>(
+    /// 桌面图标网格锚点：
+    /// - 横向是原生列原点 = 格中心 - 图标中心偏移（100% DPI 下 76/2 - 24 = 14），
+    ///   不能从当前图标坐标反推：图标一偏离原生网格（例如被人为挪过）就会把错误位置当成新网格；
+    /// - 纵向取图标坐标对步进取余的众数（原生 100% DPI 下是 y=2，随图标大小/主题/DPI 变化）。
+    pub(super) fn grid_anchor<F: Fn(&str) -> bool>(
+        &self,
         actual: &[(i32, String, i32, i32)],
         owned: F,
         cw: i32,
         ch: i32,
     ) -> Option<(i32, i32)> {
-        fn mode_residue(vals: &[i32], m: i32) -> Option<i32> {
-            if vals.is_empty() {
-                return None;
-            }
-            let mut cnt: HashMap<i32, usize> = HashMap::new();
-            for v in vals {
-                *cnt.entry(v.rem_euclid(m)).or_insert(0) += 1;
-            }
-            cnt.into_iter()
-                .max_by_key(|&(r, c)| (c, std::cmp::Reverse(r)))
-                .map(|(r, _)| r)
-        }
-        let mut xs: Vec<i32> = Vec::new();
+        let cw = cw.max(1);
+        let ch = ch.max(1);
         let mut ys: Vec<i32> = Vec::new();
-        for (_, n, x, y) in actual {
+        for (_, n, _, y) in actual {
             if !owned(n) {
-                xs.push(*x);
                 ys.push(*y);
             }
         }
-        if xs.len() < 3 {
+        if ys.len() < 3 {
             // 几乎全被收进围栏时自由图标太少，就退而用全部图标求众数
-            xs = actual.iter().map(|(_, _, x, _)| *x).collect();
             ys = actual.iter().map(|(_, _, _, y)| *y).collect();
         }
-        Some((mode_residue(&xs, cw)?, mode_residue(&ys, ch)?))
+        if ys.is_empty() {
+            return None;
+        }
+        let mut cnt: HashMap<i32, usize> = HashMap::new();
+        for y in &ys {
+            *cnt.entry(y.rem_euclid(ch)).or_insert(0) += 1;
+        }
+        let ay = cnt
+            .into_iter()
+            .max_by_key(|&(r, c)| (c, std::cmp::Reverse(r)))
+            .map(|(r, _)| r)?;
+        let (bl, _, _, _) = self.desktop_bounds();
+        let vw = super::appearance::icon_visual_w(cw);
+        let ax = bl + cw / 2 - super::appearance::icon_center_offset(vw);
+        Some((ax, ay))
     }
 
     /// 离 pos 最近、未被占用、不压围栏、整格都在虚拟桌面内的桌面网格格子（返回图标左上角坐标）。
@@ -215,6 +242,93 @@ impl App {
         best.map(|(p, _)| p)
     }
 
+    /// 把未归属围栏的自由图标按**列优先（纵向）**依次填进桌面空网格：
+    /// 从上到下填满第一列，再换下一列，跳过围栏覆盖区与任务栏。
+    ///
+    /// 触发场景：Corral 接管、拖放改归属、拖动围栏松手，以及用户右键用 Explorer 原生
+    /// 「排序方式」后 `sync_icons` 把归属图标搬回围栏。
+    ///
+    /// 顺序用与 Explorer 一致的全局名称排序（系统图标最前 + `StrCmpLogicalW`），
+    /// 不再沿用 ListView 项索引：桌面合并视图里的项索引只是「公共桌面整组 → 用户桌面整组」
+    /// 的目录枚举顺序，不是全局名称序。
+    pub(super) fn reflow_free_icons(
+        &mut self,
+        actual: &[(i32, String, i32, i32)],
+        owned_expected: &HashMap<String, (i32, i32)>,
+        moves: &mut Vec<(i32, i32, i32)>,
+        overrides: &mut HashMap<String, (i32, i32)>,
+    ) {
+        let cw = self.cell_w.max(1);
+        let ch = self.cell_h.max(1);
+        let mut free: Vec<(i32, String, i32, i32)> = actual
+            .iter()
+            .filter(|(_, n, _, _)| !owned_expected.contains_key(n.as_str()))
+            .cloned()
+            .collect();
+        if free.len() < 2 {
+            return;
+        }
+        free.sort_by(|a, b| free_icon_cmp(&a.1, &b.1));
+        let Some(anchor) = self.grid_anchor(actual, |n| owned_expected.contains_key(n), cw, ch) else {
+            return;
+        };
+        self.free_anchor = Some(anchor);
+        let names: Vec<&str> = free.iter().map(|(_, n, _, _)| n.as_str()).collect();
+        let slots = self.free_icon_slots(&names, anchor, cw, ch);
+        for ((idx, name, sx, sy), &(gx, gy)) in free.iter().zip(slots.iter()) {
+            overrides.insert(name.clone(), (gx, gy));
+            if (sx - gx).abs() > 2 || (sy - gy).abs() > 2 {
+                moves.push((*idx, gx, gy));
+            }
+        }
+    }
+
+    /// 按列优先（纵向）给 `names` 依次分配桌面空闲网格坐标，跳过围栏覆盖区与任务栏。
+    /// 返回与 `names` 一一对应的目标格；空间不足时长度可能更短。
+    pub(super) fn free_icon_slots(
+        &self,
+        names: &[&str],
+        anchor: (i32, i32),
+        cw: i32,
+        ch: i32,
+    ) -> Vec<(i32, i32)> {
+        let (bl, bt, br, bb) = self.desktop_bounds();
+        let x0 = bl + (anchor.0 - bl).rem_euclid(cw);
+        let y0 = bt + (anchor.1 - bt).rem_euclid(ch);
+        let cols = ((br - x0) / cw).max(1) as usize;
+        let rows = ((bb - y0) / ch).max(1) as usize;
+        let hits_fence = |x: i32, y: i32| {
+            self.cfg.fences.iter().any(|f| {
+                x < f.x + f.w && x + cw > f.x && y < f.y + f.h && y + ch > f.y
+            })
+        };
+        let mut out = Vec::with_capacity(names.len());
+        let mut start_cell = 0usize;
+        for _ in names {
+            let mut chosen = None;
+            for cell in start_cell..cols.saturating_mul(rows) {
+                let col = (cell / rows) as i32;
+                let row = (cell % rows) as i32;
+                let x = x0 + col * cw;
+                let y = y0 + row * ch;
+                if x < bl || y < bt || x + cw > br || y + ch > bb || hits_fence(x, y) {
+                    continue;
+                }
+                // 逐格按所在显示器工作区判断：图标不会排进任务栏 / 多显示器缝隙
+                let (wl, wt, wr, wb) = self.work_for_rect_xywh(x, y, cw, ch);
+                if x < wl || y < wt || x + cw > wr || y + ch > wb {
+                    continue;
+                }
+                chosen = Some((cell, x, y));
+                break;
+            }
+            let Some((cell, gx, gy)) = chosen else { break };
+            start_cell = cell + 1;
+            out.push((gx, gy));
+        }
+        out
+    }
+
     /// 拖放结束后，把已落到桌面的**自由图标**吸附到最近的空闲网格格子。
     ///
     /// 接管期间为了能让围栏把图标摆到自己的格子上，Explorer 的「对齐到网格」必须关掉
@@ -235,7 +349,7 @@ impl App {
                 .iter()
                 .any(|f| f.icons.iter().any(|n| n == name))
         };
-        let Some(anchor) = Self::grid_anchor(actual, is_owned, cw, ch) else {
+        let Some(anchor) = self.grid_anchor(actual, is_owned, cw, ch) else {
             return;
         };
         // 其它图标已经占住的格子
@@ -534,6 +648,116 @@ mod tests {
         let actual = vec![(0, "a.txt".to_string(), 10, 10)];
         assert!(!a.apply_drop_ownership(&d, &actual));
         assert!(a.cfg.fences[0].icons.is_empty());
+    }
+
+    #[test]
+    fn reflow_free_icons_fills_column_top_to_bottom_in_explorer_order() {
+        let mut a = app_with(vec![]);
+        a.cell_w = 76;
+        a.cell_h = 100;
+        a.screen = (228, 300);
+        a.work_area = (0, 0, 228, 300);
+        // 构造一个与 ListView 项索引顺序不同的输入：必须按全局名称序（a..e）排，索引顺序被忽略
+        let actual = vec![
+            (0, "b".to_string(), 0, 200),
+            (1, "e".to_string(), 76, 100),
+            (2, "a".to_string(), 0, 0),
+            (3, "d".to_string(), 152, 100),
+            (4, "c".to_string(), 76, 0),
+        ];
+        let mut moves = Vec::new();
+        let mut ov = HashMap::new();
+        a.reflow_free_icons(&actual, &HashMap::new(), &mut moves, &mut ov);
+        // 原生网格原点 (14,0)，列优先从上到下 a/b/c，再第二列 d/e
+        let expected = [
+            ("a", (14, 0)), ("b", (14, 100)), ("c", (14, 200)),
+            ("d", (90, 0)), ("e", (90, 100)),
+        ];
+        for (name, pos) in expected {
+            assert_eq!(ov.get(name), Some(&pos), "{name} 应纵向落在 {pos:?}");
+        }
+        assert_eq!(moves.len(), 5);
+    }
+
+    #[test]
+    fn reflow_free_icons_keeps_system_icons_first_and_sorts_globally_by_name() {
+        let mut a = app_with(vec![]);
+        a.cell_w = 76;
+        a.cell_h = 100;
+        a.screen = (228, 500);
+        a.work_area = (0, 0, 228, 500);
+        // 真实桌面：此电脑 / 回收站是系统虚拟项；公共桌面整组排在用户桌面整组前面（ListView 项索引），
+        // 但「按名称排序」必须把所有自由图标合并后按名称排：系统项最前，随后 2026... < AI 空间 < Argus
+        let actual = vec![
+            (0, "此电脑".to_string(), 14, 702),
+            (1, "回收站".to_string(), 90, 102),
+            (2, "AI 空间".to_string(), 14, 2),
+            (3, "Argus".to_string(), 14, 102),
+            (4, "2026年度工作总结-刘煜.docx".to_string(), 1086, 10),
+        ];
+        let mut moves = Vec::new();
+        let mut ov = HashMap::new();
+        a.reflow_free_icons(&actual, &HashMap::new(), &mut moves, &mut ov);
+        // 网格原点保持原生 (14,2)，与原桌面位置一致
+        assert_eq!(ov.get("此电脑"), Some(&(14, 2)), "系统图标应留在最左上角");
+        assert_eq!(ov.get("回收站"), Some(&(14, 102)));
+        assert_eq!(ov.get("2026年度工作总结-刘煜.docx"), Some(&(14, 202)));
+        assert_eq!(ov.get("AI 空间"), Some(&(14, 302)));
+        assert_eq!(ov.get("Argus"), Some(&(90, 2)), "第五项换到第二列顶部");
+    }
+
+    #[test]
+    fn reflow_free_icons_sorts_public_and_user_desktop_together() {
+        // 公共桌面项（微信、Corral 等）在 ListView 里整组排在用户桌面项（Corral、geek、抖音）之前；
+        // 全局名称排序后 Corral 应在 AI 空间 / Argus 之后、Microsoft Edge 之前，而不是被挤到微信后面
+        let mut a = app_with(vec![]);
+        a.cell_w = 76;
+        a.cell_h = 100;
+        a.screen = (228, 600);
+        a.work_area = (0, 0, 228, 600);
+        let actual = vec![
+            (0, "微信".to_string(), 14, 0),
+            (1, "AI 空间".to_string(), 14, 200),
+            (2, "Corral".to_string(), 14, 100),
+            (3, "geek.exe - 快捷方式".to_string(), 14, 300),
+            (4, "抖音".to_string(), 14, 400),
+        ];
+        let mut moves = Vec::new();
+        let mut ov = HashMap::new();
+        a.reflow_free_icons(&actual, &HashMap::new(), &mut moves, &mut ov);
+        let expected = [
+            ("AI 空间", (14, 0)),
+            ("Corral", (14, 100)),
+            ("geek.exe - 快捷方式", (14, 200)),
+            ("抖音", (14, 300)),
+            ("微信", (14, 400)),
+        ];
+        for (name, pos) in expected {
+            assert_eq!(ov.get(name), Some(&pos), "{name} 应按名称落在 {pos:?}");
+        }
+    }
+
+    #[test]
+    fn reflow_free_icons_skips_fence_cells_and_taskbar() {
+        let mut a = app_with(vec![]);
+        // 绕过启动防重叠校正，精确控制围栏几何（200×140，压住首两行）
+        a.cfg.fences.push(fence(1, 0, 0, 200, 140, &[]));
+        a.cell_w = 76;
+        a.cell_h = 100;
+        a.screen = (380, 500);
+        a.work_area = (0, 0, 380, 400); // 底行 y=400..500 是任务栏
+        let actual = vec![
+            (0, "a".to_string(), 152, 100),
+            (1, "b".to_string(), 76, 200),
+            (2, "c".to_string(), 0, 0),
+        ];
+        let mut moves = Vec::new();
+        let mut ov = HashMap::new();
+        a.reflow_free_icons(&actual, &HashMap::new(), &mut moves, &mut ov);
+        // 列优先：(14,0)/(14,100) 被围栏占，(14,400) 被任务栏挡 → a/b 落在 (14,200)/(14,300)，c 换到第二列 (90,200)
+        assert_eq!(ov.get("a"), Some(&(14, 200)));
+        assert_eq!(ov.get("b"), Some(&(14, 300)));
+        assert_eq!(ov.get("c"), Some(&(90, 200)));
     }
 
     #[test]

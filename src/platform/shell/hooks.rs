@@ -1,4 +1,8 @@
 use crate::platform::*;
+/// 已为哪一次按下（PressIcon.tick）投递过权威快照。
+/// 单击/双击不抓快照（否则每次点图标都要跨进程问 Explorer 一遍，Explorer 一忙就把
+/// 挂低层钩子的主线程卡住，点击/双击就变迟钝）；只有真的拖起来才抓一次。
+static PRESS_SNAP_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
     // 调试：--nudge 模拟拖动期间不响应真实鼠标（否则真实光标移动会接管这次拖动）
     if DEBUG_NUDGE_ACTIVE.load(Ordering::Relaxed) {
@@ -40,12 +44,16 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
     // `drag_icon` = 按下后指针已移动超过阈值（真实图标拖拽）：以 DRAG_ICON 的 down/up 生命周期为准，
     // 不依赖 GetAsyncKeyState（虽然 Explorer 原生拖动不会吞按键、异步状态可用，但 DRAG_ICON 已由
     // 钩子自己的 WM_LBUTTONDOWN/UP 维护，语义更直接，也不受 LBTN_SWALLOWED 影响）。
-    let (icon_press, drag_icon) = match DRAG_ICON.lock() {
+    let (icon_press, drag_icon, press_tick) = match DRAG_ICON.lock() {
         Ok(d) => match d.as_ref() {
-            Some(p) => (true, (p.x - pt.0).abs() > 4 || (p.y - pt.1).abs() > 4),
-            None => (false, false),
+            Some(p) => (
+                true,
+                (p.x - pt.0).abs() > 4 || (p.y - pt.1).abs() > 4,
+                p.tick,
+            ),
+            None => (false, false, 0),
         },
-        Err(_) => (false, false),
+        Err(_) => (false, false, 0),
     };
     // 贴顶围栏悬停展开 / 移开折叠（edge roll-up）
     // 与“是否桌面上下文”无关：鼠标划到别的软件上时也要把贴顶围栏卷起来。
@@ -232,9 +240,10 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                     name: hint,
                     tick: unsafe { GetTickCount64() },
                 });
+                PRESS_SNAP_TICK.store(0, Ordering::Relaxed);
             }
-            // 让主线程趁拖动刚开始抓一份权威快照：LVM_HITTEST 命中的图标名 + 当前选中集合
-            post_any(WM_APP_PRESS_SNAPSHOT);
+            // 这里绝不投递跨进程快照：普通单击 / 双击打开快捷方式完全不走本程序的跨进程查询，
+            // 权威快照等鼠标真的拖过阈值后（WM_MOUSEMOVE 的 drag_icon 分支）再抓一次。
             // 桌面空白双击：进入/退出「快速隐藏（速隐）」，设置里可关闭
             let dbl_ok = app::app()
                 .try_borrow()
@@ -267,6 +276,11 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
             // 显示 / 更新目标格高亮卡片；移出围栏、松开前、非拖拽态立即隐藏。
             // 只在目标格变化时才重贴图（App::drop_hover_at + update_drop_highlight 内部去重）。
             if drag_icon && !busy {
+                // 第一次真正拖起来才让主线程抓权威快照（命中名 + 选中集合）。
+                // 单击 / 双击不走到这里，主线程就不会在点击瞬间被跨进程查询堵住。
+                if PRESS_SNAP_TICK.swap(press_tick, Ordering::Relaxed) != press_tick {
+                    post_any(WM_APP_PRESS_SNAPSHOT);
+                }
                 unsafe { update_drop_highlight(pt) };
             } else {
                 unsafe { hide_drop_highlight() };
@@ -337,8 +351,17 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                     Err(_) => true,
                 };
                 if changed {
-                    unsafe { update_selection_overlay(rect, count) };
+                    // 绝不在 WH_MOUSE_LL 回调里同步渲染选区：整块分层窗口重绘 + UpdateLayeredWindow
+                    // 会拖慢全系统鼠标输入、甚至触发 LowLevelHooksTimeout 被系统摘钩子。
+                    // 钩子只记下最新矩形并投递主线程，由主线程异步绘制。
+                    if let Ok(mut pending) = SELECTION_PENDING.lock() {
+                        *pending = Some((rect, count));
+                    }
+                    post_any(WM_APP_SELECTION_PREVIEW);
                 }
+                // 正在拖框建围栏：本次移动只需要选区预览，跳过围栏悬停光标等判定，
+                // 减少全局低层钩子的耗时，也避免和系统 / 围栏光标逻辑打架
+                return false;
             }
             let (dragging, drag_edges, drag_move, hover_edges, hover_move) = match app::app().try_borrow() {
                 Ok(a) => match a.drag {
@@ -514,9 +537,11 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
         WM_RBUTTONDOWN => {
             unsafe { hide_drop_highlight() };
             // 右键统一交还 Explorer 原生：图标 → 图标菜单，围栏本体 / 桌面空白 → Windows 桌面菜单。
-            // 不再自绘「围栏菜单 / 桌面菜单」——同一个右键在不同位置弹不同菜单就是与系统冲突的来源。
             // 唯一接管：解锁状态下在桌面空白处按住右键拖框新建围栏。为了区分「拖框」和「单击」，
-            // 这里先吞下按下；原地松开时由 WM_RBUTTONUP 补投递原生桌面菜单（见 WM_APP_DESKTOP_MENU）。
+            // 这里先吞下按下（记 RBTN_OWNED）；原地松开时由 WM_RBUTTONUP 补发一次真实右键输入，
+            // 让 Explorer 自己走完整的原生右键流程（激活桌面 → WM_CONTEXTMENU → 新式菜单）。
+            // 绝不能跨进程伪造 WM_CONTEXTMENU：那样 Explorer 没收到按下、桌面也没被激活，
+            // 菜单上下文缺失，会出现「新建 → 文件夹」偶发 0x80004002（E_NOINTERFACE）失败。
             if LOCKED.load(Ordering::Relaxed) || !desktop_blank(pt) {
                 return false;
             }
@@ -527,6 +552,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
             if over_fence_or_icon {
                 return false;
             }
+            RBTN_OWNED.store(true, Ordering::Relaxed);
             PENDING_DESKTOP.store(true, Ordering::Relaxed);
             if let Ok(mut snap) = DRAFT_SNAP.lock() {
                 *snap = Some(build_draft_snap());
@@ -544,11 +570,12 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
         }
         WM_RBUTTONUP => {
             unsafe { hide_drop_highlight() };
-            let pending = PENDING_DESKTOP.swap(false, Ordering::Relaxed);
-            if !pending {
-                // 未接管的右键（图标 / 围栏 / 其它窗口）：放行给 Explorer 原生菜单
+            if !RBTN_OWNED.swap(false, Ordering::Relaxed) {
+                // 未接管的右键（图标 / 围栏 / 其它窗口）：按下放行过，抬起也放行给 Explorer 原生菜单
                 return false;
             }
+            // 按下是我们吞的：Explorer 从未见过这次按键，抬起也必须吞掉，绝不能漏给它
+            let pending = PENDING_DESKTOP.swap(false, Ordering::Relaxed);
             let state = RIGHT_DRAG.lock().ok().map(|mut rd| {
                 let s = *rd;
                 rd.down = false;
@@ -556,6 +583,10 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                 s
             });
             unsafe { hide_selection_overlay() };
+            // Esc 取消 / 看门狗清理：不再弹菜单也不再建围栏
+            if !pending {
+                return true;
+            }
             let (armed, rect) = state.map(|s| (s.creating, s.rect)).unwrap_or((false, (0, 0, 0, 0)));
             if armed && rect.2 > 0 && rect.3 > 0 {
                 if let Ok(mut g) = PENDING_RECT.lock() {
@@ -569,12 +600,23 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                 if let Ok(mut g) = DRAFT_SNAP.lock() {
                     *g = None;
                 }
-                // 原地松开：按下被我们吞了，Explorer 不会自己弹，这里补投递原生桌面菜单
-                post_any(WM_APP_DESKTOP_MENU);
+                // 原地松开（普通右键）：补发一次真实的右键按下 + 抬起，由系统把原生右键送到
+                // 光标下的桌面视图，Explorer 走完整的原生菜单流程（含桌面激活与正确上下文）
+                unsafe { replay_native_right_click() };
             }
             true
         }
         _ => false,
+    }
+}
+
+/// 补发一次真实的（注入）右键点击：系统按普通硬件输入把它送到光标下的桌面视图，
+/// Explorer 自己完成窗口激活、WM_CONTEXTMENU 与新式右键菜单的全套原生流程。
+/// 本程序的低层钩子通过 LLMHF_INJECTED 识别并放行这对注入事件，不会再吞一次。
+unsafe fn replay_native_right_click() {
+    unsafe {
+        mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
     }
 }
 
@@ -610,6 +652,11 @@ pub(crate) unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lpara
             HOOK_LAST_EVENT.store(GetTickCount64(), Ordering::Relaxed);
             let msg = wparam.0 as u32;
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            // 注入输入（本程序补发的原生右键、其它自动化工具）：不接管、不计入按下态，
+            // 原样放行给系统。LLMHF_INJECTED = 0x00000001
+            if ms.flags & 0x0000_0001 != 0 {
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
             let pt = (ms.pt.x, ms.pt.y);
             // WM_MOUSEWHEEL 的滚轮增量在高字（有符号 16 位），其余消息为 0
             let wheel = if msg == WM_MOUSEWHEEL {
@@ -617,13 +664,22 @@ pub(crate) unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lpara
             } else {
                 0
             };
+            // 新一轮右键按下先清掉上次的接管标记：只有本次确实被本程序吞掉才会重新置位
+            if msg == WM_RBUTTONDOWN {
+                RBTN_OWNED.store(false, Ordering::Relaxed);
+            }
             let handled = handle_hook(msg, pt, wheel);
             // 记下按键是否被我们吞掉：被吞掉的按下不会进系统的异步键状态表
             match msg {
                 WM_LBUTTONDOWN => LBTN_SWALLOWED.store(handled, Ordering::Relaxed),
                 WM_LBUTTONUP => LBTN_SWALLOWED.store(false, Ordering::Relaxed),
                 WM_RBUTTONDOWN => RBTN_SWALLOWED.store(handled, Ordering::Relaxed),
-                WM_RBUTTONUP => RBTN_SWALLOWED.store(false, Ordering::Relaxed),
+                WM_RBUTTONUP => {
+                    RBTN_SWALLOWED.store(false, Ordering::Relaxed);
+                    // 桌面右键菜单（含「排序方式」）即将弹出：开启短时高频预检，
+                    // 让 Explorer 原生排序后几乎立刻归位，不再等满 1.5s 轮询
+                    begin_sort_watch();
+                }
                 _ => {}
             }
             if handled {

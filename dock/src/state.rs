@@ -9,6 +9,8 @@ pub(crate) const STALE_MS: u64 = 8000;
 
 /// 共享内存视图（`*mut SharedState`），0 = 尚未映射
 pub(crate) static SHARED: AtomicIsize = AtomicIsize::new(0);
+/// 共享内存映射句柄（自我卸载时关闭）
+pub(crate) static SHARED_HANDLE: AtomicIsize = AtomicIsize::new(0);
 pub(crate) static MSG_ID: AtomicU32 = AtomicU32::new(0);
 /// 「已重绘」回执消息（发给 Corral 的托盘窗口）
 pub(crate) static ACK_MSG_ID: AtomicU32 = AtomicU32::new(0);
@@ -427,10 +429,18 @@ pub(crate) unsafe fn build_snap(lv: HWND, s: &SharedState) -> Snap {
         snap.panels[..pn].copy_from_slice(&s.panels[..pn]);
         snap.panel_count = pn;
         let kc = (s.keep_count as usize).min(MAX_KEEP);
-        // keep / 格子尺寸 / 标志位必须一起按项索引排序，binary_search 才能对上同一颗图标
-        let mut keep_items: Vec<(u32, i32, i32, u8)> = (0..kc)
-            .map(|i| (s.keep[i], s.keep_cell_w[i] as i32, s.keep_cell_h[i] as i32, s.keep_flags[i]))
-            .collect();
+        // keep / 格子尺寸 / 标志位必须一起按项索引排序，binary_search 才能对上同一颗图标。
+        // 绘制热路径（拖动每帧换版本）：用栈上定长数组，不在 explorer UI 线程堆分配
+        let mut keep_items = [(0u32, 0i32, 0i32, 0u8); MAX_KEEP];
+        for (i, item) in keep_items.iter_mut().enumerate().take(kc) {
+            *item = (
+                s.keep[i],
+                s.keep_cell_w[i] as i32,
+                s.keep_cell_h[i] as i32,
+                s.keep_flags[i],
+            );
+        }
+        let keep_items = &mut keep_items[..kc];
         keep_items.sort_unstable_by_key(|x| x.0);
         let mut any_hidden = false;
         for (i, &(idx, cw, ch, fl)) in keep_items.iter().enumerate() {
@@ -601,11 +611,18 @@ pub(crate) unsafe fn open_shared() {
             let q = VirtualQuery(Some(p.Value), &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>());
             if q >= size_of::<MEMORY_BASIC_INFORMATION>() && mbi.RegionSize >= SHARED_TOTAL {
                 SHARED.store(p.Value as isize, Ordering::Release);
+                let old = SHARED_HANDLE.swap(h.0 as isize, Ordering::AcqRel);
+                if old != 0 {
+                    let _ = CloseHandle(windows::Win32::Foundation::HANDLE(old as *mut c_void));
+                }
             } else {
                 let _ = UnmapViewOfFile(p);
+                let _ = CloseHandle(h);
             }
+        } else {
+            let _ = CloseHandle(h);
         }
-        // 句柄故意不关：映射要一直活到 explorer 退出，Corral 重启后可以直接复用
+        // 句柄随模块存活（自我卸载时关闭），映射一直活到 explorer 退出 / 自我卸载
     }
 }
 

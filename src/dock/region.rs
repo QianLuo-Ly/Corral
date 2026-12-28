@@ -98,41 +98,6 @@ pub(super) fn lv_origin() -> (i32, i32) {
     LAST_LV_ORIGIN.lock().ok().map(|g| *g).unwrap_or((0, 0))
 }
 
-/// 把「图标钉住位置」集合的包围盒（图标 + 标签）并进脏矩形
-pub fn pins_bbox(pins: &[(i32, i32, i32)]) -> Option<RECT> {
-    let (cw, ch) = {
-
-        match crate::app::try_app().and_then(|a| {
-            a.try_borrow()
-                .ok()
-                .map(|a| (a.cell_w.max(a.fence_cell_w), a.cell_h.max(a.fence_cell_h)))
-        }) {
-            Some((w, h)) => {
-                if let Ok(mut c) = LAST_CELL.lock() {
-                    *c = (w.max(1), h.max(1));
-                }
-                (w.max(1), h.max(1))
-            }
-            None => LAST_CELL.lock().ok().map(|g| *g).unwrap_or((76, 100)),
-        }
-    };
-    let (ox, oy) = lv_origin();
-    let mut r: Option<RECT> = None;
-    for (x, y) in pins.iter().map(|p| (p.1, p.2)) {
-        let c = RECT { left: x + ox, top: y + oy, right: x + ox + cw, bottom: y + oy + ch };
-        r = Some(match r {
-            None => c,
-            Some(mut u) => {
-                u.left = u.left.min(c.left);
-                u.top = u.top.min(c.top);
-                u.right = u.right.max(c.right);
-                u.bottom = u.bottom.max(c.bottom);
-                u
-            }
-        });
-    }
-    r
-}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,13 @@
 use super::*;
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
+
+thread_local! {
+    /// 合成热路径的线程本地缓冲（拖动 / 卷帘每帧调用，复用容量免重复分配）
+    static COMPOSE_COLS: RefCell<Vec<(usize, usize, u32)>> = const { RefCell::new(Vec::new()) };
+    static COMPOSE_H0: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static COMPOSE_H1: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
 
 fn pack_rgb(px: u32) -> u32 {
     px & 0x00FF_FFFF
@@ -192,7 +200,9 @@ fn composite_opaque_rows_into(
         let ly0 = oy - wall.oy;
         // 固定点采样坐标：低分辨率图坐标 × 256 = (local - 2) / 4 * 256 = (local - 2) * 64
         let max_x = (lw.saturating_sub(1) * 256) as i64;
-        let mut cols: Vec<(usize, usize, u32)> = Vec::with_capacity(fw);
+        let mut cols = COMPOSE_COLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        cols.clear();
+        cols.reserve(fw);
         for x in 0..fw {
             let u = ((lx0 + x as i32 - 2) as i64 * 64).clamp(0, max_x);
             let x0 = (u >> 8) as usize;
@@ -200,6 +210,13 @@ fn composite_opaque_rows_into(
             let x1 = (x0 + 1).min(lw - 1);
             cols.push((x0, x1, wx));
         }
+        let mut h0 = COMPOSE_H0.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        let mut h1 = COMPOSE_H1.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        h0.clear();
+        h0.resize(fw, 0);
+        h1.clear();
+        h1.resize(fw, 0);
+        {
         // 每个输出行先做水平插值（行缓存：连续 4 个输出行共用同一条低分辨率行），
         // 再做垂直插值 + 与面板帧合成；相比每像素 4 点采样少一半以上的访存与乘法
         let fill_h = |low_row: &[u32], out_h: &mut [u32]| {
@@ -214,8 +231,6 @@ fn composite_opaque_rows_into(
                 out_h[x] = (r << 16) | (g << 8) | bl;
             }
         };
-        let mut h0 = vec![0u32; fw];
-        let mut h1 = vec![0u32; fw];
         let mut h0_i = usize::MAX;
         let mut h1_i = usize::MAX;
         let out_len = fw * rows;
@@ -279,6 +294,10 @@ fn composite_opaque_rows_into(
                 out[drow + x] = 0xFF00_0000 | (r << 16) | (g << 8) | bl;
             }
         }
+        }
+        COMPOSE_COLS.with(|c| *c.borrow_mut() = cols);
+        COMPOSE_H0.with(|c| *c.borrow_mut() = h0);
+        COMPOSE_H1.with(|c| *c.borrow_mut() = h1);
     });
 }
 

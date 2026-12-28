@@ -52,6 +52,45 @@ unsafe fn add_item(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, label: &str) 
     }
 }
 
+/// 弹菜单前确保拥有者窗口是前台：Win32 规定 TrackPopupMenu 的宿主若不是前台，
+/// 点击菜单外时菜单不会自动消失。托盘窗口平时是 0x0 隐藏的全透明分层窗口，
+/// 这里临时以 1x1 可见状态激活，菜单结束后再恢复隐藏。
+pub(crate) unsafe fn activate_menu_host(hwnd: HWND) {
+    unsafe {
+        if TRAY_HWND.load(Ordering::Relaxed) == hwnd.0 as isize {
+            let _ = SetWindowPos(hwnd, None, 0, 0, 1, 1, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER);
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
+        let mut ok = SetForegroundWindow(hwnd).as_bool();
+        if !ok {
+            // Windows 前台锁会拦住后台进程抢前台：临时附加到当前前台线程再激活
+            use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+            let fg = GetForegroundWindow();
+            let fg_tid = GetWindowThreadProcessId(fg, None);
+            let cur_tid = GetCurrentThreadId();
+            if fg_tid != 0 && fg_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, fg_tid, true);
+                let _ = BringWindowToTop(hwnd);
+                ok = SetForegroundWindow(hwnd).as_bool();
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+        let _ = ok;
+        // 让前台切换先被处理，再进入 TrackPopupMenu 的模态循环
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 菜单结束后恢复托盘隐藏窗口的 0x0 隐藏态
+pub(crate) unsafe fn restore_menu_host(hwnd: HWND) {
+    unsafe {
+        if TRAY_HWND.load(Ordering::Relaxed) == hwnd.0 as isize {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER);
+        }
+    }
+}
+
 pub(crate) unsafe fn show_create_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -61,7 +100,7 @@ pub(crate) unsafe fn show_create_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, CMD_CANCEL_CREATE, w!("取消"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
+        activate_menu_host(hwnd);
         app::app().borrow_mut().menu_open = true;
         let cmd = TrackPopupMenu(
             menu,
@@ -75,6 +114,7 @@ pub(crate) unsafe fn show_create_menu(hwnd: HWND) {
         .0 as usize;
         app::app().borrow_mut().menu_open = false;
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        restore_menu_host(hwnd);
         let _ = DestroyMenu(menu);
         if cmd == CMD_CREATE_HERE {
             finish_pending_fence();
@@ -242,7 +282,7 @@ pub(crate) unsafe fn show_menu(hwnd: HWND, fence_id: u32) {
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
+        activate_menu_host(hwnd);
         app::app().borrow_mut().menu_open = true;
         let cmd = TrackPopupMenu(
             menu,
@@ -256,6 +296,7 @@ pub(crate) unsafe fn show_menu(hwnd: HWND, fence_id: u32) {
         .0 as usize;
         app::app().borrow_mut().menu_open = false;
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        restore_menu_host(hwnd);
         let _ = DestroyMenu(menu);
 
         if cmd != 0 {

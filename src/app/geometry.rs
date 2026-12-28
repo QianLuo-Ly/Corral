@@ -512,24 +512,35 @@ impl App {
                 let cols = self.cols_for(f).max(1);
                 let gx = self.grid_left(f);
                 let top = f.y + f.content_top_offset() + CELL_PAD_TOP;
-                let (cw, chh) = self.cell_for(f);
-                let cw = cw.max(1);
-                let chh = chh.max(1);
-                let (_, total_rows, vis_rows, _max_scroll) = scroll_metrics(f, cw, chh);
-                let scroll = clamp_scroll_row(f.scroll_row, total_rows, vis_rows);
-                let dw = self.cell_w.max(1);
-                let vw = self.icon_visual_w();
-                let n = f.icons.len() as i32;
-                for k in 0..n {
-                    let row = k / cols;
-                    if row < scroll || row >= scroll + vis_rows {
-                        continue;
-                    }
-                    let cx = gx + (k % cols) * cw;
-                    let cy = top + (row - scroll) * chh;
-                    let (ix0, ix1) = super::appearance::icon_item_x_range(cx, dw, vw);
-                    if pt.0 >= ix0 && pt.0 < ix1 && pt.1 >= cy && pt.1 < cy + chh {
-                        return None;
+                if pt.1 >= top {
+                    // 规则网格直接按坐标反推行 / 列，O(1) 判定（钩子每次鼠标移动都会调用 hit_test）。
+                    // 列取商左右各看一格：Explorer 项框以图标中心居中，可能比格宽略宽 / 略窄导致跨界。
+                    let (cw, chh) = self.cell_for(f);
+                    let cw = cw.max(1);
+                    let chh = chh.max(1);
+                    let (_, total_rows, vis_rows, _max_scroll) = scroll_metrics(f, cw, chh);
+                    let scroll = clamp_scroll_row(f.scroll_row, total_rows, vis_rows);
+                    let rel_row = (pt.1 - top) / chh;
+                    if rel_row < vis_rows {
+                        let row = scroll + rel_row;
+                        let q = (pt.0 - gx).div_euclid(cw);
+                        let n = f.icons.len() as i32;
+                        let dw = self.cell_w.max(1);
+                        let vw = self.icon_visual_w();
+                        let cy = top + rel_row * chh;
+                        for col in [q - 1, q, q + 1] {
+                            if col < 0 || col >= cols {
+                                continue;
+                            }
+                            if row * cols + col >= n {
+                                continue;
+                            }
+                            let cx = gx + col * cw;
+                            let (ix0, ix1) = super::appearance::icon_item_x_range(cx, dw, vw);
+                            if pt.0 >= ix0 && pt.0 < ix1 && pt.1 >= cy && pt.1 < cy + chh {
+                                return None;
+                            }
+                        }
                     }
                 }
             }

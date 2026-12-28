@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 #[macro_use]
 mod log;
 mod app;
@@ -6,6 +8,7 @@ mod desktop;
 mod dock;
 mod monitors;
 mod paint;
+mod paths;
 mod platform;
 mod text;
 mod wallpaper;
@@ -150,12 +153,12 @@ fn debug_post(msg: u32, wparam: usize, lparam: isize) -> Result<()> {
 
 fn print_help() {
     println!(
-        "Corral (围栏) {} — Rust 桌面栅栏\n\
+        "Corral {} — 桌面图标分组工具\n\
          \n\
          用法: corral [选项]\n\
          \n\
          选项:\n\
-           --config <path>   指定配置文件（默认 %APPDATA%\\Corral\\config.json）\n\
+           --config <path>   指定配置文件（默认 <程序目录>\\data\\config.json，不可写时回退 %APPDATA%\\Corral\\config.json）\n\
            --settings        打开设置窗口（已有实例运行时直接唤起它的设置页）\n\
            --shot <path>     不启动窗口，把当前配置渲染成 PNG 预览图\n\
            --restore         按配置里的快照还原桌面图标位置后退出\n\
@@ -164,11 +167,54 @@ fn print_help() {
            --arrange         按桌面当前排序方式自动重新排列图标后排满左侧（不启动围栏）\n\
            --log             显示运行日志目录与当天日志文件后退出\n\
            -h, --help        显示帮助",
-        env!("CARGO_PKG_VERSION")
+        env!("CORRAL_VERSION")
     );
 }
 
+/// 主程序按 GUI 子系统编译（从资源管理器 / 桌面右键菜单启动时不弹黑框控制台）。
+/// 从终端（cmd / PowerShell / Git Bash）带参数调用时，把标准输出接回父控制台，
+/// 保证 `--help` / `--dump-icons` / `--quit` 这类命令行输出仍然可见。
+fn attach_parent_console() {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, CreateFileW, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
+    use windows::core::w;
+    unsafe {
+        // 父进程已重定向 stdout/stderr（管道、文件）时，继承的句柄本来就有效，不要动它
+        let out_ok = GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid());
+        let err_ok = GetStdHandle(STD_ERROR_HANDLE).is_ok_and(|h| !h.is_invalid());
+        if out_ok && err_ok {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
+            return;
+        }
+        if let Ok(h) = CreateFileW(
+            w!("CONOUT$"),
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            if !out_ok {
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, h);
+            }
+            if !err_ok {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, h);
+            }
+        }
+    }
+}
+
 fn main() {
+    attach_parent_console();
     log::init();
     if let Err(e) = run_main() {
         log_error!("启动/运行失败: {e:#}");
@@ -191,7 +237,7 @@ fn run_main() -> Result<()> {
     let cfg_path = args.config.clone().unwrap_or_else(Config::default_path);
     log_info!(
         "Corral {} 启动 参数={:?} 配置={}",
-        env!("CARGO_PKG_VERSION"),
+        env!("CORRAL_VERSION"),
         std::env::args().skip(1).collect::<Vec<_>>(),
         cfg_path.display()
     );
@@ -267,19 +313,14 @@ fn run_main() -> Result<()> {
         );
     }
 
-    // --settings：已有实例在跑就唤起它的设置窗口，没有则冷启动并在就绪后打开设置
-    if args.settings && args.shot.is_none() && !args.restore && another_instance_running() {
+    // 已有实例在跑：无论是 --settings 还是直接双击快捷方式 / 程序图标，都唤起它的设置窗口后退出。
+    // 开机自启在没有实例时冷启动（不弹面板）；有实例说明用户主动点了界面入口，弹出设置即可。
+    if args.shot.is_none() && !args.restore && another_instance_running() {
         if platform::request_open_settings() {
             println!("已请求正在运行的 Corral 打开设置窗口");
         } else {
-            log_error!("未能唤起设置窗口：请从托盘菜单打开");
+            log_warn!("已经有另一个 Corral 在运行，但未能唤起它的设置窗口；请从托盘菜单打开");
         }
-        return Ok(());
-    }
-
-    // 单实例：同时间只允许一个 Corral 接管桌面
-    if args.shot.is_none() && !args.restore && another_instance_running() {
-        log_warn!("已经有另一个 Corral 在运行（可能已接管桌面）。如需重启，请先在围栏右键菜单里退出。");
         return Ok(());
     }
     if args.settings {
@@ -385,8 +426,10 @@ fn run_main() -> Result<()> {
     };
     let env = platform::capture_screen_env();
     let mut app = app::App::new(cfg, cfg_path, desk, wallpaper, env);
-    // 平台层注入动画定时器回调，App 不直接依赖 platform
+    // 平台层注入动画定时器与异步桌面 I/O 回调，App 不直接依赖 platform
     app.on_need_anim_timer = Some(platform::request_anim_timer);
+    app.on_apply_moves = Some(platform::apply_moves_async);
+    app.on_clear_pin_group = Some(platform::clear_pin_group_settled);
     app::init(app);
     {
         // 首次接管：分配归属、备份原始布局、把图标排进围栏

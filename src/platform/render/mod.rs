@@ -455,6 +455,28 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
             let a = app::app().borrow();
             let built = match a.wallpaper.as_ref() {
                 Some(wp) => {
+                    let fw = frame.w;
+                    // 位置 / 尺寸 / 壁纸变化（首次发布、拖动围栏每次移动）：body 缓存键含坐标，
+                    // 每帧都变根本命中不了，走它只会每帧白分配一块主体缓冲再拷贝。直接把整帧
+                    // 合成进上一帧复用下来的缓冲。
+                    let geom_same = prev.as_ref().is_some_and(|p| {
+                        p.rc.left == sx
+                            && p.rc.top == sy
+                            && p.rc.right - p.rc.left == w
+                            && p.rc.bottom - p.rc.top == h
+                            && p.wall_gen == wall_gen
+                            && !epoch_changed
+                    });
+                    if !geom_same {
+                        let mut v = prev
+                            .as_mut()
+                            .and_then(|p| p.composed.take())
+                            .and_then(|arc| Arc::try_unwrap(arc).ok())
+                            .filter(|v| v.len() == fw * frame.h)
+                            .unwrap_or_else(|| vec![0u32; fw * frame.h]);
+                        paint::composite_opaque_style_into(&frame, wp, sx, sy, bg_style, &mut v);
+                        v
+                    } else {
                     // 主体行只由几何 / 配色 / 透明度 / 壁纸决定；卷帘动画 / 悬停控件 / 改名只让
                     // 标题带那几十行变化，主体合成结果按围栏缓存后直接复用，仅重算标题带
                     let body_key = BodyKey {
@@ -553,6 +575,7 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
                         paint::composite_opaque_style_into(&frame, wp, sx, sy, bg_style, &mut v);
                         v
                     }
+                    }
                 }
                 None => {
                     let mut v = prev
@@ -612,15 +635,21 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
             // 面板帧只覆盖顶部 vis_h 行：展开态直接就是整块 w×h，折叠 / 卷帘中途下面露出的
             // 行用同一帧的壁纸底图补满（底图本来就要写，不必再逐像素重建一遍）
             let n = w as usize * h as usize;
-            let mut full = vec![0u32; n];
-            if vis_h < h
-                && let Some(b) = bg.as_ref() {
-                    full.copy_from_slice(b);
-                }
-            full[..composed.len()].copy_from_slice(&composed);
-            // 自绘分支不经过绘制钩子：把之前发布给钩子的面板槽位撤掉，恢复时再重新发布
             crate::dock::remove_panel(id);
             let mut a = app::app().borrow_mut();
+            // 复用上一帧的自绘画布容量，速隐刷新不每帧分配整块 w×h
+            let mut full = match a.frames.remove(&id) {
+                Some(fr) if fr.w == frame.w && fr.h == h as usize && fr.data.len() == n => fr.data,
+                _ => vec![0u32; n],
+            };
+            if vis_h < h {
+                if let Some(b) = bg.as_ref() {
+                    full.copy_from_slice(b);
+                } else {
+                    full.fill(0xFF20_2028);
+                }
+            }
+            full[..composed.len()].copy_from_slice(&composed);
             a.frames.insert(id, paint::Frame { w: frame.w, h: h as usize, data: full });
             false
         } else {
@@ -802,25 +831,47 @@ pub(crate) unsafe fn finish_fence_drag(id: u32) {
     }
     app::app().borrow().save();
     unsafe {
-        // 换行补间必须停在提交真实位置之前，否则定时器下一拍还会用旧 pins 盖掉刚摆好的图标
-        app::app().borrow_mut().stop_reflows();
+        // 换行补间必须停在提交真实位置之前：只清状态、保留钉子绘制，等真实位置落进 explorer
+        // 再撤钉（clear_pin_group_settled），否则后台写位置期间 explorer 会按旧坐标画图标闪回
+        let reflow_ids: Vec<u32> = {
+            let mut a = app::app().borrow_mut();
+            let ids: Vec<u32> = a.reflows.keys().copied().collect();
+            a.reflows.clear();
+            // 松手时提交拖动期间「让位」后的自由图标真实位置，按列优先排整齐
+            a.reflow_free_on_sync = true;
+            // 拖放滑动补间（若还在跑）一并收尾，钉子延后撤
+            a.slides_hold = None;
+            if !a.slides.is_empty() {
+                let slides = std::mem::take(&mut a.slides);
+                let moves: Vec<(i32, i32, i32)> =
+                    slides.iter().map(|s| (s.idx, s.to.0, s.to.1)).collect();
+                a.submit_moves(&moves);
+                a.clear_pin_group(crate::dock::PIN_GROUP_SLIDE);
+            }
+            ids
+        };
         kill_reflow_timer();
         sync_and_redraw(false, None);
-        // 提交已完成：真实图标坐标立刻就是目标位置（ListView 的 item 矩形同步更新，画面一次
-        // 跳到目标，没有跨帧补间）。钉子只用于拖动期间；此时立刻撤掉，交给钩子的定格浮窗
-        // 覆盖 Explorer 提交补间期的擦空帧，避免带着 pins 的后续重绘把图标漏掉。
-        // 注意：面板几何在拖动最后一帧已经发布过，这里不要再 refresh 整个围栏——
-        // 否则松手瞬间会额外触发整块面板重绘，和 Explorer 的图标补间重绘叠在一起
-        // 造成一帧空白闪烁。若此时已经有新一轮拖动在进行（例如上一轮松手事件丢失后
-        // 被新按下收尾），不要撤掉新拖动的钉子。
+        // 提交已完成（或已交给后台）：真实图标坐标就是目标位置。钉子等后台写入落地再撤，
+        // 交给钩子的定格浮窗覆盖 Explorer 提交补间期的擦空帧；若此时已经有新一轮拖动在进行
+        // （例如上一轮松手事件丢失后被新按下收尾），不要撤掉新拖动的钉子。
         if app::app().try_borrow().map(|a| a.drag.is_none()).unwrap_or(true) {
-            crate::dock::set_pins(&[]);
+            // 只撤围栏拖动分组的 pins；自由图标避让分组留给补间收尾，滑到目标格再提交真实位置
+            clear_pin_group_settled(crate::dock::PIN_GROUP_FENCE_MOVE);
+        }
+        for id in reflow_ids {
+            clear_pin_group_settled(id);
         }
         crate::dock::flush();
     }
 }
 
 pub(crate) unsafe fn sync_and_redraw(initial: bool, drop: Option<app::IconDrop>) {
+    // 正常运行：读取 explorer 图标与写回位置都交给后台 I/O 线程，主线程（钩子线程）绝不等 explorer
+    if crate::platform::desk_io_request_sync(initial, drop.clone()) {
+        return;
+    }
+    // 后台线程未启用（启动早期 / 测试 / 发送失败兜底）：退回同步实现
     let dirty = {
         let mut a = app::app().borrow_mut();
         a.sync_icons(initial, drop).0

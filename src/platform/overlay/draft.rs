@@ -29,14 +29,20 @@ pub(crate) fn build_draft_snap() -> DraftSnap {
         snap.ys.push(f.y);
         snap.ys.push(f.y + f.display_h());
     }
+    // 先建归属集合，避免按每个图标扫一遍所有围栏（O(N*M) → O(N+M)）
+    let owned_names: std::collections::HashSet<&str> = a
+        .cfg
+        .fences
+        .iter()
+        .flat_map(|f| f.icons.iter().map(String::as_str))
+        .collect();
     for (name, sx, sy) in &a.icon_screen {
         let (x0, x1) = crate::app::appearance::icon_item_x_range(*sx, cw, vis_w);
         snap.xs.push(x0);
         snap.xs.push(x1);
         snap.ys.push(*sy);
         snap.ys.push(*sy + ch);
-        let owned = a.cfg.fences.iter().any(|f| f.icons.iter().any(|n| n == name));
-        if !owned {
+        if !owned_names.contains(name.as_str()) {
             // 图标中心：项坐标 + 图标盒半宽（100% DPI +24），不是桌面格步进的一半（+38，右偏 14px）
             snap.free_centers.push((*sx + icon_cx, *sy + ch / 2));
         }
@@ -297,6 +303,25 @@ pub(crate) unsafe fn hide_selection_overlay() {
         hide_banner();
         if let Ok(mut last) = SELECT_LAST.lock() {
             *last = None;
+        }
+        // 队列里可能还有未消费的预览消息：清掉待渲染状态，防止选区框在关闭后闪回
+        if let Ok(mut pending) = SELECTION_PENDING.lock() {
+            *pending = None;
+        }
+    }
+}
+
+/// 主线程消费钩子投递的选区预览：只有仍在拖框时才渲染，避免晚到的消息让选区框闪回
+pub(crate) unsafe fn flush_selection_preview() {
+    unsafe {
+        let pending = SELECTION_PENDING.lock().ok().and_then(|mut g| g.take());
+        if !PENDING_DESKTOP.load(Ordering::Relaxed)
+            || !RIGHT_DRAG.lock().map(|r| r.down).unwrap_or(false)
+        {
+            return;
+        }
+        if let Some((rect, count)) = pending {
+            update_selection_overlay(rect, count);
         }
     }
 }

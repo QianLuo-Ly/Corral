@@ -152,8 +152,16 @@ pub fn category_of(info: &IconInfo) -> u8 {
     }
 }
 
-fn name_cmp(a: &str, b: &str) -> Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
+pub(crate) fn name_cmp(a: &str, b: &str) -> Ordering {
+    // 与 Explorer「按名称」一致：StrCmpLogicalW 做数字自然序（2 < 10）与系统区域设置排序（中文按拼音）。
+    // 简单大小写字典序会把 "AI 空间" 排到中文后面、把 "2" 排在 "10" 后面，体感上就是"没排序"。
+    use windows::Win32::UI::Shell::StrCmpLogicalW;
+    let wa: Vec<u16> = a.encode_utf16().chain(std::iter::once(0)).collect();
+    let wb: Vec<u16> = b.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        (StrCmpLogicalW(windows::core::PCWSTR(wa.as_ptr()), windows::core::PCWSTR(wb.as_ptr())) as i32)
+            .cmp(&0)
+    }
 }
 
 /// 单项比较；`found=false` 的兜底项（系统图标）在需要元数据的排序里一律排最后并按名称比较
@@ -297,6 +305,13 @@ mod tests {
     }
 
     #[test]
+    fn name_cmp_matches_explorer_logical_order() {
+        assert_eq!(name_cmp("2", "10"), Ordering::Less, "数字按数值自然序");
+        assert_eq!(name_cmp("AI 空间", "此电脑"), Ordering::Less, "ASCII 排在中文前");
+        assert_eq!(name_cmp("此电脑", "回收站"), Ordering::Less, "中文按拼音序");
+    }
+
+    #[test]
     fn name_sort_ignores_case_and_is_stable() {
         let mut icons: Vec<String> = ["beta", "Alpha", "gamma", "alpha"].iter().map(|s| s.to_string()).collect();
         let changed = sort_icon_names(&mut icons, SortMode::Name, &HashMap::new(), IconInfo::from_name);
@@ -326,7 +341,8 @@ mod tests {
         sort_icon_names(&mut icons, SortMode::Size, &HashMap::new(), |n| {
             if n.ends_with(".bin") { info(true, false, 5, "bin") } else { IconInfo::from_name(n) }
         });
-        assert_eq!(icons, vec!["a.bin", "b.bin", "回收站", "此电脑"]);
+        // 两个兜底项之间按系统名称序（拼音）比较：此(ci) < 回收(hui)，且永远排在最后
+        assert_eq!(icons, vec!["a.bin", "b.bin", "此电脑", "回收站"]);
     }
 
     #[test]

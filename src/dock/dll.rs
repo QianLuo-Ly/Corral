@@ -14,8 +14,8 @@ pub(super) fn dll_source() -> Result<std::path::PathBuf> {
 
 /// explorer 对已经加载过的 DLL 路径会直接复用旧模块（`LoadLibraryW` 不会重新读文件），
 /// 所以升级程序后如果还按固定文件名 `corral_dock.dll` 注入，新代码永远进不了正在运行的
-/// explorer，直到用户重启 explorer 才生效。这里把源 DLL 按内容哈希复制到
-/// `%LOCALAPPDATA%\Corral\dock\corral_dock_<hash>.dll` 再注入：每次构建文件名不同，
+/// explorer，直到用户重启 explorer 才生效。这里把源 DLL 按内容哈希复制到数据目录下的
+/// `dock\corral_dock_<hash>.dll`（默认 `<程序目录>\data\dock`）再注入：每次构建文件名不同，
 /// explorer 必然加载新模块；旧模块的共享内存心跳过期后自动变成惰性（不再裁剪/绘制）。
 pub(super) fn dll_path() -> Result<std::path::PathBuf> {
     static CACHED: std::sync::OnceLock<std::result::Result<std::path::PathBuf, String>> =
@@ -36,10 +36,7 @@ pub(super) fn materialize_dll() -> Result<std::path::PathBuf> {
         h = h.wrapping_mul(0x100_0000_01b3);
     }
     let tag = format!("{:012x}", h & 0xffff_ffff_ffff);
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("CorralLocal"));
-    let dir = base.join("Corral").join("dock");
+    let dir = crate::paths::dock_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("创建 {}", dir.display()))?;
     let dst = dir.join(format!("corral_dock_{tag}.dll"));
     let same = std::fs::read(&dst).map(|b| b == bytes).unwrap_or(false);
@@ -115,6 +112,7 @@ pub fn reset_after_explorer_restart() {
             d.active = false;
             d.hidden.clear();
             d.pins.clear();
+            d.pin_groups.clear();
             d.keep.clear();
             d.prev_pins.clear();
             d.pending_dirty.clear();
@@ -227,7 +225,12 @@ pub fn init() {
                 pins: Vec::new(),
                 keep: Vec::new(),
                 hide_arrows,
+                pin_groups: HashMap::new(),
                 prev_pins: Vec::new(),
+                merged_scratch: Vec::new(),
+                group_keys_scratch: Vec::new(),
+                changed_old_scratch: Vec::new(),
+                changed_new_scratch: Vec::new(),
                 pending_dirty: Vec::new(),
                 pending_full: false,
                 need_post: false,

@@ -35,14 +35,14 @@ pub(super) const RULE_EDIT_Y: i32 = 202;
 pub(super) const RULE_EDIT_W: i32 = 496;
 pub(super) const RULE_EDIT_H: i32 = 34;
 pub(super) const URL_EDIT_X: i32 = 284;
-pub(super) const URL_EDIT_Y: i32 = 234;
-pub(super) const URL_EDIT_W: i32 = 496;
-pub(super) const URL_EDIT_H: i32 = 30;
+pub(super) const URL_EDIT_Y: i32 = 546;
+pub(super) const URL_EDIT_W: i32 = 640;
+pub(super) const URL_EDIT_H: i32 = 26;
 /// 更新页：GitHub 访问令牌（私有仓库用，密码框）输入框
 pub(super) const TOKEN_EDIT_X: i32 = 284;
-pub(super) const TOKEN_EDIT_Y: i32 = 298;
-pub(super) const TOKEN_EDIT_W: i32 = 496;
-pub(super) const TOKEN_EDIT_H: i32 = 30;
+pub(super) const TOKEN_EDIT_Y: i32 = 596;
+pub(super) const TOKEN_EDIT_W: i32 = 640;
+pub(super) const TOKEN_EDIT_H: i32 = 26;
 /// 页面页「当前页名称」编辑框（逻辑坐标，paint 与命中布局共用）
 pub(super) const PAGE_EDIT_X: i32 = 380;
 pub(super) const PAGE_EDIT_Y: i32 = 540;
@@ -137,8 +137,8 @@ impl Page {
             Page::Layout => "保存当前全部围栏为一套布局，一键切换；应用前自动备份，可导出 / 导入 JSON。",
             Page::Behavior => "界面主题、吸附、开机自启动、退出行为与配置文件；修改立即生效并写入配置文件。",
             Page::Portals => "Folder Portal 把磁盘文件夹直接显示在围栏里：绑定后内容随文件夹实时刷新。",
-            Page::Update => "读取 GitHub 仓库的最新 Release，检查新版本并下载安装包。",
-            Page::About => "Rust 编写的 Windows 桌面围栏工具：卷折 · 规则归类 · 多桌面页 · 文件夹门户。",
+            Page::Update => "检查并安装新版本，更新不会改动围栏布局与配置。",
+            Page::About => "Corral：Rust 编写的 Windows 桌面图标分组工具，卷折 · 规则归类 · 多桌面页 · 文件夹门户。",
         }
     }
 }
@@ -161,6 +161,8 @@ pub(super) enum ToggleId {
 pub(super) enum ButtonId {
     AddRule,
     CheckUpdate,
+    /// 更新页：展开 / 收起自定义更新源与访问令牌（普通用户无需看到）
+    ToggleUpdateAdvanced,
     OpenDownload,
     /// 更新页：一键更新（下载后自动静默安装并重新启动 Corral）
     UpdateNow,
@@ -276,6 +278,8 @@ pub(super) struct SettingsState {
     pub page_edit_for: Option<u32>,
     pub edit_font: isize,
     pub update: UpdateStatus,
+    /// 更新页「高级设置」是否展开（默认收起：不向普通用户展示更新源地址与令牌）
+    pub update_advanced: bool,
     pub scale: f64,
     pub theme: paint::Theme,
     /// 复用的离屏双缓冲（避免每次 WM_PAINT 重建兼容 DC / 位图）
@@ -327,11 +331,46 @@ pub(crate) fn request_open_settings() -> bool {
     }
 }
 
+/// 应用图标（exe 资源 ID 1，见 build.rs 的 assets/corral.ico）：大图标给任务栏，小图标给标题栏
+unsafe fn app_icons() -> (
+    windows::Win32::UI::WindowsAndMessaging::HICON,
+    windows::Win32::UI::WindowsAndMessaging::HICON,
+) {
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW,
+        LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    };
+    use windows::core::PCWSTR;
+    unsafe {
+        let hinst = GetModuleHandleW(None).ok().map(|hm| HINSTANCE(hm.0));
+        // MAKEINTRESOURCE(1) 是 Win32 约定（地址值 1 = 资源 ID 1），不能换成 ptr::dangling（u16 对齐值为 2）
+        #[allow(clippy::manual_dangling_ptr)]
+        let res = PCWSTR(1 as *const u16);
+        let load = |cx: i32, cy: i32| -> HICON {
+            LoadImageW(hinst, res, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR)
+                .map(|h| HICON(h.0))
+                .or_else(|_| LoadIconW(hinst, res))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                .unwrap_or_default()
+        };
+        let big = load(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+        let small = load(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        (big, small)
+    }
+}
+
 pub(crate) unsafe fn open_settings() {
     unsafe {
         let cur = SETTINGS_HWND.load(Ordering::Relaxed);
         if cur != 0 && IsWindow(Some(hwnd_from(cur))).as_bool() {
             let h = hwnd_from(cur);
+            // 关闭只是隐藏窗口；再次打开时始终回到欢迎页
+            let st = state_of(h);
+            if !st.is_null() && (*st).page != Page::Welcome {
+                switch_page(h, &mut *st, Page::Welcome);
+            }
             let _ = ShowWindow(h, SW_SHOW);
             let _ = SetForegroundWindow(h);
             return;
@@ -339,11 +378,14 @@ pub(crate) unsafe fn open_settings() {
         let Ok(hm) = GetModuleHandleW(None) else { return };
         let hinst = HINSTANCE(hm.0);
         if !CLASS_REGISTERED.load(Ordering::Relaxed) {
+            let (hicon, hicon_sm) = app_icons();
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(settings_proc),
                 hInstance: hinst,
+                hIcon: hicon,
+                hIconSm: hicon_sm,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: settings_class(),
                 ..Default::default()
@@ -526,6 +568,7 @@ unsafe fn layout_edits(_hwnd: HWND, st: &SettingsState) {
     unsafe {
         let show_rule = st.page == Page::Rules && has_fences();
         let show_update = st.page == Page::Update;
+        let show_update_fields = show_update && st.update_advanced;
         let show_page = st.page == Page::Pages;
         if st.page_edit != 0 {
             let e = hwnd_from(st.page_edit);
@@ -543,13 +586,13 @@ unsafe fn layout_edits(_hwnd: HWND, st: &SettingsState) {
             let e = hwnd_from(st.url_edit);
             let r = st.srect(URL_EDIT_X, URL_EDIT_Y, URL_EDIT_W, URL_EDIT_H);
             let _ = MoveWindow(e, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
-            let _ = ShowWindow(e, if show_update { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindow(e, if show_update_fields { SW_SHOW } else { SW_HIDE });
         }
         if st.token_edit != 0 {
             let e = hwnd_from(st.token_edit);
             let r = st.srect(TOKEN_EDIT_X, TOKEN_EDIT_Y, TOKEN_EDIT_W, TOKEN_EDIT_H);
             let _ = MoveWindow(e, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
-            let _ = ShowWindow(e, if show_update { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindow(e, if show_update_fields { SW_SHOW } else { SW_HIDE });
         }
     }
 }
@@ -757,7 +800,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_CREATE => {
                 let scale = dpi_scale(2.5);
                 let mut st = Box::new(SettingsState {
-                    page: Page::Personalize,
+                    page: Page::Welcome,
                     hover: None,
                     personal_target: None,
                     rule_fence: None,
@@ -775,6 +818,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     page_edit_for: None,
                     edit_font: 0,
                     update: UpdateStatus::Idle,
+                    update_advanced: false,
                     scale,
                     theme: paint::resolve_theme(),
                     mem_dc: 0,
@@ -990,7 +1034,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             asset: res.asset,
                         }
                     } else {
-                        UpdateStatus::UpToDate(format!("当前已是最新版本（v{}）", res.version))
+                        UpdateStatus::UpToDate("当前已是最新版本".to_string())
                     };
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }

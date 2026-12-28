@@ -513,11 +513,18 @@ pub(super) fn press_button(hwnd: HWND, st: &mut SettingsState, b: ButtonId) {
                 .map(|a| (a.cfg.settings.update_url.clone(), a.cfg.settings.github_token.clone()))
                 .unwrap_or_default();
             if url.trim().is_empty() {
-                st.update = UpdateStatus::Failed("请先填写 GitHub 仓库地址（如 https://github.com/owner/repo）或更新清单地址。".to_string());
+                st.update = UpdateStatus::Failed("更新源地址为空，请在「高级设置」中重新填写。".to_string());
                 return;
             }
             st.update = UpdateStatus::Checking;
             update::spawn_check(hwnd, url, token);
+        }
+        ButtonId::ToggleUpdateAdvanced => {
+            unsafe { persist_update_fields(st) };
+            st.update_advanced = !st.update_advanced;
+            unsafe {
+                layout_edits(hwnd, st);
+            }
         }
         ButtonId::UpdateNow | ButtonId::DownloadUpdate => {
             let auto = b == ButtonId::UpdateNow;

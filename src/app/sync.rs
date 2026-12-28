@@ -72,6 +72,46 @@ fn prune_missing_icons(
 }
 
 impl App {
+    /// 判断这次同步是否撞上 Explorer 原生「排序方式」：
+    /// 排序会把全部图标（含归属图标）一起重排，过半归属图标同时偏离期望位置且不在移动宽限期内。
+    /// 仅在轮询 / 右键排序后的快速检测窗口启用，拖动围栏松手 / 拖放落位等主动同步不会误判。
+    fn external_sort_detected(&self, actual: &[(i32, String, i32, i32)]) -> bool {
+        if !self.detect_external_sort || self.drag.is_some() || self.sliding() {
+            return false;
+        }
+        let owned: HashSet<&str> = self
+            .cfg
+            .fences
+            .iter()
+            .flat_map(|f| f.icons.iter().map(String::as_str))
+            .collect();
+        let mut total = 0usize;
+        let mut displaced = 0usize;
+        for (_, name, x, y) in actual {
+            if !owned.contains(name.as_str()) {
+                continue;
+            }
+            let Some(&(ex, ey)) = self.expected.get(name.as_str()) else {
+                continue;
+            };
+            total += 1;
+            if (x - ex).abs() <= 2 && (y - ey).abs() <= 2 {
+                continue;
+            }
+            let grace = self
+                .move_pending
+                .get(name)
+                .map(|&((tx, ty), t)| {
+                    (tx, ty) == (ex, ey) && t.elapsed().as_millis() < MOVE_GRACE_MS as u128
+                })
+                .unwrap_or(false);
+            if !grace {
+                displaced += 1;
+            }
+        }
+        displaced >= 2 && displaced * 2 >= total
+    }
+
     /// 把真实桌面图标与围栏布局对齐。返回 (需要重绘/改尺寸的围栏 id, 配置是否变化)
     /// drop 只在用户把桌面图标拖放结束时传入：(按下时锁定的图标名, 松手屏幕坐标)。
     /// 1500ms 轮询传 None，只允许重排，不允许修改归属。
@@ -85,7 +125,27 @@ impl App {
         initial: bool,
         drop: Option<IconDrop>,
     ) -> (Vec<u32>, bool) {
+        // 同步路径只用于启动 / 退出 / 重连桌面（此时未装钩子或本来就在收尾）：
+        // 正常运行时的同步全部走后台 I/O 线程（读回结果后调用 apply_sync_icons）
+        let Some(d) = self.desk.as_ref() else { return (Vec::new(), false) };
+        let saved = self.cfg.desktop_folder_flags.unwrap_or(0);
+        let flags = d.ensure_free_positioning(saved);
+        let icons = d.read_icons();
+        self.apply_sync_icons(initial, drop, icons, Some(flags))
+    }
+
+    /// 同步应用阶段：桌面图标快照与视图标志结果由调用方提供（运行时来自后台 I/O 线程，
+    /// 启动 / 退出走 `sync_icons`）。这里只做内存计算与移动提交，绝不跨进程读 explorer。
+    pub fn apply_sync_icons(
+        &mut self,
+        initial: bool,
+        drop: Option<IconDrop>,
+        icons: Option<Vec<crate::desktop::IconInfo>>,
+        flags: Option<(u32, bool)>,
+    ) -> (Vec<u32>, bool) {
         let mut changed = initial;
+        // 留一份上一拍的图标位置：归属状态变化时旧格也要一起标脏，避免残影
+        self.last_icon_screen = self.icon_screen.clone();
         // 拖放后的图标滑动补间还在跑（极快的连续拖放 / 其他同步触发）：先落定上一段动画，
         // 再按最新桌面状态继续同步，不能直接跳过这次同步（会丢掉新的归属变更）
         if !initial && self.sliding() {
@@ -94,35 +154,31 @@ impl App {
         // 提交真实图标位置时绝不能残留换行补间，否则下一帧 pins 会把图标又拉回插值位置
         self.stop_reflows();
         // 用户在桌面上重新打开了「自动排列图标 / 对齐网格」也要及时关掉，否则图标摆不动；
-        // 原始标志持久化到配置里，崩溃/强杀后下次启动仍能还原
-        if let Some(d) = self.desk.as_ref() {
-            let saved = self.cfg.desktop_folder_flags.unwrap_or(0);
-            let (orig, _ok) = d.ensure_free_positioning(saved);
-            if orig != saved {
-                self.cfg.desktop_folder_flags = (orig != 0).then_some(orig);
-                changed = true;
-            }
+        // 原始标志持久化到配置里，崩溃/强杀后下次启动仍能还原（读取/设置由 I/O 线程完成）
+        let saved = self.cfg.desktop_folder_flags.unwrap_or(0);
+        if let Some((orig, _ok)) = flags
+            && orig != saved
+        {
+            self.cfg.desktop_folder_flags = (orig != 0).then_some(orig);
+            changed = true;
         }
-        let lv_o;
-
-        let actual: Vec<(i32, String, i32, i32)> = match self.desk.as_ref() {
-            Some(d) => {
-                lv_o = d.lv_origin;
-                // 跨进程读取超时/失败：跳过本轮同步（不能当成桌面没图标去清归属）；
-                // 若刚才修正了桌面标志持久化仍需落盘，避免这次变化丢掉
-                let Some(icons) = d.read_icons() else {
-                    if changed {
-                        self.save();
-                    }
-                    return (Vec::new(), changed);
-                };
-                icons
-                    .into_iter()
-                    .map(|i| (i.index, i.name, i.x + lv_o.0, i.y + lv_o.1))
-                    .collect()
-            }
-            None => return (Vec::new(), false),
+        let Some(lv_o) = self.desk.as_ref().map(|d| d.lv_origin) else {
+            return (Vec::new(), false);
         };
+        // 跨进程读取超时/失败：跳过本轮同步（不能当成桌面没图标去清归属）；
+        // 若刚才修正了桌面标志持久化仍需落盘，避免这次变化丢掉
+        let Some(icons) = icons else {
+            if changed {
+                self.save();
+            }
+            return (Vec::new(), changed);
+        };
+        let actual: Vec<(i32, String, i32, i32)> = icons
+            .into_iter()
+            .map(|i| (i.index, i.name, i.x + lv_o.0, i.y + lv_o.1))
+            .collect();
+        let external_sort = self.external_sort_detected(&actual);
+        self.external_sort_handled = external_sort;
         // 缓存图标名到 ListView 索引，供拖动围栏时实时搬图标复用
         self.icon_indices = actual
             .iter()
@@ -257,16 +313,22 @@ impl App {
                         // Explorer 的移动补间期间 LVM_GETITEMPOSITION / Shell 视图读到的仍是
                         // 过渡位置：目标没变且在宽限期内不重复提交，否则连续复核拍会把补间
                         // 一次次重新触发（图标来回抖 / 整格闪烁）。
-                        let grace = self
-                            .move_pending
-                            .get(name)
-                            .map(|&((tx, ty), t)| {
-                                (tx, ty) == (hx, hy)
-                                    && t.elapsed().as_millis() < MOVE_GRACE_MS as u128
-                            })
-                            .unwrap_or(false);
+                        // Explorer 原生排序自带一段移动动画：它会在接下来几百毫秒里把刚摆好的
+                        // 归属图标又拉回排序后的位置。此时跳过宽限、也不记 move_pending，让后续
+                        // 快速预检拍能持续把图标压回围栏格，直到动画结束。
+                        let grace = !external_sort
+                            && self
+                                .move_pending
+                                .get(name)
+                                .map(|&((tx, ty), t)| {
+                                    (tx, ty) == (hx, hy)
+                                        && t.elapsed().as_millis() < MOVE_GRACE_MS as u128
+                                })
+                                .unwrap_or(false);
                         if !grace {
-                            self.move_pending.insert(name.clone(), ((hx, hy), Instant::now()));
+                            if !external_sort {
+                                self.move_pending.insert(name.clone(), ((hx, hy), Instant::now()));
+                            }
                             moves.push((idx, hx, hy));
                         }
                     } else {
@@ -276,13 +338,35 @@ impl App {
             }
         }
 
-        // 3.5 拖放结束：已经落到桌面上的自由图标吸附到空闲的桌面网格格子
+        // 3.5 桌面自由图标自动排布：列优先（纵向）填满空网格，跳过围栏覆盖区与任务栏
+        // 网格锚点在此算一次并缓存，拖动围栏热路径直接复用（不每帧算众数 / 分配 HashMap）
+        self.free_anchor = self.grid_anchor(
+            &actual,
+            |n| !new_expected.contains_key(n),
+            self.cell_w.max(1),
+            self.cell_h.max(1),
+        );
         let mut snap_override: HashMap<String, (i32, i32)> = HashMap::new();
-        if !initial
+        // 接管 / 拖放改归属 / 拖动围栏松手后，剩下的快捷方式自动纵向排好，不必手动右键排序；
+        // 纯桌面内拖动自由图标（归属未变）仍走最近空格吸附，不强制重排全桌面
+        let auto_sort = initial || (ownership_changed && drop.is_some()) || self.reflow_free_on_sync;
+        self.reflow_free_on_sync = false;
+        // 非首次接管且绘制钩子可用：自由图标的重排走避让补间平滑滑过去，不在这里直接瞬移提交
+        let avoid_mode = auto_sort
+            && !initial
+            && !external_sort
+            && crate::dock::active()
+            && self.desk.is_some()
+            && !self.sliding();
+        if !initial && !auto_sort
             && let Some(drop) = drop.as_ref()
                 && drop.over_desktop {
                     self.snap_dropped_free_icons(drop, &actual, &mut moves, &mut snap_override);
                 }
+        if external_sort || (auto_sort && !avoid_mode) {
+            // 全局名称序（系统项最前，其余与 Explorer「按名称」一致）+ 列优先纵向排布
+            self.reflow_free_icons(&actual, &new_expected, &mut moves, &mut snap_override);
+        }
 
         // 自由图标（不属于任何围栏）只记录当前位置，作为下次识别「是否被拖动」的基准
         for (_, name, sx, sy) in &actual {
@@ -316,16 +400,14 @@ impl App {
                     started = true;
                     // 不滑行的项（如被挤到停放点的隐藏行图标）必须立即落位：
                     // 不能因为别的图标在滑行就丢给 1500ms 轮询，那会让它停在旧位置一会儿
-                    if !direct.is_empty()
-                        && let Some(d) = self.desk.as_ref() {
-                            d.apply_moves(&direct);
-                        }
+                    if !direct.is_empty() {
+                        self.submit_moves(&direct);
+                    }
                 }
             }
-            if !started
-                && let Some(d) = self.desk.as_ref() {
-                    d.apply_moves(&moves);
-                }
+            if !started {
+                self.submit_moves(&moves);
+            }
         }
         self.expected = new_expected;
         // 已不属于任何围栏的旧图标不再需要移动宽限期记录，别让表随拖入拖出一直变大
@@ -336,6 +418,14 @@ impl App {
             .map(|(n, &(x, y))| (n.clone(), x, y))
             .collect();
         self.rebuild_icon_screen_index();
+        if avoid_mode {
+            self.plan_free_avoidance(Instant::now());
+            if !self.avoid.is_empty()
+                && let Some(hook) = self.on_need_anim_timer
+            {
+                hook();
+            }
+        }
         if changed {
             self.save();
         }
@@ -380,6 +470,56 @@ impl App {
         let Some(d) = self.desk.as_ref() else { return false };
         let Some(count) = d.icon_count() else { return false };
         count != self.known.len() || self.poll_ticks.is_multiple_of(4) || self.owned_sync_needed()
+    }
+
+    /// 异步轮询预检的输入收集（纯内存）：节拍计数 + 需要复核位置的归属图标清单。
+    /// 实际向 explorer 的查询由后台桌面 I/O 线程完成，主线程绝不阻塞。
+    pub fn prepare_poll_spec(&mut self) -> Option<PollSpec> {
+        self.desk.as_ref()?;
+        self.poll_ticks = self.poll_ticks.wrapping_add(1);
+        let force_full = self.poll_ticks.is_multiple_of(4);
+        let (immediate, owned) = self.owned_probe_inputs();
+        Some(PollSpec { known_len: self.known.len(), immediate, force_full, owned })
+    }
+
+    /// 拖放收尾复核拍的轻量预检输入：只查归属图标是否偏离期望位置（不做每 4 拍全量复核）
+    pub fn prepare_owned_probe(&self) -> Option<PollSpec> {
+        if self.desk.is_none() || self.sliding() {
+            return None;
+        }
+        let (immediate, owned) = self.owned_probe_inputs();
+        Some(PollSpec { known_len: self.known.len(), immediate, force_full: false, owned })
+    }
+
+    fn owned_probe_inputs(&self) -> (bool, Vec<(i32, i32, i32)>) {
+        let now = Instant::now();
+        let mut immediate = false;
+        let mut owned: Vec<(i32, i32, i32)> = Vec::new();
+        for f in &self.cfg.fences {
+            for name in &f.icons {
+                let Some(&idx) = self.icon_indices.get(name) else {
+                    immediate = true;
+                    continue;
+                };
+                let Some(&(ex, ey)) = self.expected.get(name) else {
+                    continue;
+                };
+                // 移动宽限期内的偏离不算异常（与 owned_sync_needed 同规则）
+                let grace = self
+                    .move_pending
+                    .get(name)
+                    .map(|&((tx, ty), t)| {
+                        (tx, ty) == (ex, ey)
+                            && now.saturating_duration_since(t).as_millis() < MOVE_GRACE_MS as u128
+                    })
+                    .unwrap_or(false);
+                if grace {
+                    continue;
+                }
+                owned.push((idx, ex, ey));
+            }
+        }
+        (immediate, owned)
     }
 
     /// 拖动 / 缩放围栏时，让该围栏里的真实桌面图标跟着面板同步走。
@@ -443,14 +583,14 @@ impl App {
             // 纯移动与滚轮滚动（只变 scroll）直接落到新格子，不需要滑行动画
             let geom_changed = prev.is_none_or(|(pc, pgx, ptop, _, _)| (pc, pgx, ptop) != (cols, gx, top));
             let need_reflow = lv_origin.is_some() && (self.reflows.contains_key(&id) || geom_changed);
-            let drawn: Vec<(i32, i32)> = if need_reflow {
+            let drawn: std::borrow::Cow<'_, [(i32, i32)]> = if need_reflow {
                 // 宽度变化 / 贴顶切换导致布局变化时才克隆图标名跑换行规划；
-                // 拖动热路径（纯移动围栏）局部坐标完全没变，直接沿用
+                // 拖动热路径（纯移动围栏）局部坐标完全没变，直接沿用（借用，不克隆）
                 let new_locals: Vec<(String, (i32, i32))> = {
                     let Some(f) = self.cfg.fences.iter().find(|f| f.id == id) else { return };
                     f.icons.iter().cloned().zip(locals.iter().copied()).collect()
                 };
-                self.plan_reflow(id, &new_locals, Instant::now())
+                std::borrow::Cow::Owned(self.plan_reflow(id, &new_locals, Instant::now()))
             } else {
                 if prev != Some(layout_key) {
                     // 滚动行变化 / 首次发布：绘制锚点直接对齐新目标格子，免去下一次补间从旧位置起步
@@ -462,14 +602,16 @@ impl App {
                         self.drawn_local.insert(name, local);
                     }
                 }
-                locals.clone()
+                std::borrow::Cow::Borrowed(&locals)
             };
             self.local_layout.insert(id, layout_key);
-            let mut pins: Vec<(i32, i32, i32)> = Vec::with_capacity(n_icons);
             let f_icons = match self.cfg.fences.iter().find(|f| f.id == id) {
                 Some(f) => &f.icons,
                 None => return,
             };
+            let mut pins = std::mem::take(&mut self.pin_scratch);
+            pins.clear();
+            pins.reserve(n_icons);
             for (k, name) in f_icons.iter().enumerate() {
                 let local = drawn.get(k).copied().unwrap_or_else(|| locals[k]);
                 // 命中缓存 / 期望位置始终用最终格子（松手后真实图标落在这里）
@@ -497,16 +639,23 @@ impl App {
                     pins.push((idx, fx + local.0 - o.0, fy + local.1 - o.1));
                 }
             }
-            if !pins.is_empty() {
-                crate::dock::set_pins(&pins);
+            // 拖动 / 缩放围栏时，自由图标按补间平滑让位（只动避让 pins 分组，不跨进程搬真实图标）
+            if lv_origin.is_some() {
+                self.plan_free_avoidance(Instant::now());
             }
-            if lv_origin.is_some() && self.reflows.contains_key(&id)
+            // 只更新本分组（围栏拖动）的钉子，保留换行 / 滑动 / 避让等其他分组的钉子
+            crate::dock::set_pin_group(crate::dock::PIN_GROUP_FENCE_MOVE, &pins);
+            pins.clear();
+            self.pin_scratch = pins;
+            if lv_origin.is_some()
+                && (!self.reflows.is_empty() || !self.avoid.is_empty())
                 && let Some(hook) = self.on_need_anim_timer {
                     hook();
             }
             return;
         }
-        // 钩子不可用降级：直接搬真实图标
+        // 钩子不可用降级：直接搬真实图标，不做 pins 避让
+        self.cancel_free_avoidance();
         let mut moves: Vec<(i32, i32, i32)> = Vec::new();
         let f_icons = match self.cfg.fences.iter().find(|f| f.id == id) {
             Some(f) => &f.icons,
@@ -542,9 +691,7 @@ impl App {
         if moves.is_empty() {
             return;
         }
-        if let Some(d) = self.desk.as_ref() {
-            d.apply_moves(&moves);
-        }
+        self.submit_moves(&moves);
     }
 
     /// 滚轮滚动后按新 `scroll_row` 重新规整该围栏内的图标（纯内存 + 提交真实图标位置）：
@@ -589,10 +736,9 @@ impl App {
                 self.move_pending.insert(name.clone(), ((hx, hy), now));
             }
         }
-        if let Some(d) = self.desk.as_ref()
-            && !moves.is_empty() {
-                d.apply_moves(&moves);
-            }
+        if !moves.is_empty() {
+            self.submit_moves(&moves);
+        }
         self.save();
         true
     }

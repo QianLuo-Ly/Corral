@@ -7,18 +7,8 @@ pub(super) fn draw_about(st: &mut SettingsState, hdc: HDC) {
 
     // ================================================================ 应用信息
     card(st, hdc, cx, 112, cw, 150, "应用信息");
-    let logo = st.srect(284, 156, 64, 64);
-    fill_round(hdc, logo, st.s(14), th.accent, None);
-    text(
-        hdc,
-        "C",
-        logo,
-        st.s(34),
-        true,
-        [255, 255, 255],
-        flags(DT_CENTER, DT_SINGLELINE, DT_VCENTER),
-    );
-    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    brand_logo(st, hdc, 284, 156, 64);
+    let ver = format!("v{}", env!("CORRAL_VERSION"));
     text(
         hdc,
         "Corral",
@@ -42,7 +32,7 @@ pub(super) fn draw_about(st: &mut SettingsState, hdc: HDC) {
     );
     text(
         hdc,
-        "Rust 编写的 Windows 桌面围栏工具：卷折 · 规则归类 · 多桌面页 · 文件夹门户",
+        "Corral：Rust 编写的 Windows 桌面图标分组工具，卷折 · 规则归类 · 多桌面页 · 文件夹门户",
         st.srect(370, 190, 548, 22),
         st.s(13),
         false,

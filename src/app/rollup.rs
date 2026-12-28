@@ -105,27 +105,34 @@ impl App {
     /// 隐藏行图标改列入绘制 keep 并由这块矩区整块盖掉，绝不从收缩后的面板下方漏到桌面。
     /// 面板完全展开时不追加（隐藏行不列入 keep，由面板可见区 cover 隐藏，避免误裁可见行）。
     /// 非当前页围栏只返回整块隐藏矩形（不叠加卷帘 / 停放区，避免占用多余的隐藏矩形槽位）。
+    /// 多矩区版（测试用；热路径改用不分配 Vec 的 `with_icon_hidden_rects`）
+    #[cfg(test)]
     pub fn icon_hidden_rects(&self, f: &FenceConfig) -> Vec<(i32, i32, i32, i32)> {
+        let mut out = Vec::new();
+        self.with_icon_hidden_rects(f, |r| out.push(r));
+        out
+    }
+
+    /// 不分配 Vec 的 `icon_hidden_rects`：逐块回调给调用方（绘制裁剪热路径每帧都会调用）
+    pub fn with_icon_hidden_rects(&self, f: &FenceConfig, mut emit: impl FnMut((i32, i32, i32, i32))) {
         if self.fence_page_hidden(f) {
-            return vec![self.page_hidden_rect(f)];
+            emit(self.page_hidden_rect(f));
+            return;
         }
         // Tab 组非激活成员不贡献任何隐藏矩形（图标停放到屏幕外，共享矩形归激活成员管）
         if self.fence_tab_hidden(f) {
-            return Vec::new();
+            return;
         }
-        let mut out: Vec<(i32, i32, i32, i32)> = self.icon_hidden_rect(f).into_iter().collect();
-        if out.is_empty() {
-            return out;
-        }
-        let (cw, _ch) = self.cell_for(f);
-        let (_, _, _, max_scroll) = crate::app::scroll_metrics(f, cw, self.cell_for(f).1);
+        let Some(hidden) = self.icon_hidden_rect(f) else { return };
+        emit(hidden);
+        let (cw, ch) = self.cell_for(f);
+        let (_, _, _, max_scroll) = crate::app::scroll_metrics(f, cw, ch);
         if max_scroll > 0 {
             // 停放点在围栏左上角：矩区从围栏左上角起，宽覆盖一列图标（含标签余量），
             // 高取整块围栏，保证任意多行标签的停放项都完整落在隐藏区内
             let park_w = (ICON_PARK_OFFSET.0 + cw.max(self.cell_w.max(1)) + 32).min(f.w.max(1));
-            out.push((f.x, f.y, park_w, f.h.max(1)));
+            emit((f.x, f.y, park_w, f.h.max(1)));
         }
-        out
     }
 
     /// 更新贴顶围栏的卷起状态：返回 (id, 是否展开) 列表。

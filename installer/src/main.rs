@@ -6,7 +6,7 @@ mod ui;
 use ops::{InstallOpts, Mode};
 use std::path::PathBuf;
 
-fn parse_args() -> (Mode, bool, Option<PathBuf>, bool, bool, bool, bool, bool) {
+fn parse_args() -> (Mode, bool, Option<PathBuf>, bool, bool, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let stem_is_uninstall = std::env::current_exe()
         .ok()
@@ -22,7 +22,6 @@ fn parse_args() -> (Mode, bool, Option<PathBuf>, bool, bool, bool, bool, bool) {
     let desktop = !args.iter().any(|a| a == "--no-desktop");
     let autostart = !args.iter().any(|a| a == "--no-autostart");
     let launch = !args.iter().any(|a| a == "--no-launch");
-    let purge = args.iter().any(|a| a == "--purge-config");
     let mut dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -34,11 +33,11 @@ fn parse_args() -> (Mode, bool, Option<PathBuf>, bool, bool, bool, bool, bool) {
         }
         i += 1;
     }
-    (mode, silent, dir, desktop, autostart, launch, purge, force_install)
+    (mode, silent, dir, desktop, autostart, launch)
 }
 
 fn main() {
-    let (mode, silent, dir, desktop, autostart, launch, purge, _) = parse_args();
+    let (mode, silent, dir, desktop, autostart, launch) = parse_args();
     match mode {
         Mode::Install => {
             // 未显式指定 --dir：升级时沿用已安装目录，全新安装才用默认位置
@@ -49,11 +48,11 @@ fn main() {
             if silent {
                 let run = opts.run;
                 let dir = opts.dir.clone();
-                let code = match ops::perform_install(&opts) {
+                let code = match ops::perform_install(&opts, None) {
                     Ok(()) => {
                         // 静默安装（含一键更新）装完自动拉起新版本
                         if run {
-                            ops::launch_corral(&dir);
+                            ops::launch_corral(&dir, false);
                         }
                         0
                     }
@@ -64,7 +63,7 @@ fn main() {
                 };
                 std::process::exit(code);
             }
-            ui::run(Mode::Install, opts, false);
+            ui::run(Mode::Install, opts);
         }
         Mode::Uninstall => {
             let opts = InstallOpts {
@@ -74,7 +73,7 @@ fn main() {
                 run: false,
             };
             if silent {
-                let code = match ops::perform_uninstall(purge) {
+                let code = match ops::perform_uninstall(None) {
                     Ok(()) => 0,
                     Err(e) => {
                         eprintln!("[corral-setup] {e}");
@@ -83,7 +82,7 @@ fn main() {
                 };
                 std::process::exit(code);
             }
-            ui::run(Mode::Uninstall, opts, purge);
+            ui::run(Mode::Uninstall, opts);
         }
     }
 }

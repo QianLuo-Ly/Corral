@@ -16,6 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use corral_dock_protocol::{
     IMG_BASE, MAGIC, MAX_DIRTY, MAX_KEEP, MAX_PANELS, MAX_PINS, MAX_RECTS, PanelDraw, SharedState, names_for, wide,
 };
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -94,12 +95,23 @@ struct Dock {
     /// 当前提交给钩子的隐藏矩形与钉住项（内容变化才整体重写）
     hidden: Vec<(i32, i32, i32, i32)>,
     pins: Vec<(i32, i32, i32)>,
+    /// 按来源分组的钉子：group → 该来源当前应钉住的图标位置。
+    /// 多个来源（围栏拖动 / 换行补间 / 拖放滑动 / 自由图标避让）各自更新与清空自己的组，
+    /// 合并后才是发给钩子的 pins；杜绝「某来源不再发 pin 的旧 pin 永久残留」或
+    /// 「A 来源收尾把 B 来源还在用的 pins 一把清空导致图标弹回」的闪烁。
+    pin_groups: HashMap<u32, Vec<(i32, i32, i32)>>,
     /// 归属图标项索引与所属围栏的有效格子宽高（允许画在面板之上的图标），末项为标志位
     keep: Vec<(u32, i32, i32, u8)>,
     /// 是否隐藏桌面快捷方式箭头（写入共享内存由 DLL 清 overlay 位）
     hide_arrows: bool,
-    /// 上一次提交的钉子（重绘时把它们的旧位置一并算进脏矩形）
+    /// 上一次提交的钉子缓冲（与 `pins` 交替租用，避免每帧分配）
     prev_pins: Vec<(i32, i32, i32)>,
+    /// `set_pin_group` 合并各分组时的复用缓冲
+    merged_scratch: Vec<(i32, i32, i32)>,
+    group_keys_scratch: Vec<u32>,
+    /// `publish` 计算钉子变化集时的复用缓冲
+    changed_old_scratch: Vec<(i32, i32, i32)>,
+    changed_new_scratch: Vec<(i32, i32, i32)>,
     /// 尚未被钩子确认画完的脏区（屏幕坐标，累积）
     pending_dirty: Vec<RECT>,
     /// 需要整张列表重画
@@ -226,11 +238,100 @@ fn push_dirty_rect(d: &mut Dock, r: RECT) {
         r = rect_union(old, r);
     }
     d.pending_dirty.push(r);
-    if d.pending_dirty.len() > MAX_DIRTY {
-        d.pending_full = true;
-        d.pending_dirty.clear();
+    // 超过上限时优先把「合并后面积增量最小」的两块拼成大矩形，而不是直接升级为整面重绘：
+    // 整面重绘会强制 Explorer 把所有桌面图标（包括与本次拖动无关的）重画一遍，快速拖围栏时
+    // 每帧一次整面刷新就是满屏图标偶发闪烁的根因。
+    while d.pending_dirty.len() > MAX_DIRTY {
+        let mut best: Option<(usize, usize, i64)> = None;
+        let n = d.pending_dirty.len();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let a = d.pending_dirty[i];
+                let b = d.pending_dirty[j];
+                let merged = rect_union(a, b);
+                let area = |r: RECT| (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64;
+                let grow = area(merged) - area(a) - area(b);
+                if best.is_none_or(|(_, _, g)| grow < g) {
+                    best = Some((i, j, grow));
+                }
+            }
+        }
+        match best {
+            Some((i, j, _)) => {
+                let b = d.pending_dirty.remove(j);
+                let a = d.pending_dirty.remove(i);
+                d.pending_dirty.push(rect_union(a, b));
+            }
+            None => break,
+        }
     }
 }
+/// 把一组钉子（ListView 客户区坐标）按 240px 块聚类后标脏，避免分散的钉子合成一个全屏大脏区。
+/// `set` 中同时包含旧位置与新位置：ListView 只在无效区相交时才绘制对应项，
+/// 两边都标脏才不会留残影或整颗消失。
+fn push_pin_dirty_clustered(d: &mut Dock, set: &[(i32, i32, i32)]) {
+    const CELL: i32 = 240;
+    let (ox, oy) = lv_origin();
+    let (cw, ch) = match crate::app::try_app().and_then(|a| a.try_borrow().ok()) {
+        Some(a) => {
+            let size = (a.cell_w.max(a.fence_cell_w).max(1), a.cell_h.max(a.fence_cell_h).max(1));
+            if let Ok(mut c) = LAST_CELL.lock() {
+                *c = size;
+            }
+            size
+        }
+        None => LAST_CELL.lock().ok().map(|g| *g).unwrap_or((76, 100)),
+    };
+    let mut buckets_keys = [(0i32, 0i32); MAX_PINS];
+    let mut buckets_bounds = [[i32::MAX, i32::MAX, i32::MIN, i32::MIN]; MAX_PINS];
+    let mut n_buckets = 0usize;
+    for &(idx, x, y) in set {
+        if idx < 0 {
+            continue;
+        }
+        let key = (x.div_euclid(CELL), y.div_euclid(CELL));
+        let mut found = None;
+        for i in 0..n_buckets {
+            if buckets_keys[i] == key {
+                found = Some(i);
+                break;
+            }
+        }
+        match found {
+            Some(i) => {
+                let e = &mut buckets_bounds[i];
+                e[0] = e[0].min(x);
+                e[1] = e[1].min(y);
+                e[2] = e[2].max(x + cw);
+                e[3] = e[3].max(y + ch);
+            }
+            None => {
+                if n_buckets >= MAX_PINS {
+                    continue;
+                }
+                buckets_keys[n_buckets] = key;
+                buckets_bounds[n_buckets] = [x, y, x + cw, y + ch];
+                n_buckets += 1;
+            }
+        }
+    }
+    for r in &buckets_bounds[..n_buckets] {
+        if r[2] <= r[0] || r[3] <= r[1] {
+            continue;
+        }
+        let mut rr = RECT {
+            left: r[0] + ox,
+            top: r[1] + oy,
+            right: r[2] + ox,
+            bottom: r[3] + oy,
+        };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InflateRect(&mut rr, 6, 6);
+        }
+        push_dirty_rect(d, rr);
+    }
+}
+
 /// 更新「图标应被盖住的屏幕矩形」，并通知 explorer 里的钩子（红了多少就重画多少）
 pub fn set_hidden(hidden: &[(i32, i32, i32, i32)]) {
     publish(Some(hidden), None, None);
@@ -242,7 +343,59 @@ pub fn set_hidden(hidden: &[(i32, i32, i32, i32)]) {
 /// 面板拖到哪图标就跟到哪，不受 Explorer 图标移动补间的影响；松手后一次性提交真实位置
 /// 并立刻清空 pins，提交补间期的擦空帧由钩子用拖动末帧截下的定格像素补上。
 pub fn set_pins(pins: &[(i32, i32, i32)]) {
-    publish(None, Some(pins), None);
+    if let Ok(mut guard) = DOCK.lock()
+        && let Some(d) = guard.as_mut()
+    {
+        d.pin_groups.clear();
+    }
+    publish(None, Some(&pins[..pins.len().min(MAX_PINS)]), None);
+}
+
+/// 钉子来源分组标识：特殊 group 用大数避免与围栏 id 冲突，围栏换行补间直接用围栏 id 作为 group。
+pub const PIN_GROUP_FENCE_MOVE: u32 = u32::MAX;
+pub const PIN_GROUP_SLIDE: u32 = u32::MAX - 1;
+pub const PIN_GROUP_AVOID: u32 = u32::MAX - 2;
+
+/// 更新某个来源分组的钉子并与其余来源合并发布（空切片 = 清空该来源分组，不动其他分组）。
+///
+/// 合并顺序按 group 升序，同 ListView 项索引后写覆盖先写（分组互不重叠，稳定可预期）。
+/// 合并结果超过 `MAX_PINS` 时按 group 升序优先保留，并保证主进程记录的 `d.pins` 与实际写进
+/// 共享内存的项完全一致，避免因截断造成部分图标时隐时现。
+pub fn set_pin_group(group: u32, pins: &[(i32, i32, i32)]) {
+    let Ok(mut guard) = DOCK.lock() else { return };
+    let Some(d) = guard.as_mut() else { return };
+    if pins.is_empty() {
+        if d.pin_groups.remove(&group).is_none() {
+            return;
+        }
+    } else {
+        // 复用分组已有 Vec 的容量，不每次 `to_vec()`
+        let slot = d.pin_groups.entry(group).or_default();
+        slot.clear();
+        slot.extend_from_slice(pins);
+    }
+    let mut keys = std::mem::take(&mut d.group_keys_scratch);
+    keys.clear();
+    keys.extend(d.pin_groups.keys().copied());
+    keys.sort_unstable();
+    let mut merged = std::mem::take(&mut d.merged_scratch);
+    merged.clear();
+    for k in &keys {
+        if let Some(set) = d.pin_groups.get(k) {
+            for &item in set {
+                if let Some(p) = merged.iter_mut().find(|p| p.0 == item.0) {
+                    *p = item;
+                } else if merged.len() < MAX_PINS {
+                    merged.push(item);
+                }
+            }
+        }
+    }
+    d.group_keys_scratch = keys;
+    // 在同一把锁内直接发布，避免二次加锁与分组状态被插队
+    publish_inner(d, None, Some(&merged), None);
+    merged.clear();
+    d.merged_scratch = merged;
 }
 
 /// 更新「归属图标」集合：每项 = (ListView 项索引, 所属围栏有效格子宽, 有效格子高, 标志位)。
@@ -430,6 +583,16 @@ fn publish(
 ) {
     let Ok(mut guard) = DOCK.lock() else { return };
     let Some(d) = guard.as_mut() else { return };
+    publish_inner(d, hidden, pins, keep);
+}
+
+/// `publish` 的已持锁版本：调用方已经拿着 `DOCK` 锁时直接调用，避免重复加锁。
+fn publish_inner(
+    d: &mut Dock,
+    hidden: Option<&[(i32, i32, i32, i32)]>,
+    pins: Option<&[(i32, i32, i32)]>,
+    keep: Option<&[(u32, i32, i32, u8)]>,
+) {
     if d.shared.is_null() {
         return;
     }
@@ -455,17 +618,36 @@ fn publish(
         }
     if let Some(p) = pins
         && d.pins != *p {
-            let old = std::mem::replace(&mut d.prev_pins, d.pins.clone());
-            for set in [&old, p] {
-                if let Some(r) = pins_bbox(set) {
-                    let mut rr = r;
-                    unsafe {
-                        let _ = windows::Win32::Graphics::Gdi::InflateRect(&mut rr, 6, 6);
-                    }
-                    push_dirty_rect(d, rr);
+            // 旧钉子必须取当前这一份 d.pins：之前误取 prev_pins 会落后一帧，
+            // 旧位置漏标脏就会留残影。两个 Vec 交替租用，避免每帧分配。
+            let mut old = std::mem::take(&mut d.prev_pins);
+            std::mem::swap(&mut old, &mut d.pins);
+            d.pins.clear();
+            d.pins.extend_from_slice(p);
+            // 只标脏「位置真的变了」的钉子，并按 240px 块聚类成多个小脏区。
+            // 若对整个 pins 集合求一个 bbox，自由图标一分散就会把整块桌面标脏，
+            // 拖动围栏每帧全屏重绘必然掉帧。复用两份缓冲，不每帧分配。
+            let mut changed_old = std::mem::take(&mut d.changed_old_scratch);
+            let mut changed_new = std::mem::take(&mut d.changed_new_scratch);
+            changed_old.clear();
+            changed_new.clear();
+            for item in &old {
+                if !p.contains(item) {
+                    changed_old.push(*item);
                 }
             }
-            d.pins = p.to_vec();
+            for item in p {
+                if !old.contains(item) {
+                    changed_new.push(*item);
+                }
+            }
+            push_pin_dirty_clustered(d, &changed_old);
+            push_pin_dirty_clustered(d, &changed_new);
+            changed_old.clear();
+            changed_new.clear();
+            d.changed_old_scratch = changed_old;
+            d.changed_new_scratch = changed_new;
+            d.prev_pins = old;
             changed = true;
         }
     if let Some(k) = keep

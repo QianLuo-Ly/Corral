@@ -327,8 +327,17 @@ pub(crate) unsafe fn show_rename(fence_id: u32, kind: u32) {
             a.renaming = true;
             a.menu_open = false;
         }
-        let _ = SetForegroundWindow(host);
+        // 低层鼠标钩子触发的命名框本来不在前台：SetForegroundWindow 会被前台锁拦住，
+        // 沿用菜单宿主的前台激活兜底（AttachThreadInput + BringWindowToTop）
+        activate_menu_host(host);
         let _ = SetFocus(Some(edit));
+        if GetForegroundWindow() != host {
+            // 仍拿不到焦点就不会收到 WM_KILLFOCUS，a.renaming 会永久卡住并让钩子放行所有点击；
+            // 立刻自行收尾，不留半死的编辑态
+            log_warn!("命名框未能获得前台焦点，已取消本次编辑");
+            finish_rename(false);
+            return;
+        }
         if kind == 0 {
             refresh_by_id(fence_id);
         }

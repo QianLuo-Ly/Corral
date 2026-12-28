@@ -51,31 +51,26 @@ impl App {
         let dx = cursor.0 - d.start_cursor.0;
         let dy = cursor.1 - d.start_cursor.1;
         // 缩放磁吸按被拖围栏自身的有效步进（含 spacing_scale；scale=1 时与基础步进一致）
-        let (cell_w, cell_h) = self
-            .cfg
-            .fences
-            .iter()
-            .find(|f| f.id == d.fence_id)
-            .map(|f| self.cell_for(f))
-            .unwrap_or((self.fence_cell_w.max(1), self.fence_cell_h.max(1)));
+        let (cell_w, cell_h, drag_group) = match self.cfg.fences.iter().find(|f| f.id == d.fence_id) {
+            Some(f) => {
+                let (cw, ch) = self.cell_for(f);
+                (cw, ch, f.tab_group)
+            }
+            None => (self.fence_cell_w.max(1), self.fence_cell_h.max(1), 0),
+        };
         let snap_on = self.cfg.settings.snap_enabled && !no_snap;
         let rollup_on = self.cfg.settings.rollup_enabled;
         // Tab 组内成员共享同一矩形：拖动激活成员时不能把同组其他成员当成防重叠障碍，
-        // 否则会被自己组员的旧矩形挡住 / 挤开
-        let drag_group = self
-            .cfg
-            .fences
-            .iter()
-            .find(|f| f.id == d.fence_id)
-            .map(|f| f.tab_group)
-            .unwrap_or(0);
-        let others: Vec<layout::Rect> = self
-            .cfg
-            .fences
-            .iter()
-            .filter(|f| f.id != d.fence_id && !(drag_group != 0 && f.tab_group == drag_group))
-            .map(|f| (f.x, f.y, f.w, f.h))
-            .collect();
+        // 否则会被自己组员的旧矩形挡住 / 挤开。复用缓冲，拖动每帧不再分配。
+        let mut others = std::mem::take(&mut self.others_scratch);
+        others.clear();
+        others.extend(
+            self.cfg
+                .fences
+                .iter()
+                .filter(|f| f.id != d.fence_id && !(drag_group != 0 && f.tab_group == drag_group))
+                .map(|f| (f.x, f.y, f.w, f.h)),
+        );
         // 围栏始终钳制在自身所在显示器的工作区：
         // - 移动：跟随光标所在屏（允许跨屏拖动；光标落在显示器缝隙时 monitor_at 取最近一块），
         //   光标不在任何屏上时退回起始围栏矩形所在屏；
@@ -325,6 +320,8 @@ impl App {
         if let Some(s) = self.drag.as_mut() {
             *s = d;
         }
+        others.clear();
+        self.others_scratch = others;
         if changed || group_synced { Some(d.fence_id) } else { None }
     }
 }
