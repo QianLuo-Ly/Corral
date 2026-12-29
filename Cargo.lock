@@ -61,14 +61,23 @@ dependencies = [
 
 [[package]]
 name = "corral"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "anyhow",
+ "corral-autostart",
  "corral-dock-protocol",
  "fontdue",
  "image",
  "serde",
  "serde_json",
+ "windows",
+ "winreg",
+]
+
+[[package]]
+name = "corral-autostart"
+version = "0.1.0"
+dependencies = [
  "windows",
  "winreg",
 ]
@@ -92,6 +101,14 @@ dependencies = [
 [[package]]
 name = "corral-dock-protocol"
 version = "0.2.0"
+
+[[package]]
+name = "corral-sso"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "crc32fast"

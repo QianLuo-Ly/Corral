@@ -37,6 +37,8 @@ pub(crate) unsafe fn unload_from_explorer() -> ! {
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).dirty_count), 0);
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).dirty_full), 0);
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).hide_arrows), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).drive_mode), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).drive_count), 0);
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).version), nv);
         }
         // 摘掉 DefView / ListView 的子类化，再用原生方式整面重绘一次：
@@ -59,6 +61,7 @@ pub(crate) unsafe fn unload_from_explorer() -> ! {
         }
         INSTALLED.store(false, Ordering::Release);
         LV.store(0, Ordering::Release);
+        clear_install_hook();
         // 销毁消息窗口
         let dock = DOCK_WND.swap(0, Ordering::AcqRel);
         if dock != 0 {

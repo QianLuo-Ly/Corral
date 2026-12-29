@@ -14,7 +14,8 @@
 
 use anyhow::{Context, Result, anyhow};
 use corral_dock_protocol::{
-    IMG_BASE, MAGIC, MAX_DIRTY, MAX_KEEP, MAX_PANELS, MAX_PINS, MAX_RECTS, PanelDraw, SharedState, names_for, wide,
+    IMG_BASE, MAGIC, MAX_DIRTY, MAX_KEEP, MAX_PANELS, MAX_PINS, MAX_RECTS, PanelDraw, SharedState,
+    names_for, wide,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -122,12 +123,24 @@ struct Dock {
     painted: u32,
     /// 「已重绘」回执消息 id
     ack: u32,
+    /// 桌面图标增删事件通知消息 id（钩子 → 托盘窗口）
+    changed: u32,
     /// 已发布图像、等待钩子画完的面板帧数量（用于避免覆盖正在绘制的双缓冲）
     panel_inflight: u32,
     /// 最近一次发布面板图像的时刻：钩子失联导致迟迟没有回执时，用它兜底解除 panel_busy
     last_panel_at: Option<Instant>,
     /// 最近一次面板帧发布预期对应的共享版本
     last_panel_ver: u32,
+    /// 进程内位置驱动帧序号（pins 内容变化时 +1）
+    drive_seq: u32,
+    /// 上一次发布给驱动的位置帧（与 pins 比较，内容不变则不递增帧号）
+    drive_last: Vec<(i32, i32, i32)>,
+    /// DLL 报告驱动不可用后先回退旧路径，冷却到期有限次重试；次数用尽才本次会话永久禁用
+    drive_disabled: bool,
+    /// 驱动失败后的重试时刻（None = 未安排重试 / 已用尽次数）
+    drive_retry_at: Option<Instant>,
+    /// 已安排的驱动重试次数
+    drive_retries: u32,
     panels: [PanelSlot; MAX_PANELS],
 }
 
@@ -164,10 +177,55 @@ unsafe fn write_shared(d: &mut Dock) {
         for (i, h) in d.hidden.iter().take(hc).enumerate() {
             (*s).hidden[i] = [h.0, h.1, h.2, h.3];
         }
-        let pc = d.pins.len().min(MAX_PINS);
+        // 进程内位置驱动：把同一份逐帧目标位置交给 explorer 内的 DLL 推进真实图标位置。
+        // DLL 判定驱动不可用（置 drive_failed）后先回退旧 pins+ghost 路径，冷却 2 秒再重试，
+        // 最多重试 DRIVE_MAX_RETRIES 次，仍失败才本次会话永久禁用（避免瞬时 view 未就绪就永久退化）。
+        const DRIVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+        const DRIVE_MAX_RETRIES: u32 = 3;
+        let failed = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_failed)) != 0;
+        if failed && !d.drive_disabled {
+            d.drive_disabled = true;
+            d.drive_retry_at = if d.drive_retries < DRIVE_MAX_RETRIES {
+                Some(Instant::now() + DRIVE_RETRY_DELAY)
+            } else {
+                None
+            };
+        }
+        if d.drive_disabled
+            && let Some(at) = d.drive_retry_at
+            && Instant::now() >= at
+        {
+            d.drive_disabled = false;
+            d.drive_retry_at = None;
+            d.drive_retries += 1;
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).drive_failed), 0);
+            // 清空已下发帧缓存，让重试后的第一次发布必然递增 drive_seq 重新下发当前目标
+            d.drive_last.clear();
+        }
+        let driving = !d.drive_disabled;
+        std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).drive_mode), driving as u32);
+        // 驱动模式下 pins 语义是「驱动目标」而非「绘制平移」：不能同时写进绘制用的 pins，
+        // 否则 DLL 的 keep_rects / keep_pos 会按 pin 目标偏移和校验，而驱动模式绘制走真实位置，
+        // 命中测试与裁剪洞就会整体错位。绘制用的 pins 只在旧路径下发。
+        let pc = if driving { 0 } else { d.pins.len().min(MAX_PINS) };
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).pin_count), pc as u32);
         for (i, p) in d.pins.iter().take(pc).enumerate() {
             (*s).pins[i] = [p.0, p.1, p.2];
+        }
+        if driving {
+            let raw_n = d.pins.len().min(MAX_PINS);
+            if d.drive_last.len() != raw_n || d.drive_last[..raw_n] != d.pins[..raw_n] {
+                d.drive_seq = d.drive_seq.wrapping_add(1);
+                d.drive_last.clear();
+                d.drive_last.extend_from_slice(&d.pins[..raw_n]);
+                for (i, p) in d.drive_last.iter().enumerate() {
+                    (*s).drive_items[i] = [p.0, p.1, p.2];
+                }
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).drive_count), raw_n as u32);
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).drive_seq), d.drive_seq);
+            }
+        } else {
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).drive_count), 0);
         }
         // 脏区：屏幕坐标换算成 ListView 客户区坐标
         let (ox, oy) = lv_origin();
@@ -207,11 +265,33 @@ unsafe fn write_shared(d: &mut Dock) {
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).panel_count), pn as u32);
         let kc = d.keep.len().min(MAX_KEEP);
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).keep_count), kc as u32);
+        // 归属图标这一帧的期望客户区位置：优先取 pins / 驱动的逐帧目标，
+        // 静止态取 icon_screen 的围栏格。DLL 据此挡住 Explorer 原生排序造成的
+        // 「全体图标短暂散在桌面网格」——不拦截任何系统消息、不新增事件源。
+        let mut expect: std::collections::HashMap<i32, [i32; 2]> = std::collections::HashMap::new();
+        // 驱动模式动画中（pins 非空）真实位置由 DLL 逐帧推进，此刻的期望位置不成立：
+        // 保持 `MIN`（不校验），否则正在滑动的图标会被判成 displaced 而整项跳过绘制。
+        let check_static = !driving || d.pins.is_empty();
+        if check_static
+            && let Some(a) = crate::app::try_app().and_then(|c| c.try_borrow().ok())
+        {
+            for (n, x, y) in &a.icon_screen {
+                if let Some(&idx) = a.icon_indices.get(n) {
+                    expect.insert(idx, [x - ox, y - oy]);
+                }
+            }
+        }
+        if !driving {
+            for &(idx, x, y) in &d.pins {
+                expect.insert(idx, [x, y]);
+            }
+        }
         for (i, &(idx, cw, ch, fl)) in d.keep.iter().take(kc).enumerate() {
             (*s).keep[i] = idx;
             (*s).keep_cell_w[i] = cw.clamp(0, i16::MAX as i32) as i16;
             (*s).keep_cell_h[i] = ch.clamp(0, i16::MAX as i32) as i16;
             (*s).keep_flags[i] = fl;
+            (*s).keep_pos[i] = expect.get(&(idx as i32)).copied().unwrap_or([i32::MIN, i32::MIN]);
         }
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*s).hide_arrows), d.hide_arrows as u32);
         (*s).ack_hwnd = ACK_HWND.load(Ordering::Relaxed);
@@ -748,6 +828,26 @@ pub fn painted_version() -> u32 {
     DOCK.lock().ok().and_then(|g| g.as_ref().map(|d| d.painted)).unwrap_or(0)
 }
 
+/// 进程内驱动是否已消费到最新一帧位置：没有待消费帧、驱动未启用或被 DLL 判失败时返回 true。
+/// 动画收尾必须等它，否则清掉 pins 会把最后一帧 drive_count 置 0，DLL 直接跳过、
+/// 最终位置只能靠旧路径再搬一次（多一次真实移动 = 闪一下）。
+pub fn drive_settled() -> bool {
+    let Ok(guard) = DOCK.lock() else { return true };
+    let Some(d) = guard.as_ref() else { return true };
+    if d.shared.is_null() || d.drive_disabled {
+        return true;
+    }
+    unsafe {
+        let s = d.shared;
+        let mode = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_mode));
+        let failed = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_failed));
+        let count = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_count));
+        let seq = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_seq));
+        let done = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_done_seq));
+        mode == 0 || failed != 0 || count == 0 || seq == done
+    }
+}
+
 /// 钩子回执：列表已按 `version` 的共享状态画完
 pub fn acked(version: u32) {
     if let Ok(mut guard) = DOCK.lock()
@@ -770,6 +870,11 @@ pub fn acked(version: u32) {
 /// 「已重绘」回执消息的 id（托盘窗口用它接收钩子的回执）
 pub fn ack_msg() -> Option<u32> {
     DOCK.lock().ok().and_then(|g| g.as_ref().map(|d| d.ack))
+}
+
+/// 桌面图标增删事件通知消息的 id（托盘窗口据此立刻唤醒同步）
+pub fn desk_changed_msg() -> Option<u32> {
+    DOCK.lock().ok().and_then(|g| g.as_ref().map(|d| d.changed))
 }
 
 /// 接收回执的托盘窗口（托盘窗口可能先于 Dock 初始化建好，所以先记在这里，请求重绘时再写进共享内存）

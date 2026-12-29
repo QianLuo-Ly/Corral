@@ -29,6 +29,8 @@ struct PendingSync {
     initial: bool,
     drop: Option<app::IconDrop>,
     detect_sort: bool,
+    /// 桌面图标增删事件窗口内的同步：允许补位重排走滑行补间
+    animate: bool,
 }
 
 static SYNC_INFLIGHT: Mutex<Option<PendingSync>> = Mutex::new(None);
@@ -176,6 +178,8 @@ fn request_sync(initial: bool, drop: Option<app::IconDrop>, detect_sort: bool) -
         return false;
     }
     let Ok(mut q) = SYNC_QUEUE.lock() else { return false };
+    // 桌面项增删事件刚发生：本轮读回后允许补位滑行，而不是瞬间落位
+    let animate = !initial && drop.is_none() && super::desk_change_watch_active();
     if drop.is_none()
         && let Some(last) = q.back_mut()
         && last.drop.is_none()
@@ -183,8 +187,9 @@ fn request_sync(initial: bool, drop: Option<app::IconDrop>, detect_sort: bool) -
         // 连续多次无上下文的同步请求（菜单操作 / 规则变化）合并为一次，读的是最新状态
         last.initial |= initial;
         last.detect_sort |= detect_sort;
+        last.animate |= animate;
     } else {
-        q.push_back(PendingSync { seq: 0, initial, drop, detect_sort });
+        q.push_back(PendingSync { seq: 0, initial, drop, detect_sort, animate });
     }
     std::mem::drop(q);
     dispatch_next_sync();
@@ -241,7 +246,9 @@ fn fallback_sync(p: PendingSync) {
         return;
     };
     a.detect_external_sort = p.detect_sort;
+    a.animate_rearrange = p.animate;
     let dirty = a.sync_icons(p.initial, p.drop).0;
+    a.animate_rearrange = false;
     a.detect_external_sort = false;
     let handled_sort = a.external_sort_handled;
     a.external_sort_handled = false;
@@ -347,7 +354,9 @@ fn apply_read_locked(
 ) -> (Vec<u32>, bool) {
     APPLYING_SYNC.store(true, Ordering::Release);
     a.detect_external_sort = p.detect_sort;
+    a.animate_rearrange = p.animate;
     let (dirty, _changed) = a.apply_sync_icons(p.initial, p.drop.clone(), icons, flags);
+    a.animate_rearrange = false;
     a.detect_external_sort = false;
     let handled_sort = a.external_sort_handled;
     a.external_sort_handled = false;
@@ -376,7 +385,7 @@ pub(crate) fn handle_desk_io() {
     let epoch = SYNC_EPOCH.load(Ordering::Acquire);
     for reply in replies {
         match reply {
-            DeskReply::Probe { epoch: e, seq, need } => {
+            DeskReply::Probe { epoch: e, seq, need, editing } => {
                 if e != epoch {
                     continue;
                 }
@@ -386,6 +395,16 @@ pub(crate) fn handle_desk_io() {
                     continue;
                 }
                 PROBE_INFLIGHT.store(false, Ordering::Release);
+                if editing {
+                    // 桌面图标正在内联重命名（新建文件夹 / F2）：编辑期间不搬图标，
+                    // 编辑结束后保留少量（按时间节流、每 500ms 一次）全量复核拍，
+                    // 用户按回车 / Esc 后马上同步到新名字；不要每拍都全量读
+                    if let Some(c) = app::try_app()
+                        && let Ok(mut a) = c.try_borrow_mut()
+                    {
+                        a.free_watch_ticks = a.free_watch_ticks.max(2);
+                    }
+                }
                 if need {
                     let _ = request_sync(false, None, true);
                 }

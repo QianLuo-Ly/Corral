@@ -338,6 +338,16 @@ fn run_main() -> Result<()> {
         return Ok(());
     }
 
+    // 旧版自启写在 HKCU\...\Run，登录时会被 Windows 11 延迟队列拖慢（实测约 2 分钟）；
+    // 已安装用户启动一次即自动迁移到新的自启机制，无需重装或手工执行命令。
+    if let Ok(exe) = std::env::current_exe() {
+        match corral_autostart::migrate_legacy_run(&exe, &cfg_path) {
+            Ok(true) => log_info!("已将旧版开机自启迁移到 Explorer 启动加载项 / 登录时计划任务"),
+            Ok(false) => {}
+            Err(e) => log_warn!("迁移旧版开机自启失败，保留原启动项: {e}"),
+        }
+    }
+
     platform::set_dpi_awareness();
     // Shell 图标接口（IFolderView）要求 STA
     unsafe {
@@ -346,7 +356,12 @@ fn run_main() -> Result<()> {
             windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
         );
     }
-    warn_if_conflict_app_running();
+    // 兼容性冲突检测要遍历 explorer 进程的模块快照，开机瞬间可能拖慢桌面接管；
+    // 它只写日志不弹窗，放到后台晚一拍跑，不占启动关键路径。
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        warn_if_conflict_app_running();
+    });
 
     // 还原桌面图标模式：按快照写回位置后退出
     if args.restore {
@@ -443,11 +458,11 @@ fn run_main() -> Result<()> {
     r
 }
 
-/// 启动时桌面图标层偶发未就绪（开机自启 / 登出重登早于 Explorer 桌面视图创建）：短暂重试约 3 秒；
+/// 启动时桌面图标层偶发未就绪（开机自启 / 登出重登早于 Explorer 桌面视图创建）：以 100ms 粒度重试约 3 秒；
 /// 仍失败则进入纯窗口模式，由主循环里的延迟接入重试定时器在 Explorer 就绪后自动接管。
 fn open_desktop_with_retry() -> Result<desktop::Desktop> {
     let mut last_err = None;
-    for attempt in 0..12 {
+    for attempt in 0..30 {
         match desktop::Desktop::open() {
             Ok(d) => return Ok(d),
             Err(e) => {
@@ -455,7 +470,7 @@ fn open_desktop_with_retry() -> Result<desktop::Desktop> {
                     log_warn!("桌面图标层暂未就绪，等待 Explorer 准备桌面视图…（{e:#}）");
                 }
                 last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
     }

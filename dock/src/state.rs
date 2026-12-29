@@ -12,8 +12,14 @@ pub(crate) static SHARED: AtomicIsize = AtomicIsize::new(0);
 /// 共享内存映射句柄（自我卸载时关闭）
 pub(crate) static SHARED_HANDLE: AtomicIsize = AtomicIsize::new(0);
 pub(crate) static MSG_ID: AtomicU32 = AtomicU32::new(0);
+/// 进程内位置驱动的「推进一帧」消息（dock 线程投给 shell UI 线程的桌面 ListView）
+pub(crate) static DRIVE_KICK_MSG_ID: AtomicU32 = AtomicU32::new(0);
 /// 「已重绘」回执消息（发给 Corral 的托盘窗口）
 pub(crate) static ACK_MSG_ID: AtomicU32 = AtomicU32::new(0);
+/// 桌面图标增删事件通知（发给 Corral 的托盘窗口，唤醒即时重排）
+pub(crate) static DESK_CHANGED_MSG_ID: AtomicU32 = AtomicU32::new(0);
+/// 上一次发出图标增删通知的时刻（批量删除时合并，避免灌消息）
+pub(crate) static DESK_CHANGED_AT: AtomicU64 = AtomicU64::new(0);
 /// 桌面图标列表 SysListView32 的句柄（0 = 未定位）
 pub(crate) static LV: AtomicIsize = AtomicIsize::new(0);
 /// DefView / ListView 是否已在 shell 的 UI 线程上完成子类化
@@ -68,10 +74,23 @@ pub(crate) struct Snap {
     pub(crate) keep_cells: [[i32; 2]; MAX_KEEP],
     /// 与 `keep` 平行：每颗归属图标的标志位（`KEEP_FLAG_HIDDEN` = 非当前页整项隐藏）
     pub(crate) keep_flags: [u8; MAX_KEEP],
+    /// 与 `keep` 平行：每颗归属图标这一帧的期望客户区位置（i32::MIN = 不校验）
+    pub(crate) keep_pos: [[i32; 2]; MAX_KEEP],
+    /// 与 `keep` 平行：实际位置偏离期望（Explorer 原生排序把归属图标挪到桌面网格），
+    /// 这时禁止在错误位置画它，也不从面板覆盖区扣洞，等主程序归位后自然恢复
+    pub(crate) keep_displaced: [bool; MAX_KEEP],
     /// 是否存在带 `KEEP_FLAG_HIDDEN` 的归属图标（快速路径：没有时命中检查不必多扫）
     pub(crate) has_hidden_keep: bool,
     pub(crate) cover_count: usize,
     pub(crate) cover: [[i32; 4]; MAX_PANELS],
+    /// 与 `keep` 平行：每颗归属图标含钉子平移后的项矩形（ListView 客户区坐标）。
+    /// 在 shell UI 线程每版本算一次，POSTPAINT 补盖与 WM_NCHITTEST / LVM_HITTEST 直接复用，
+    /// 不再为每帧绘制和每次鼠标命中反复向 ListView 发 LVM_GETITEMRECT / LVM_GETITEMPOSITION。
+    pub(crate) keep_rects: [[i32; 4]; MAX_KEEP],
+    pub(crate) keep_rects_valid: bool,
+    /// `keep_rects` 的计算时刻：Explorer 自己的图标移动补间不改共享版本，
+    /// 加个短 TTL 防止命中矩形长时间停在旧坐标
+    pub(crate) keep_rects_tick: u64,
 }
 
 impl Snap {
@@ -87,9 +106,14 @@ impl Snap {
         keep: [0; MAX_KEEP],
         keep_cells: [[0; 2]; MAX_KEEP],
         keep_flags: [0; MAX_KEEP],
+        keep_pos: [[i32::MIN; 2]; MAX_KEEP],
+        keep_displaced: [false; MAX_KEEP],
         has_hidden_keep: false,
         cover_count: 0,
         cover: [[0; 4]; MAX_PANELS],
+        keep_rects: [[0; 4]; MAX_KEEP],
+        keep_rects_valid: false,
+        keep_rects_tick: 0,
     };
 
     pub(crate) fn pin_target(&self, index: usize) -> Option<(i32, i32)> {
@@ -109,11 +133,21 @@ impl Snap {
         self.keep[..self.keep_count].binary_search(&(index as u32)).is_ok()
     }
 
-    /// 该项所属围栏的有效格子宽高（与 `is_kept` 同一次二分查找）；非归属项返回 None
+    /// 归属图标在 `keep` 数组中的下标；非归属项返回 None
+    pub(crate) fn keep_index(&self, index: usize) -> Option<usize> {
+        self.keep[..self.keep_count].binary_search(&(index as u32)).ok()
+    }
+
+    /// 该项所属围栏的有效格子宽高；非归属项返回 None
     pub(crate) fn keep_cell(&self, index: usize) -> Option<(i32, i32)> {
-        let i = self.keep[..self.keep_count].binary_search(&(index as u32)).ok()?;
-        let c = self.keep_cells[i];
+        let c = self.keep_cells[self.keep_index(index)?];
         Some((c[0], c[1]))
+    }
+
+    /// 该项是否被 Explorer 原生排序挪出了自己的围栏格（错位期间不画、不扣面板洞）
+    pub(crate) fn is_keep_displaced(&self, index: usize) -> bool {
+        self.keep_index(index)
+            .is_some_and(|ki| self.keep_displaced[ki])
     }
 
     /// 该归属图标是否被整体隐藏（非当前桌面页围栏的图标）：不绘制、不参与命中
@@ -225,6 +259,12 @@ pub(crate) unsafe fn go_dormant() {
         capture_scratch_release();
         ghost_overlay_destroy_all();
         ghost_timer_kill();
+        let p = shared_ptr();
+        if !p.is_null() {
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).drive_mode), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).drive_count), 0);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).drive_failed), 0);
+        }
     }
 }
 
@@ -258,7 +298,10 @@ pub(crate) unsafe fn owner_alive() -> bool {
 }
 
 pub(crate) const OWNER_TIMER_ID: usize = 0x434F;
-pub(crate) const OWNER_POLL_MS: u32 = 250;
+/// 1s 一拍足够：心跳 1.5s / 超时 8s，主进程被强杀后也只需 1s 内清掉残留画面。
+/// 原先 250ms 会在 explorer 进程里每秒做 4 次 OpenProcess/WaitForSingleObject/CloseHandle，
+/// 长年常驻纯属白烧内核句柄操作。
+pub(crate) const OWNER_POLL_MS: u32 = 1000;
 pub(crate) static OWNER_TIMER_ON: AtomicBool = AtomicBool::new(false);
 
 /// 共享内存里记录的 Corral 可执行文件路径（UTF-16 → String）
@@ -431,22 +474,24 @@ pub(crate) unsafe fn build_snap(lv: HWND, s: &SharedState) -> Snap {
         let kc = (s.keep_count as usize).min(MAX_KEEP);
         // keep / 格子尺寸 / 标志位必须一起按项索引排序，binary_search 才能对上同一颗图标。
         // 绘制热路径（拖动每帧换版本）：用栈上定长数组，不在 explorer UI 线程堆分配
-        let mut keep_items = [(0u32, 0i32, 0i32, 0u8); MAX_KEEP];
+        let mut keep_items = [(0u32, 0i32, 0i32, 0u8, [0i32; 2]); MAX_KEEP];
         for (i, item) in keep_items.iter_mut().enumerate().take(kc) {
             *item = (
                 s.keep[i],
                 s.keep_cell_w[i] as i32,
                 s.keep_cell_h[i] as i32,
                 s.keep_flags[i],
+                s.keep_pos[i],
             );
         }
         let keep_items = &mut keep_items[..kc];
         keep_items.sort_unstable_by_key(|x| x.0);
         let mut any_hidden = false;
-        for (i, &(idx, cw, ch, fl)) in keep_items.iter().enumerate() {
+        for (i, &(idx, cw, ch, fl, pos)) in keep_items.iter().enumerate() {
             snap.keep[i] = idx;
             snap.keep_cells[i] = [cw, ch];
             snap.keep_flags[i] = fl;
+            snap.keep_pos[i] = pos;
             if fl & KEEP_FLAG_HIDDEN != 0 {
                 any_hidden = true;
             }
@@ -507,6 +552,86 @@ pub(crate) unsafe fn load_snap(lv: HWND) -> Arc<Snap> {
     }
 }
 
+/// 只可在 shell UI 线程调用：一次性算好本版本所有归属图标的绘制矩形（含 pins 平移）。
+/// 必须在 UI 线程执行——dock 消息线程跨线程 SendMessageW 到 ListView 会阻塞等 explorer UI 线程。
+pub(crate) unsafe fn compute_keep_rects(lv: HWND, snap: &mut Snap) {
+    unsafe {
+        for ki in 0..snap.keep_count {
+            let idx = snap.keep[ki] as usize;
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let ok = SendMessageW(
+                lv,
+                LVM_GETITEMRECT,
+                Some(WPARAM(idx)),
+                Some(LPARAM(&mut rc as *mut RECT as isize)),
+            )
+            .0 != 0
+                && rc.right > rc.left
+                && rc.bottom > rc.top;
+            if !ok {
+                snap.keep_rects[ki] = [0, 0, 0, 0];
+                continue;
+            }
+            let pin = snap.pin_target(idx);
+            let expect = snap.keep_pos[ki];
+            let need_pos = pin.is_some() || expect[0] != i32::MIN;
+            let (mut dx, mut dy) = (0i32, 0i32);
+            let mut displaced = false;
+            if need_pos {
+                let mut pt = POINT::default();
+                if SendMessageW(
+                    lv,
+                    LVM_GETITEMPOSITION,
+                    Some(WPARAM(idx)),
+                    Some(LPARAM(&mut pt as *mut POINT as isize)),
+                )
+                .0 != 0
+                {
+                    if let Some((tx, ty)) = pin {
+                        dx = tx - pt.x;
+                        dy = ty - pt.y;
+                    }
+                    if expect[0] != i32::MIN
+                        && ((pt.x + dx - expect[0]).abs() > KEEP_POS_TOLERANCE
+                            || (pt.y + dy - expect[1]).abs() > KEEP_POS_TOLERANCE)
+                    {
+                        displaced = true;
+                    }
+                }
+            }
+            snap.keep_displaced[ki] = displaced;
+            snap.keep_rects[ki] = [rc.left + dx, rc.top + dy, rc.right + dx, rc.bottom + dy];
+        }
+        snap.keep_rects_valid = true;
+        snap.keep_rects_tick = GetTickCount64();
+    }
+}
+
+/// 归属图标实际位置与期望位置的容差（像素）：正常落位误差 <= 2px，
+/// Explorer 原生排序一次至少挪动一格（>= 76px），16px 足够区分且不会误伤补间尾段。
+pub(crate) const KEEP_POS_TOLERANCE: i32 = 16;
+/// keep 矩形缓存有效期：拖动期间共享版本每帧都在变，根本用不到 TTL；
+/// 这里兜底「Explorer 自己移动图标且共享版本未变」的情况（原生排序 / 移动补间），
+/// 40ms 让错位检测与命中矩形滞后都压在两三帧内，同时避免每次 WM_NCHITTEST 都发一轮消息。
+pub(crate) const KEEP_RECTS_TTL_MS: u64 = 40;
+
+/// shell UI 线程读取快照：同版本只算一次 keep 矩形并写回缓存，之后整帧绘制与命中测试全走纯内存比较。
+pub(crate) unsafe fn load_snap_ui(lv: HWND) -> Arc<Snap> {
+    unsafe {
+        let mut snap = load_snap(lv);
+        let fresh = snap.keep_rects_valid
+            && GetTickCount64().saturating_sub(snap.keep_rects_tick) <= KEEP_RECTS_TTL_MS;
+        if snap.version != 0 && !fresh {
+            let owned = Arc::make_mut(&mut snap);
+            compute_keep_rects(lv, owned);
+            if let Ok(mut g) = SNAP_CACHE.lock() {
+                *g = Some((snap.version, snap.clone()));
+            }
+        }
+        snap
+    }
+}
+
 pub(crate) unsafe fn touch_msg_tick() {
     unsafe {
         let p = shared_ptr();
@@ -561,6 +686,7 @@ pub(crate) struct DockNames {
     pub(crate) wnd: Vec<u16>,
     pub(crate) msg: Vec<u16>,
     pub(crate) ack: Vec<u16>,
+    pub(crate) changed: Vec<u16>,
 }
 pub(crate) static NAMES: OnceLock<DockNames> = OnceLock::new();
 pub(crate) fn names() -> &'static DockNames {
@@ -579,6 +705,7 @@ pub(crate) fn names() -> &'static DockNames {
             wnd: wide(&n.wnd),
             msg: wide(&n.msg),
             ack: wide(&n.ack),
+            changed: wide(&n.changed),
         }
     })
 }

@@ -349,7 +349,7 @@ pub(super) fn toggle_setting(_hwnd: HWND, st: &mut SettingsState, id: ToggleId) 
             }
         }
         ToggleId::Autostart => {
-            // 开机自启写 HKCU\...\Run 注册表项（与托盘菜单同一套 API）
+            // 开机自启写当前用户的登录时计划任务（与托盘菜单同一套 API）
             let want = !autostart_enabled();
             match set_autostart(want) {
                 Ok(()) => log_info!("开机自启动已{}", if want { "开启" } else { "关闭" }),

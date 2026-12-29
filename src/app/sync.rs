@@ -4,6 +4,16 @@ use super::*;
 
 /// 同目标图标移动提交后的宽限期（毫秒）：Explorer 的移动补间还没走完时不要重复提交
 const MOVE_GRACE_MS: u64 = 900;
+/// 周期兜底全量复核的最小间隔（毫秒）：按时间节流而不是拍数。右键后的快速警戒窗口
+/// 每 120ms 一拍，按拍数（每 4 拍）会变成每 0.48s 全量跨进程读一次整桌图标，
+/// 把 explorer UI 线程打满导致桌面整体发卡；
+/// 兜底复核只需要覆盖 Shell 复位 / 改名这类低频变化，6s 足够。
+const FULL_POLL_INTERVAL_MS: u64 = 6000;
+/// 新自由图标观察窗口内两次全量复核的最小间隔（毫秒）：既能在半秒内捕捉到改名，
+/// 又不会让连续多拍全量读把 explorer 压垮。
+const FREE_WATCH_INTERVAL_MS: u64 = 500;
+/// 新自由图标出现后最多再做几次全量复核（捕捉改名 / 再次变化）
+const FREE_WATCH_TICKS: u8 = 2;
 
 /// 把一次拖放要提交的图标移动拆成两组：
 /// - `slides`：需要 180ms 滑行补间的（从桌面当前位置滑到目标格）；
@@ -69,6 +79,19 @@ fn prune_missing_icons(
     }
     *pending = still_pending;
     changed
+}
+
+/// 本轮 moves 是否走 180ms pins 滑行补间，而不是瞬间提交真实位置。
+/// 拖放落位与桌面图标增删（回收站 / 新建 / 粘贴）引发的补位都要补间；
+/// 启动接管、Explorer 原生排序、还原 / 重连等仍保持瞬移，避免与系统补间打架。
+fn should_slide(
+    initial: bool,
+    from_drop: bool,
+    from_desk_change: bool,
+    external_sort: bool,
+    hook_ready: bool,
+) -> bool {
+    !initial && !external_sort && (from_drop || from_desk_change) && hook_ready
 }
 
 impl App {
@@ -144,6 +167,9 @@ impl App {
         flags: Option<(u32, bool)>,
     ) -> (Vec<u32>, bool) {
         let mut changed = initial;
+        // 消费「桌面增删事件触发的补位动画」标记：只作用于这一次同步，不污染后续轮询
+        let animate = self.animate_rearrange;
+        self.animate_rearrange = false;
         // 留一份上一拍的图标位置：归属状态变化时旧格也要一起标脏，避免残影
         self.last_icon_screen = self.icon_screen.clone();
         // 拖放后的图标滑动补间还在跑（极快的连续拖放 / 其他同步触发）：先落定上一段动画，
@@ -173,6 +199,8 @@ impl App {
             }
             return (Vec::new(), changed);
         };
+        // 记下这次全量读取完成（应用）的时刻：兜底复核 / 新图标观察窗口都按它做时间节流
+        self.last_full_sync = Some(Instant::now());
         let actual: Vec<(i32, String, i32, i32)> = icons
             .into_iter()
             .map(|i| (i.index, i.name, i.x + lv_o.0, i.y + lv_o.1))
@@ -347,9 +375,30 @@ impl App {
             self.cell_h.max(1),
         );
         let mut snap_override: HashMap<String, (i32, i32)> = HashMap::new();
-        // 接管 / 拖放改归属 / 拖动围栏松手后，剩下的快捷方式自动纵向排好，不必手动右键排序；
-        // 纯桌面内拖动自由图标（归属未变）仍走最近空格吸附，不强制重排全桌面
-        let auto_sort = initial || (ownership_changed && drop.is_some()) || self.reflow_free_on_sync;
+        // 自由图标名单相对上一拍变化（桌面新建文件夹 / 复制粘贴到桌面 / 从资源管理器拖入 /
+        // 删除或改名）：Explorer 只会把新图标随手丢在落点或末尾，不能等用户手动排序，
+        // 直接按名称把它们自动排进自由图标队列
+        let free_names: HashSet<String> = actual
+            .iter()
+            .filter(|(_, n, _, _)| !new_expected.contains_key(n))
+            .map(|(_, n, _, _)| n.clone())
+            .collect();
+        let free_changed = !initial && !actual.is_empty() && free_names != self.free_seen;
+        let free_added = drop.is_none()
+            && free_changed
+            && free_names.iter().any(|n| !self.free_seen.contains(n));
+        self.free_seen = free_names;
+        if free_added {
+            // 新建 / 拖入的图标往往还要改名（如「新建文件夹」）：短时内继续做全量复核，
+            // 改名后能按新名字把它排到正确的位置（次数有限且按时间节流，避免连续全量读）
+            self.free_watch_ticks = self.free_watch_ticks.max(FREE_WATCH_TICKS);
+        }
+        // 接管 / 拖放改归属 / 拖动围栏松手 / 桌面自由图标增删改名后，剩下的快捷方式自动纵向排好；
+        // 纯桌面内拖动自由图标（名单未变）仍走最近空格吸附，不强制重排全桌面
+        let auto_sort = initial
+            || (ownership_changed && drop.is_some())
+            || self.reflow_free_on_sync
+            || free_changed;
         self.reflow_free_on_sync = false;
         // 非首次接管且绘制钩子可用：自由图标的重排走避让补间平滑滑过去，不在这里直接瞬移提交
         let avoid_mode = auto_sort
@@ -377,13 +426,16 @@ impl App {
         }
         self.known = actual.iter().map(|(_, n, _, _)| n.clone()).collect();
         if !moves.is_empty() {
-            // 拖放结束（正常挂载态）：先不提交真实位置，改由 pins 把图标从当前位置平滑滑到
+            // 拖放落位 / 桌面图标增删补位：先不提交真实位置，改由 pins 把图标从当前位置平滑滑到
             // 目标格子（180ms ease-out-cubic），动画结束再一次性提交并交给定格像素盖住
-            // Explorer 的移动补间——拖入/拖出/跨围栏换位都不会瞬移或空窗闪烁。
-            let can_slide = !initial
-                && drop.is_some()
-                && crate::dock::active()
-                && self.desk.is_some();
+            // Explorer 的移动补间——拖入/拖出/跨围栏换位/删图标补空位都不瞬移或空窗闪烁。
+            let can_slide = should_slide(
+                initial,
+                drop.is_some(),
+                animate,
+                external_sort,
+                crate::dock::active() && self.desk.is_some(),
+            );
             let mut started = false;
             if can_slide {
                 let now = Instant::now();
@@ -463,22 +515,52 @@ impl App {
         false
     }
 
-    /// 1500ms 轮询的轻量预检：桌面图标数量变了、归属图标偏离期望位置，或每 4 拍
-    /// （约 6s）做一次完整复核兜底（改名/排序变化/Shell 复位），才做全量跨进程读取。
+    /// 距上次成功应用全量同步过去了多少毫秒（从未同步过时视为很久以前）
+    fn full_poll_age_ms(&self, now: Instant) -> u64 {
+        match self.last_full_sync {
+            Some(t) => now.saturating_duration_since(t).as_millis().min(u64::MAX as u128) as u64,
+            None => u64::MAX,
+        }
+    }
+
+    /// 1500ms 轮询的轻量预检（后台线程不可用时的同步兜底）：桌面图标数量变了、归属图标偏离
+    /// 期望位置，或距上次全量同步超过 6s（时间节流，不随轮询频率加速），才做全量跨进程读取。
     pub fn poll_sync_needed(&mut self) -> bool {
-        self.poll_ticks = self.poll_ticks.wrapping_add(1);
         let Some(d) = self.desk.as_ref() else { return false };
         let Some(count) = d.icon_count() else { return false };
-        count != self.known.len() || self.poll_ticks.is_multiple_of(4) || self.owned_sync_needed()
+        count != self.known.len()
+            || self.full_poll_age_ms(Instant::now()) >= FULL_POLL_INTERVAL_MS
+            || self.owned_sync_needed()
     }
 
     /// 异步轮询预检的输入收集（纯内存）：节拍计数 + 需要复核位置的归属图标清单。
     /// 实际向 explorer 的查询由后台桌面 I/O 线程完成，主线程绝不阻塞。
     pub fn prepare_poll_spec(&mut self) -> Option<PollSpec> {
         self.desk.as_ref()?;
-        self.poll_ticks = self.poll_ticks.wrapping_add(1);
-        let force_full = self.poll_ticks.is_multiple_of(4);
-        let (immediate, owned) = self.owned_probe_inputs();
+        let now = Instant::now();
+        let age = self.full_poll_age_ms(now);
+        // 全量复核一律按「距上次全量同步的毫秒数」节流：
+        // 右键菜单后的 120ms 快速警戒窗口里只做轻量预检（数量 + 归属图标位置），
+        // 绝不在每拍都去跨进程读整桌图标——那会把 explorer UI 线程打满，桌面整体发卡。
+        // 新自由图标观察窗口（新建 / 改名）同样限制为最多每 500ms 一次全量。
+        let watch = self.free_watch_ticks > 0 && age >= FREE_WATCH_INTERVAL_MS;
+        let force_full = age >= FULL_POLL_INTERVAL_MS || watch;
+        if watch {
+            self.free_watch_ticks -= 1;
+        }
+        let (immediate, mut owned) = self.owned_probe_inputs();
+        // 周期兜底 / 右键警觉的轻量预检只用来发现「成批位移」（Explorer 原生排序、Shell 复位）：
+        // 从归属图标里均匀抽 8 颗就够，不必每拍把几十颗归属图标逐个跨进程查位置。
+        // 右键警觉窗口是 120ms/拍，全量查会把 explorer UI 线程的跨进程请求打满，桌面整体发卡；
+        // 落位后的逐颗确认仍走 `prepare_owned_probe`（全量 owned 列表）。
+        const POLL_OWNED_SAMPLE: usize = 8;
+        if owned.len() > POLL_OWNED_SAMPLE {
+            let n = owned.len();
+            let sampled: Vec<(i32, i32, i32)> = (0..POLL_OWNED_SAMPLE)
+                .map(|k| owned[k * n / POLL_OWNED_SAMPLE])
+                .collect();
+            owned = sampled;
+        }
         Some(PollSpec { known_len: self.known.len(), immediate, force_full, owned })
     }
 
@@ -837,6 +919,17 @@ mod tests {
         let (slides, direct) = split_slide_moves(&[(0, 101, 101)], &actual, |_, _| false, Instant::now());
         assert!(slides.is_empty());
         assert_eq!(direct, vec![(0, 101, 101)]);
+    }
+
+    #[test]
+    fn should_slide_covers_drop_and_desk_change_but_not_startup_or_sort() {
+        let hook = true;
+        assert!(!should_slide(true, false, false, false, hook), "启动接管必须瞬移");
+        assert!(!should_slide(false, false, false, false, hook), "普通轮询不触发补间");
+        assert!(!should_slide(false, true, false, true, hook), "原生排序时不能自己补间");
+        assert!(!should_slide(false, false, true, false, false), "钩子不可用时降级瞬移");
+        assert!(should_slide(false, true, false, false, hook), "拖放落位走补间");
+        assert!(should_slide(false, false, true, false, hook), "桌面增删补位走补间");
     }
 
     #[test]

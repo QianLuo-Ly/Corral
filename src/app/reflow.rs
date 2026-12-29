@@ -127,7 +127,9 @@ impl App {
                 };
                 let painted = crate::dock::painted_version();
                 let reached = painted.wrapping_sub(ver) as i32 >= 0;
-                if !reached && started.elapsed().as_millis() < SLIDE_HOLD_MAX_MS as u128 {
+                // 驱动模式下 painted 只代表面板/裁剪画完；真实图标位置还要等 DLL 消费到最新一帧
+                let settled = reached && crate::dock::drive_settled();
+                if !settled && started.elapsed().as_millis() < SLIDE_HOLD_MAX_MS as u128 {
                     more = true;
                 } else {
                     // 动画收尾：提交真实位置再撤 pins，由钩子的定格像素覆盖 Explorer 的移动补间

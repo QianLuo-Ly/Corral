@@ -1,8 +1,13 @@
 //! 重绘驱动：无效区累积、延迟补画、消息窗口过程。
 
 use crate::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 // ---------------------------------------------------------------- 重绘 & 消息窗口（DLL 自己的线程）
+
+/// Explorer 早期加载时等待 DefView / ListView 就绪的子类化重试定时器
+pub(crate) const INSTALL_RETRY_TIMER_ID: usize = 0x494E;
+static INSTALL_RETRY_LEFT: AtomicU32 = AtomicU32::new(600); // 最多重试 60 秒
 
 /// 把「钉住图标」的真实项矩形与平移后的目标矩形都标成无效。
 ///
@@ -165,6 +170,18 @@ pub(crate) unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wparam: WPAR
             PostQuitMessage(0);
             return LRESULT(0);
         }
+        if msg == WM_TIMER && wparam.0 == INSTALL_RETRY_TIMER_ID {
+            if INSTALLED.load(Ordering::Acquire) {
+                let _ = KillTimer(Some(hwnd), INSTALL_RETRY_TIMER_ID);
+                clear_install_hook();
+            } else if INSTALL_RETRY_LEFT.fetch_sub(1, Ordering::AcqRel) > 0 {
+                install_on_ui_thread();
+            } else {
+                let _ = KillTimer(Some(hwnd), INSTALL_RETRY_TIMER_ID);
+                clear_install_hook();
+            }
+            return LRESULT(0);
+        }
         if msg == WM_TIMER && wparam.0 == PAINT_RETRY_TIMER_ID {
             // 补画重试：Explorer 尚未恢复重绘、或刚恢复还在自己刷新就等下一拍
             let ready = !REDRAW_OFF.load(Ordering::Acquire)
@@ -183,10 +200,19 @@ pub(crate) unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wparam: WPAR
                 let lv_raw = LV.load(Ordering::Acquire);
                 if lv_raw != 0 {
                     let lv = HWND(lv_raw as *mut c_void);
-                    // 走和协议脏区重绘相同的路径：Invalidate + UpdateWindow，ListView 会走
-                    // 常规双缓冲绘制（ITEMPREPAINT），长标签由它自己收成 2 行省略号
-                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(lv), None, false);
-                    let _ = UpdateWindow(lv);
+                    // 只补画异常帧里真正有问题的几块（长标签溢出格子的项 / 钉住项），
+                    // 走和协议脏区重绘相同的路径：InvalidateRect + UpdateWindow，
+                    // ListView 会走常规双缓冲绘制（ITEMPREPAINT），长标签由它自己收成 2 行省略号
+                    let rects: Vec<RECT> = match LABEL_FIX_RECTS.lock() {
+                        Ok(mut g) => std::mem::take(&mut *g),
+                        Err(_) => Vec::new(),
+                    };
+                    if !rects.is_empty() {
+                        for r in &rects {
+                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(lv), Some(r), false);
+                        }
+                        let _ = UpdateWindow(lv);
+                    }
                 }
             }
             return LRESULT(0);
@@ -233,30 +259,28 @@ pub(crate) unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wparam: WPAR
                 return LRESULT(0);
             }
             let lv = HWND(lv_raw as *mut c_void);
-            let mut painted = 0u32;
-            let mut deferred = false;
-            for it in 0..3 {
-                let _ = it;
-                let Some(s) = read_shared() else { break };
-                let ver = s.version;
-                if has_dirty(&s) && !redraw_now(lv, &s) {
-                    deferred = true;
-                    break;
-                }
-                painted = ver;
-                // 画的过程中 Corral 又更新了（下一帧）：立刻按最新状态再画一次
-                let cur = read_shared().map(|x| x.version).unwrap_or(ver);
-                if cur == ver {
-                    break;
+            // 每次通知只画一遍：绘制期间 Corral 又推进了新版本时，新的通知消息已经排在队列里，
+            // 由下一次消息处理合并成「直接画最新状态」。原来在这里原地 for 0..3 连续补画，
+            // 每补一次都是一次跨线程同步 UpdateWindow，动画（16ms/帧）时会把 explorer 的
+            // UI 线程钉在重复绘制旧帧上，鼠标输入和其它窗口跟着发卡。
+            let Some(s) = read_shared() else { return LRESULT(0) };
+            // 进程内位置驱动：还有没被 DLL 应用的位置帧时，先把 kick 投给 shell UI 线程推进真实图标位置，
+            // 等 drive_tick 消费完再把重绘请求投回来。位置推进之前先重绘只会画出旧位置、下一拍再跳一下。
+            if INSTALLED.load(Ordering::Acquire) && drive_pending(&s) {
+                let kick = DRIVE_KICK_MSG_ID.load(Ordering::Acquire);
+                if kick != 0 {
+                    let _ = PostMessageW(Some(lv), kick, WPARAM(0), LPARAM(0));
+                    return LRESULT(0);
                 }
             }
-            if deferred {
+            let ver = s.version;
+            if has_dirty(&s) && !redraw_now(lv, &s) {
                 // 推迟的请求不能回执：回执会让 Corral 清掉脏区，等重绘恢复后定时器再补画
                 return LRESULT(0);
             }
-            if painted != 0 {
-                PAINTED_VER.store(painted, Ordering::Release);
-                write_painted(painted);
+            if ver != 0 {
+                PAINTED_VER.store(ver, Ordering::Release);
+                write_painted(ver);
                 write_last_clip_tick();
                 let Some(s) = read_shared() else { return LRESULT(0) };
                 let ack = s.ack_hwnd;
@@ -265,7 +289,7 @@ pub(crate) unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wparam: WPAR
                     let _ = PostMessageW(
                         Some(HWND(ack as *mut c_void)),
                         id,
-                        WPARAM(painted as usize),
+                        WPARAM(ver as usize),
                         LPARAM(0),
                     );
                 }

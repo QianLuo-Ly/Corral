@@ -14,17 +14,17 @@ fn is_system_icon_name(name: &str) -> bool {
     )
 }
 
-/// 自由图标排序比较器：系统虚拟图标在最前（彼此保持原相对顺序，依赖稳定排序）；
-/// 其余用 Explorer 同款 `StrCmpLogicalW` 全局排序（数字自然序、中文按拼音、英文在前）。
+/// 自由图标排序比较器：系统虚拟图标在最前，组内同样按名称排（`StrCmpLogicalW`，
+/// 中文拼音序 此电脑 < 回收站）；其余与 Explorer「按名称」一致（数字自然序、中文按拼音、英文在前）。
 /// **绝不能按 ListView 项索引排**：桌面是「系统项 + 公共桌面 + 用户桌面」合并视图，
 /// 项索引只是各来源目录内部的枚举顺序（公共桌面整组在前、用户桌面整组在后），
-/// 按它排会把 Corral / geek.exe 排到微信后面。
+/// 按它排会把 Corral / geek.exe 排到微信后面；系统项之间若返回 Equal 靠稳定排序，
+/// 也会沿用桌面默认的「回收站、此电脑」枚举序，导致回收站永远压在左上角第一格。
 pub(crate) fn free_icon_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     match (is_system_icon_name(a), is_system_icon_name(b)) {
-        (true, true) => std::cmp::Ordering::Equal,
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
-        (false, false) => super::sort::name_cmp(a, b),
+        _ => super::sort::name_cmp(a, b),
     }
 }
 
@@ -265,7 +265,7 @@ impl App {
             .filter(|(_, n, _, _)| !owned_expected.contains_key(n.as_str()))
             .cloned()
             .collect();
-        if free.len() < 2 {
+        if free.is_empty() {
             return;
         }
         free.sort_by(|a, b| free_icon_cmp(&a.1, &b.1));
@@ -680,17 +680,35 @@ mod tests {
     }
 
     #[test]
+    fn reflow_free_icons_places_single_new_icon() {
+        let mut a = app_with(vec![]);
+        a.cell_w = 76;
+        a.cell_h = 100;
+        a.screen = (228, 300);
+        a.work_area = (0, 0, 228, 300);
+        // 桌面上只剩一颗自由图标（比如新拷贝进来的文件）：也要排回首格，不能停在 Explorer 随手丢的位置
+        let actual = vec![(0, "新建文件夹".to_string(), 500, 300)];
+        let mut moves = Vec::new();
+        let mut ov = HashMap::new();
+        a.reflow_free_icons(&actual, &HashMap::new(), &mut moves, &mut ov);
+        assert_eq!(ov.get("新建文件夹"), Some(&(14, 0)));
+        assert_eq!(moves, vec![(0, 14, 0)]);
+    }
+
+    #[test]
     fn reflow_free_icons_keeps_system_icons_first_and_sorts_globally_by_name() {
         let mut a = app_with(vec![]);
         a.cell_w = 76;
         a.cell_h = 100;
         a.screen = (228, 500);
         a.work_area = (0, 0, 228, 500);
-        // 真实桌面：此电脑 / 回收站是系统虚拟项；公共桌面整组排在用户桌面整组前面（ListView 项索引），
-        // 但「按名称排序」必须把所有自由图标合并后按名称排：系统项最前，随后 2026... < AI 空间 < Argus
+        // 真实桌面：此电脑 / 回收站是系统虚拟项；桌面默认布局里回收站排在前面，ListView 项索引
+        // 里也常是回收站在前。公共桌面整组排在用户桌面整组前面（ListView 项索引），
+        // 但「按名称排序」必须把所有自由图标合并后按名称排：系统项最前（组内名称序
+        // 此电脑 < 回收站），随后 2026... < AI 空间 < Argus
         let actual = vec![
-            (0, "此电脑".to_string(), 14, 702),
-            (1, "回收站".to_string(), 90, 102),
+            (0, "回收站".to_string(), 90, 102),
+            (1, "此电脑".to_string(), 14, 702),
             (2, "AI 空间".to_string(), 14, 2),
             (3, "Argus".to_string(), 14, 102),
             (4, "2026年度工作总结-刘煜.docx".to_string(), 1086, 10),

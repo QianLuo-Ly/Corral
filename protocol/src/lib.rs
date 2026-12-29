@@ -18,6 +18,8 @@ pub struct Names {
     pub msg: String,
     /// 「已重绘」回执消息名
     pub ack: String,
+    /// 桌面图标增删事件通知消息名（DLL → 主程序）
+    pub changed: String,
 }
 
 pub const SHARED_SUFFIX: &str = "Local\\CorralDockShared";
@@ -25,6 +27,8 @@ pub const WND_SUFFIX: &str = "CorralDockWnd";
 pub const MSG_SUFFIX: &str = "CorralDockClipChanged-3F2A";
 /// 回执消息的注册名 = 裁剪通知消息名 + 这个后缀
 pub const ACK_SUFFIX: &str = "-Ack";
+/// 桌面图标增删事件通知消息名后缀
+pub const DESK_CHANGED_SUFFIX: &str = "-DeskChanged";
 
 /// 按 DLL 文件名（不含扩展名）推导各类名字
 pub fn names_for(stem: &str) -> Names {
@@ -35,6 +39,7 @@ pub fn names_for(stem: &str) -> Names {
             wnd: WND_SUFFIX.to_string(),
             msg: MSG_SUFFIX.to_string(),
             ack: format!("{MSG_SUFFIX}{ACK_SUFFIX}"),
+            changed: format!("{MSG_SUFFIX}{DESK_CHANGED_SUFFIX}"),
         };
     }
     Names {
@@ -42,6 +47,7 @@ pub fn names_for(stem: &str) -> Names {
         wnd: format!("{WND_SUFFIX}_{stem}"),
         msg: format!("{MSG_SUFFIX}_{stem}"),
         ack: format!("{MSG_SUFFIX}_{ACK_SUFFIX}_{stem}"),
+        changed: format!("{MSG_SUFFIX}{DESK_CHANGED_SUFFIX}_{stem}"),
     }
 }
 
@@ -58,7 +64,7 @@ pub const MAX_PINS: usize = 64;
 pub const MAX_KEEP: usize = 256;
 /// 一次重绘请求最多带多少块脏矩形
 pub const MAX_DIRTY: usize = 32;
-/// `"CRL6"`（布局版本 6：keep 新增逐项标志位 `keep_flags`，标记非当前页整项隐藏的归属图标）
+/// `"CRL6"`（布局版本 6：裁剪 / 钉子 / 面板 / 归属图标 / 隐藏箭头，全部绘制描述）
 pub const MAGIC: u32 = 0x4352_4C36;
 /// `keep_flags` 标志位：该项属于非当前桌面页的围栏，整项隐藏（不绘制、不参与命中）
 pub const KEEP_FLAG_HIDDEN: u8 = 1;
@@ -176,6 +182,31 @@ pub struct SharedState {
     /// 非 0 = 隐藏桌面快捷方式箭头：DLL 把桌面 ListView 项状态里的 overlay 位（0xF00，
     /// 索引等于 SHGetIconOverlayIndexW(NULL, IDO_SHGIOI_LINK)）清零，关闭 / 退出时写回。
     pub hide_arrows: u32,
+
+    // ---- 进程内位置驱动（布局版本 7）：图标位置权威从主进程搬进 explorer 内的 dock DLL ----
+    // 追加在结构末尾，旧版 DLL 按旧布局读取时不会越界，天然向前兼容。
+    /// 0 = 旧路径（pins 骗绘制 + ghost 定格），1 = DLL 进程内逐帧推进真实图标位置。
+    /// DLL 在无法获取进程内 IFolderView 或位置读回持续偏离时自动置 drive_failed 并回退。
+    pub drive_mode: u32,
+    /// 主程序每发布一帧新位置 +1；DLL 只处理比 drive_done_seq 更新的帧。
+    pub drive_seq: u32,
+    /// 本帧要推进的图标数量（<= MAX_PINS）
+    pub drive_count: u32,
+    /// DLL 已应用的帧序号（诊断 / 回退判定）
+    pub drive_done_seq: u32,
+    /// 非 0 = DLL 判定进程内位置驱动不可用，主程序应切回旧路径
+    pub drive_failed: u32,
+    pub _pad_drive: u32,
+    /// 逐帧真实位置 (ListView 项索引, 目标客户区 x, 目标客户区 y)
+    pub drive_items: [[i32; 3]; MAX_PINS],
+
+    // ---- 归属图标期望位置校验（布局版本 7）：挡住 Explorer 原生排序瞬间的全体暴露 ----
+    /// 与 `keep` 下标一一对应的归属图标期望客户区坐标 (x, y)，即 `LVM_GETITEMPOSITION` 的值。
+    /// `[i32::MIN, i32::MIN]` = 该项不校验（拖动 / 补间 / 驱动模式，位置由其它机制负责）。
+    /// 静止态下 Explorer 原生「排序方式」会把归属图标一起挪到桌面网格，而 `keep` 仅按项索引放行，
+    /// 导致所有归属图标在桌面网格上短暂暴露。DLL 比对实际位置与这里，错位时跳过绘制，
+    /// 等主程序把它们归位后自然恢复，不新增任何事件源或原生消息拦截。
+    pub keep_pos: [[i32; 2]; MAX_KEEP],
 }
 
 /// 共享内存头（SharedState）对齐后的字节数，图像区从这里开始

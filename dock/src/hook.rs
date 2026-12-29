@@ -6,25 +6,191 @@ use crate::*;
 pub(crate) static SPECIAL_WINDOW_DC_FRAME: AtomicBool = AtomicBool::new(false);
 /// 标记「等当前绘制帧结束后补一次常规重绘」，把溢出格子的长标签收回成 2 行省略号
 pub(crate) static LABEL_FIX_PENDING: AtomicBool = AtomicBool::new(false);
+/// 待补画的矩形（ListView 客户区坐标）：只包含「长标签溢出格子的归属项」与「当前钉住的项」。
+/// 原实现无条件整面 InvalidateRect：拖放收尾时 Explorer 用窗口 DC 刷新一次桌面就会触发
+/// 整屏重绘，表现为整个桌面闪一下；改成按矩形精确补画。
+pub(crate) static LABEL_FIX_RECTS: Mutex<Vec<RECT>> = Mutex::new(Vec::new());
 /// 上次安排标签补救重绘的时刻：防止异常情况下连续窗口 DC 帧把重绘打成死循环
 pub(crate) static LABEL_FIX_AT: AtomicU64 = AtomicU64::new(0);
 pub(crate) const LABEL_FIX_TIMER_ID: usize = 0x4C46;
 pub(crate) const LABEL_FIX_MS: u32 = 40;
 
-/// 当前绘制帧结束后，由 dock 消息窗口的定时器补一次整面刷新（不在绘制回调里重入 UpdateWindow）
-pub(crate) unsafe fn schedule_label_fix() {
+/// 当前绘制帧结束后，由 dock 消息窗口的定时器补一次常规自绘（不在绘制回调里重入 UpdateWindow）
+pub(crate) unsafe fn schedule_label_fix(rects: Vec<RECT>) {
     unsafe {
+        if rects.is_empty() {
+            return;
+        }
         let now = GetTickCount64();
         let last = LABEL_FIX_AT.load(Ordering::Relaxed);
         if now.saturating_sub(last) < 400 {
             return;
         }
         LABEL_FIX_AT.store(now, Ordering::Relaxed);
+        if let Ok(mut g) = LABEL_FIX_RECTS.lock() {
+            *g = rects;
+        }
         LABEL_FIX_PENDING.store(true, Ordering::Release);
         let dock = DOCK_WND.load(Ordering::Acquire);
         if dock != 0 {
             let _ = SetTimer(Some(HWND(dock as *mut c_void)), LABEL_FIX_TIMER_ID, LABEL_FIX_MS, None);
         }
+    }
+}
+
+/// 该项当前绘制的坐标平移量（钉子平移）：返回 (dx, dy)，0 表示按真实位置绘制。
+pub(crate) unsafe fn item_shift(lv: HWND, snap: &Snap, idx: usize) -> (i32, i32) {
+    unsafe {
+        let Some((tx, ty)) = snap.pin_target(idx) else { return (0, 0) };
+        let mut pt = POINT::default();
+        let got = SendMessageW(
+            lv,
+            LVM_GETITEMPOSITION,
+            Some(WPARAM(idx)),
+            Some(LPARAM(&mut pt as *mut POINT as isize)),
+        )
+        .0 != 0;
+        if !got {
+            return (0, 0);
+        }
+        (tx - pt.x, ty - pt.y)
+    }
+}
+
+/// 第 `ki` 个归属图标含钉子平移后的项矩形（ListView 客户区坐标）。
+/// 正常走 UI 线程按版本缓存的 `keep_rects`；缓存缺失时退回实时查询，保证不漏画/不误穿透。
+pub(crate) unsafe fn keep_rect(lv: HWND, snap: &Snap, ki: usize) -> Option<RECT> {
+    // Explorer 原生排序把归属图标挪出围栏格：不画它，也不给面板扣洞
+    if snap.keep_displaced[ki] {
+        return None;
+    }
+    if snap.keep_rects_valid {
+        let a = snap.keep_rects[ki];
+        return (a[2] > a[0] && a[3] > a[1]).then_some(RECT {
+            left: a[0],
+            top: a[1],
+            right: a[2],
+            bottom: a[3],
+        });
+    }
+    unsafe {
+        let idx = snap.keep[ki] as usize;
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let ok = SendMessageW(
+            lv,
+            LVM_GETITEMRECT,
+            Some(WPARAM(idx)),
+            Some(LPARAM(&mut rc as *mut RECT as isize)),
+        )
+        .0 != 0
+            && rc.right > rc.left
+            && rc.bottom > rc.top;
+        if !ok {
+            return None;
+        }
+        let (dx, dy) = item_shift(lv, snap, idx);
+        Some(shift_rect(rc, dx, dy))
+    }
+}
+
+/// 窗口 DC 默认绘制帧（不走 ITEMPREPAINT）需要补画的最小矩形集合：
+/// - 归属图标里长标签溢出格子的项：按「整项 ∪ 格子」标脏，下一帧常规自绘把标签收成 2 行省略号；
+/// - 当前钉住（拖动补间 / 拖放滑动 / 自由图标避让）的项：真实矩形 + 平移后目标矩形都标脏，
+///   下一帧常规自绘才会按 pins 把它们画到目标位置。
+/// 全部都没有时返回空集合：绝不能无条件整面无效化（那会在每次窗口 DC 帧后把整个桌面重画一遍）。
+pub(crate) unsafe fn special_frame_fix_rects(lv: HWND, snap: &Snap) -> Vec<RECT> {
+    unsafe {
+        let mut out: Vec<RECT> = Vec::new();
+        let item_rect = |spec: usize| -> Option<RECT> {
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let ok = SendMessageW(
+                lv,
+                LVM_GETITEMRECT,
+                Some(WPARAM(spec)),
+                Some(LPARAM(&mut rc as *mut RECT as isize)),
+            )
+            .0 != 0;
+            (ok && rc.right > rc.left && rc.bottom > rc.top).then_some(rc)
+        };
+        let pin_shift = |spec: usize| -> (i32, i32) {
+            let Some((tx, ty)) = snap.pin_target(spec) else { return (0, 0) };
+            let mut pt = POINT::default();
+            let got = SendMessageW(
+                lv,
+                LVM_GETITEMPOSITION,
+                Some(WPARAM(spec)),
+                Some(LPARAM(&mut pt as *mut POINT as isize)),
+            )
+            .0 != 0;
+            if got { (tx - pt.x, ty - pt.y) } else { (0, 0) }
+        };
+        // 归属图标：长标签高度超出所属格子才需要补画
+        for ki in 0..snap.keep_count {
+            if snap.keep_hidden_at(ki) {
+                continue;
+            }
+            let cw = snap.keep_cells[ki][0];
+            let ch = snap.keep_cells[ki][1];
+            if cw <= 0 || ch <= 0 {
+                continue;
+            }
+            let Some(t) = keep_rect(lv, snap, ki) else { continue };
+            if t.bottom <= t.top + ch {
+                continue;
+            }
+            // 覆盖整项 + 所属格子（水平以项中心对齐格子），确保旧溢出笔画被完整重绘掉
+            let cx = (t.left + t.right) / 2;
+            out.push(RECT {
+                left: (cx - cw / 2).min(t.left),
+                top: t.top,
+                right: (cx + cw - cw / 2).max(t.right),
+                bottom: t.bottom.max(t.top + ch),
+            });
+        }
+        // 钉住项：真实项矩形让 ListView 把该项纳入绘制，平移后的目标矩形让像素落在更新区内
+        for pi in 0..snap.pin_count {
+            let spec = snap.pins[pi][0];
+            if spec < 0 {
+                continue;
+            }
+            let spec = spec as usize;
+            let Some(item) = item_rect(spec) else { continue };
+            let (dx, dy) = pin_shift(spec);
+            out.push(item);
+            if dx != 0 || dy != 0 {
+                out.push(shift_rect(item, dx, dy));
+            }
+        }
+        out
+    }
+}
+
+/// ListView 增删项通知（`LVN_FIRST` = -100）
+/// 注意：桌面列表是 `LVS_OWNERDATA` 虚拟列表，增删 / 刷新并不发送插入 / 删除项通知，
+/// 也不会走 `LVM_INSERTITEMW` / `LVM_DELETEITEM`，只有 `LVM_SETITEMCOUNT` 会随项数变化发出。
+const LVN_INSERTITEM: u32 = (-100i32 - 2) as u32;
+const LVN_DELETEITEM: u32 = (-100i32 - 3) as u32;
+const LVM_SETITEMCOUNT: u32 = 0x102F;
+
+/// 桌面图标增删时立刻唤醒主程序做一次同步，不再等 1500ms 低频轮询。
+/// 只发一条 PostMessage：shell UI 线程不做任何跨线程查询 / 重绘，杜绝拖慢 Explorer。
+pub(crate) unsafe fn notify_desk_changed() {
+    unsafe {
+        let now = GetTickCount64();
+        if now.saturating_sub(DESK_CHANGED_AT.load(Ordering::Relaxed)) < 80 {
+            return;
+        }
+        let id = DESK_CHANGED_MSG_ID.load(Ordering::Acquire);
+        let p = shared_ptr();
+        if id == 0 || p.is_null() {
+            return;
+        }
+        let ack = std::ptr::read_volatile(std::ptr::addr_of_mut!((*p).ack_hwnd));
+        if ack == 0 {
+            return;
+        }
+        DESK_CHANGED_AT.store(now, Ordering::Relaxed);
+        let _ = PostMessageW(Some(HWND(ack as *mut c_void)), id, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -54,6 +220,13 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                 }
                 return ret;
             }
+            if hdr.code == LVN_INSERTITEM || hdr.code == LVN_DELETEITEM {
+                let lv_raw = LV.load(Ordering::Acquire);
+                if lv_raw != 0 && hdr.hwndFrom.0 as isize == lv_raw {
+                    notify_desk_changed();
+                }
+                return ret;
+            }
         }
         if !shared_fresh() {
             go_dormant();
@@ -80,23 +253,71 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                 std::ptr::eq(windows::Win32::Graphics::Gdi::WindowFromDC(cd.nmcd.hdc).0, lv.0);
             SPECIAL_WINDOW_DC_FRAME.store(special, Ordering::Release);
             if special {
-                let snap = load_snap(lv);
+                let snap = load_snap_ui(lv);
                 if let Ok(mut ft) = FRAME_TARGETS.lock() {
                     ft.clear();
+                }
+                // Explorer 默认绘制不走 ITEMPREPAINT：把被原生排序挪出围栏格的归属图标
+                // 从这一帧的 DC 裁剪里扣掉，避免全体图标在桌面网格上短暂暴露；
+                // POSTPAINT 开头按 CLIP_ACTIVE / SAVED_DC 恢复。
+                let displaced = (0..snap.keep_count).any(|ki| snap.keep_displaced[ki]);
+                if displaced {
+                    let sd = SaveDC(cd.nmcd.hdc);
+                    if sd != 0 {
+                        let mut wo = POINT::default();
+                        let _ = windows::Win32::Graphics::Gdi::GetWindowOrgEx(cd.nmcd.hdc, &mut wo);
+                        let hide = CreateRectRgn(0, 0, 0, 0);
+                        let tmp = CreateRectRgn(0, 0, 0, 0);
+                        for ki in 0..snap.keep_count {
+                            if !snap.keep_displaced[ki] {
+                                continue;
+                            }
+                            let a = snap.keep_rects[ki];
+                            if a[2] <= a[0] || a[3] <= a[1] {
+                                continue;
+                            }
+                            add_rect_rgn_reuse(
+                                hide,
+                                tmp,
+                                RECT {
+                                    left: a[0] - wo.x,
+                                    top: a[1] - wo.y,
+                                    right: a[2] - wo.x,
+                                    bottom: a[3] - wo.y,
+                                },
+                            );
+                        }
+                        if !hide.0.is_null() {
+                            let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(cd.nmcd.hdc, Some(hide), RGN_DIFF);
+                            let _ = DeleteObject(HGDIOBJ(hide.0));
+                        }
+                        if !tmp.0.is_null() {
+                            let _ = DeleteObject(HGDIOBJ(tmp.0));
+                        }
+                        SAVED_DC.store(sd, Ordering::Relaxed);
+                        CLIP_ACTIVE.store(true, Ordering::Relaxed);
+                    } else {
+                        CLIP_ACTIVE.store(false, Ordering::Relaxed);
+                    }
+                } else {
+                    CLIP_ACTIVE.store(false, Ordering::Relaxed);
                 }
                 if let Ok(mut g) = SNAP.lock() {
                     *g = Some(snap);
                 }
-                CLIP_ACTIVE.store(false, Ordering::Relaxed);
                 return LRESULT(ret.0 | CDRF_NOTIFYPOSTPAINT as isize);
             }
             // 一帧开始：抓一份一致的隐藏矩形 / 钉子 / 面板快照，整帧绘制都按它来；
             // 先在同一 DC 上画面板，再把「可见区」设成整帧的全局裁剪区：
             // 之后 Explorer 画的图标、标签文字、光晕等一律只在面板没盖住的地方出现
-            let snap = load_snap(lv);
+            let snap = load_snap_ui(lv);
             let hdc = cd.nmcd.hdc;
             draw_panels(lv, hdc, &snap);
-            if snap.pin_count == 0 && snap.panel_count > 0 && GHOST_ANY.load(Ordering::Relaxed) {
+            if !drive_active()
+                && snap.pin_count == 0
+                && snap.panel_count > 0
+                && GHOST_ANY.load(Ordering::Relaxed)
+            {
                 let expired = GetTickCount64().saturating_sub(GHOST_TICK.load(Ordering::Relaxed)) > GHOST_GRACE_MS;
                 if let Ok(mut gs) = GHOSTS.lock() {
                     if expired {
@@ -104,7 +325,7 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                         GHOST_ANY.store(false, Ordering::Relaxed);
                     } else {
                         for g in gs.iter() {
-                            if !snap.fully_hidden(&g.rect) {
+                            if !snap.fully_hidden(&g.rect) && !item_selected(lv, g.spec) {
                                 draw_ghost_rect(hdc, g);
                             }
                         }
@@ -157,34 +378,7 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                                 // 非当前页围栏的归属图标不可见，不能从面板覆盖区里给它们挖洞
                                 continue;
                             }
-                            let idx = snap.keep[ki] as usize;
-                            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                            let ok = SendMessageW(
-                                lv,
-                                LVM_GETITEMRECT,
-                                Some(WPARAM(idx)),
-                                Some(LPARAM(&mut rc as *mut RECT as isize)),
-                            )
-                            .0 != 0;
-                            if !ok || rc.right <= rc.left || rc.bottom <= rc.top {
-                                continue;
-                            }
-                            let (mut dx, mut dy) = (0i32, 0i32);
-                            if let Some((tx, ty)) = snap.pin_target(idx) {
-                                let mut pt = POINT::default();
-                                let got = SendMessageW(
-                                    lv,
-                                    LVM_GETITEMPOSITION,
-                                    Some(WPARAM(idx)),
-                                    Some(LPARAM(&mut pt as *mut POINT as isize)),
-                                )
-                                .0 != 0;
-                                if got {
-                                    dx = tx - pt.x;
-                                    dy = ty - pt.y;
-                                }
-                            }
-                            let t = shift_rect(rc, dx, dy);
+                            let Some(t) = keep_rect(lv, &snap, ki) else { continue };
                             add_rect_rgn_reuse(
                                 keep_rgn,
                                 tmp_rgn,
@@ -213,7 +407,7 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                     let _ = DeleteObject(HGDIOBJ(cov.0));
                 }
             }
-            if snap.pin_count > 0 {
+            if !drive_active() && snap.pin_count > 0 {
                 // 取走而非 clone（拖动每帧 POSTPAINT 都走这里），结束时清空把容量还回去复用
                 let mut targets = match FRAME_TARGETS.lock() {
                     Ok(mut g) => std::mem::take(&mut *g),
@@ -256,10 +450,12 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                 }
             }
             if special_frame {
-                // 不管有没有长名字都补一次常规重绘：窗口 DC 帧的标签排版不可控（长文件名会铺成
-                // 5 行以上），而常规帧由 Explorer 自己把标签收进 2 行 + 省略号。该帧只在
-                // Explorer 自己整面刷新时出现，补一次重绘开销可接受。
-                schedule_label_fix();
+                // 窗口 DC 帧的标签排版不可控（长文件名会铺成 5 行以上），钉子绘制也不生效：
+                // 只针对「溢出格子的归属项」「当前钉住项」补一次常规自绘，不做整面重绘
+                let rects = special_frame_fix_rects(lv, &snap);
+                if !rects.is_empty() {
+                    schedule_label_fix(rects);
+                }
             }
             return ret;
         }
@@ -274,9 +470,12 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                 return ret;
             }
             let spec = cd.nmcd.dwItemSpec;
+            // CDIS_SELECTED：选中高亮由 Explorer 独立图层按项的真实位置绘制，不跟随
+            // 钉住绘制时的 DC 原点平移；选中项不截定格像素（否则浮窗会盖掉高亮/漏出边缘竖条）
+            let selected = cd.nmcd.uItemState.0 & 0x0000_0001 != 0;
             // 非当前桌面页围栏的归属图标：整项不画（靠逐项标志位隐藏，不再依赖几何隐藏矩形，
             // 这样跨页围栏位置重叠时不会把当前页围栏的图标一并裁掉）
-            if snap.is_keep_hidden(spec) {
+            if snap.is_keep_hidden(spec) || snap.is_keep_displaced(spec) {
                 return LRESULT(ret.0 | CDRF_SKIPDEFAULT as isize);
             }
             // 这一项马上会被重画（无论是否钉住）：先撤掉它的旧定格像素，避免拖拽期间
@@ -289,10 +488,13 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                         GHOST_ANY.store(false, Ordering::Relaxed);
                     }
                 }
-            // 拖动 / 缩放围栏期间：把这一项画在「钉住的目标位置」上（关闭图标移动补间）
+            // 拖动 / 缩放围栏期间：把这一项画在「钉住的目标位置」上（关闭图标移动补间）。
+            // 进程内位置驱动模式下真实位置已由驱动逐帧推进，pins 不再生效，整套定格像素退役。
             let (mut dx, mut dy) = (0i32, 0i32);
             let mut pinned = false;
-            if let Some((tx, ty)) = snap.pin_target(spec) {
+            if !drive_active()
+                && let Some((tx, ty)) = snap.pin_target(spec)
+            {
                 pinned = true;
                 let mut pt = POINT::default();
                 let r = SendMessageW(
@@ -312,6 +514,7 @@ pub(crate) unsafe extern "system" fn defview_subclass(
             // 就会变成一块没有标签的色块（蓝方块残影的来源）。
             let target_rect = shift_rect(item, dx, dy);
             if pinned
+                && !selected
                 && (dx != 0 || dy != 0)
                 && !snap.fully_hidden(&target_rect)
                 && (snap.is_kept(spec) || !snap.intersects_cover(&target_rect))
@@ -455,6 +658,20 @@ pub(crate) unsafe extern "system" fn install_hook(code: i32, wparam: WPARAM, lpa
     }
 }
 
+/// 当前在途的临时 WH_GETMESSAGE 安装钩子（0 = 没有）。
+/// 只由 dock 消息线程装摘，避免子树类化重试循环反复装摘钩子、或把消息线程 Sleep 住。
+pub(crate) static INSTALL_HOOK: AtomicIsize = AtomicIsize::new(0);
+
+/// 摘掉在途的临时安装钩子（dock 消息线程调用）
+pub(crate) unsafe fn clear_install_hook() {
+    unsafe {
+        let h = INSTALL_HOOK.swap(0, Ordering::AcqRel);
+        if h != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(h as *mut c_void));
+        }
+    }
+}
+
 /// 屏幕坐标点是否落在面板实际可见区域里（图标在那里被面板盖住，点击不该打到背后的图标）。
 /// 不能用 hidden 矩形：折叠态围栏的 hidden 是整块围栏矩形（用来隐藏归属图标），
 /// 但面板只占标题栏一条，主体区域是开放桌面，其它快捷方式仍要能点。
@@ -471,9 +688,9 @@ pub(crate) unsafe fn point_hidden(x: i32, y: i32) -> bool {
             return false;
         }
         let lv = HWND(lv_raw as *mut c_void);
-        // 复用按版本缓存的快照：命中测试（悬停提示 / 拖放落点）按鼠标事件频繁调用，
-        // 不再每次都整块拷贝 SharedState + 重建 Snapshot
-        let snap = load_snap(lv);
+        // 复用按版本缓存的快照与归属图标矩形：命中测试（WM_NCHITTEST / LVM_HITTEST）
+        // 按鼠标移动高频调用，不再每次都重建 Snapshot + 逐项发 LVM_GETITEMRECT
+        let snap = load_snap_ui(lv);
         if snap.version == 0 {
             return false;
         }
@@ -500,34 +717,7 @@ pub(crate) unsafe fn point_hidden(x: i32, y: i32) -> bool {
         // 带隐藏标志（非当前页）的项反过来让点击穿透，但当前可见的归属图标优先
         let mut hidden_item_hit = false;
         for ki in 0..snap.keep_count {
-            let idx = snap.keep[ki] as usize;
-            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            let ok = SendMessageW(
-                lv,
-                LVM_GETITEMRECT,
-                Some(WPARAM(idx)),
-                Some(LPARAM(&mut rc as *mut RECT as isize)),
-            )
-            .0 != 0;
-            if !ok || rc.right <= rc.left || rc.bottom <= rc.top {
-                continue;
-            }
-            let (mut dx, mut dy) = (0i32, 0i32);
-            if let Some((tx, ty)) = snap.pin_target(idx) {
-                let mut pt = POINT::default();
-                let got = SendMessageW(
-                    lv,
-                    LVM_GETITEMPOSITION,
-                    Some(WPARAM(idx)),
-                    Some(LPARAM(&mut pt as *mut POINT as isize)),
-                )
-                .0 != 0;
-                if got {
-                    dx = tx - pt.x;
-                    dy = ty - pt.y;
-                }
-            }
-            let r = shift_rect(rc, dx, dy);
+            let Some(r) = keep_rect(lv, &snap, ki) else { continue };
             let inside = cpt.x >= r.left && cpt.x < r.right && cpt.y >= r.top && cpt.y < r.bottom;
             if snap.keep_hidden_at(ki) {
                 if inside {
@@ -559,6 +749,13 @@ pub(crate) unsafe extern "system" fn listview_subclass(
     _data: usize,
 ) -> LRESULT {
     unsafe {
+        // 进程内位置驱动：由 dock 线程在消费新帧时向 shell UI 线程投递 kick 消息，
+        // 在这里推进真实图标位置（事件驱动，不再靠 16ms 轮询定时器，消除与主程序节拍的相位抖动）
+        let drive_kick = DRIVE_KICK_MSG_ID.load(Ordering::Acquire);
+        if drive_kick != 0 && msg == drive_kick {
+            drive_tick(hwnd);
+            return LRESULT(0);
+        }
         let ret = DefSubclassProc(hwnd, msg, wparam, lparam);
         if msg == 0x000B {
             // WM_SETREDRAW：跟踪 Explorer 对桌面列表的重绘开关，避免在它关闭重绘的
@@ -570,7 +767,13 @@ pub(crate) unsafe extern "system" fn listview_subclass(
                 REDRAW_ON_TICK.store(GetTickCount64(), Ordering::Release);
             }
         }
-        let interested = msg == 0x000F || msg == WM_NCHITTEST || msg == LVM_HITTEST;
+        let interested = msg == 0x000F
+            || msg == WM_NCHITTEST
+            || msg == LVM_HITTEST
+            || msg == LVM_DELETEITEM
+            || msg == LVM_DELETEALLITEMS
+            || msg == LVM_INSERTITEMW
+            || msg == LVM_SETITEMCOUNT;
         if !interested {
             return ret;
         }
@@ -579,7 +782,7 @@ pub(crate) unsafe extern "system" fn listview_subclass(
             return ret;
         }
         WAS_ACTIVE.store(true, Ordering::Release);
-        if msg == 0x000F {
+        if msg == 0x000F && !drive_active() {
             // Explorer 松手后的移动补间帧不经过 NM_CUSTOMDRAW（拿不到 PREPAINT），
             // 只走 ListView 自己的 WM_PAINT 把目标区擦空：这里在它画完后把最后一帧
             // 钉住绘制的图标像素补回窗口 DC，直到 Explorer 恢复该项的正常绘制。
@@ -593,6 +796,8 @@ pub(crate) unsafe extern "system" fn listview_subclass(
                     .lock()
                     .map(|gs| gs.iter().filter(|g| !snap.fully_hidden(&g.rect)).cloned().collect())
                     .unwrap_or_default();
+                let visible: Vec<Ghost> =
+                    visible.into_iter().filter(|g| !item_selected(hwnd, g.spec)).collect();
                 if !visible.is_empty() {
                     let hdc = GetDC(Some(hwnd));
                     if !hdc.0.is_null() {
@@ -604,6 +809,13 @@ pub(crate) unsafe extern "system" fn listview_subclass(
                 }
             }
             ghost_overlay_sync(hwnd);
+        } else if msg == LVM_DELETEITEM
+            || msg == LVM_DELETEALLITEMS
+            || msg == LVM_INSERTITEMW
+            || msg == LVM_SETITEMCOUNT
+        {
+            // 项数已由 DefSubclassProc 更新（虚拟列表走 SETITEMCOUNT）：立刻唤醒主程序重排，不等 1500ms 轮询
+            notify_desk_changed();
         }
         if msg == WM_NCHITTEST {
             let x = (lparam.0 as u16 as i16) as i32;
@@ -640,6 +852,10 @@ pub(crate) struct LvHitTestInfo {
 }
 
 pub(crate) const LVM_HITTEST: u32 = 0x1012;
+/// Explorer 对桌面列表增减项时直接发给 ListView 的消息（双保险：不依赖 LVN_* 通知形式）
+const LVM_DELETEITEM: u32 = 0x1008;
+const LVM_DELETEALLITEMS: u32 = 0x1009;
+const LVM_INSERTITEMW: u32 = 0x104D;
 
 pub(crate) unsafe fn try_subclass() {
     unsafe {
@@ -657,7 +873,10 @@ pub(crate) unsafe fn try_subclass() {
     }
 }
 
-/// 在任意线程上调用：装一个临时钩子并唤醒 shell UI 线程的消息队列，让它执行 try_subclass
+/// 在任意线程上调用：装一个临时钩子并唤醒 shell UI 线程的消息队列，让它执行 try_subclass。
+/// 装完立即返回，绝不 Sleep 等待：Explorer 启动早期桌面视图可能还没建好，原来最多 1s 的
+/// 阻塞重试会在 100ms 重试定时器下把 dock 消息线程几乎一直睡死，连卸载 / 回执 / 重绘都排不上队。
+/// 是否挂上由 100ms 重试定时器检查 INSTALLED，成功后统一摘掉临时钩子。
 pub(crate) unsafe fn install_on_ui_thread() {
     unsafe {
         if INSTALLED.load(Ordering::Acquire) {
@@ -669,19 +888,48 @@ pub(crate) unsafe fn install_on_ui_thread() {
             INSTALLED.store(false, Ordering::Release);
             LV.store(0, Ordering::Release);
         }
+        if INSTALL_HOOK.load(Ordering::Acquire) != 0 {
+            // 上一次唤醒还在途：等下一次重试检查 INSTALLED 即可，不重复装钩子
+            return;
+        }
         let Some((_dv, lv)) = find_listview() else { return };
         let tid = GetWindowThreadProcessId(lv, None);
         let hinst = HINST.load(Ordering::Acquire) as *mut c_void;
         let Ok(hook) = SetWindowsHookExW(WH_GETMESSAGE, Some(install_hook), Some(HINSTANCE(hinst)), tid) else {
             return;
         };
+        INSTALL_HOOK.store(hook.0 as isize, Ordering::Release);
         let _ = PostMessageW(Some(lv), WM_NULL, WPARAM(0), LPARAM(0));
-        for _ in 0..100 {
-            if INSTALLED.load(Ordering::Acquire) {
-                break;
-            }
-            Sleep(10);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_rect_uses_cached_rects_without_touching_listview() {
+        let mut snap = *empty_snap();
+        snap.version = 2;
+        snap.keep_count = 2;
+        snap.keep[0] = 7;
+        snap.keep[1] = 9;
+        snap.keep_rects[0] = [10, 20, 90, 110];
+        snap.keep_rects[1] = [0, 0, 0, 0]; // 查询失败的项：必须视为无矩形
+        snap.keep_rects_valid = true;
+        // 缓存有效时不会向 HWND(0) 发任何消息，直接走纯内存比较
+        let lv = HWND(std::ptr::null_mut());
+        unsafe {
+            assert_eq!(keep_rect(lv, &snap, 0), Some(RECT { left: 10, top: 20, right: 90, bottom: 110 }));
+            assert_eq!(keep_rect(lv, &snap, 1), None);
+            let mut invalid = snap;
+            invalid.keep_rects_valid = false;
+            assert_eq!(keep_rect(lv, &invalid, 0), None);
+            // Explorer 原生排序把图标挪出围栏格：缓存矩形虽有效，也不能扣面板洞 / 命中穿透
+            let mut displaced = snap;
+            displaced.keep_displaced[0] = true;
+            assert_eq!(keep_rect(lv, &displaced, 0), None);
+            assert_eq!(keep_rect(lv, &displaced, 1), None);
         }
-        let _ = UnhookWindowsHookEx(hook);
     }
 }

@@ -190,9 +190,11 @@ pub fn init() {
             let dst = &mut (*shared).owner_exe;
             dst[..w.len()].copy_from_slice(&w);
         }
+        (*shared).keep_pos = [[i32::MIN; 2]; MAX_KEEP];
         std::ptr::write_volatile(&mut (*shared).version, version);
         let msg = RegisterWindowMessageW(PCWSTR(wide(&nm.msg).as_ptr()));
         let ack = RegisterWindowMessageW(PCWSTR(wide(&nm.ack).as_ptr()));
+        let changed = RegisterWindowMessageW(PCWSTR(wide(&nm.changed).as_ptr()));
         // 启动时按配置决定是否隐藏快捷方式箭头（钩子就绪后读到这个标志即开始同步）
         let hide_arrows = crate::app::try_app()
             .and_then(|a| a.try_borrow().ok().map(|a| a.cfg.settings.hide_shortcut_arrows))
@@ -236,9 +238,15 @@ pub fn init() {
                 need_post: false,
                 painted: version,
                 ack,
+                changed,
                 panel_inflight: 0,
                 last_panel_at: None,
                 last_panel_ver: version,
+                drive_seq: 0,
+                drive_last: Vec::new(),
+                drive_disabled: false,
+                drive_retry_at: None,
+                drive_retries: 0,
                 panels: [PanelSlot::EMPTY; MAX_PANELS],
             });
         }

@@ -272,6 +272,9 @@ static SYNC_INTERVAL_MS: AtomicU32 = AtomicU32::new(SORT_IDLE_INTERVAL_MS);
 pub(crate) fn begin_sort_watch() {
     unsafe {
         SORT_WATCH_AT.store(GetTickCount64(), Ordering::Relaxed);
+        // 立刻把同步定时器切到 120ms 高频：不能等下一次（最长 1.5s 后的）定时器拍到了再切，
+        // 否则右键菜单里点「排序方式 / 刷新」后 Explorer 已经重排完了，这边还要等一两秒才响应
+        apply_sync_timer_interval();
     }
 }
 
@@ -291,12 +294,66 @@ pub(crate) fn settle_sort_watch() {
     }
 }
 
+/// 桌面图标增删后的短高频同步窗口：覆盖「删除/新建后两拍确认 + 重排」，
+/// 过期自动回落 1500ms 低频，不增加常驻 CPU 开销。
+const DESK_CHANGE_WATCH_MS: u64 = 900;
+/// 增删事件窗口内的同步节拍：两拍确认 + 补位起身要快，过期回落 120ms
+const DESK_CHANGE_FAST_INTERVAL_MS: u32 = 60;
+static DESK_CHANGE_WATCH_AT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn desk_change_watch_active() -> bool {
+    let at = DESK_CHANGE_WATCH_AT.load(Ordering::Relaxed);
+    at != 0 && unsafe { GetTickCount64() }.saturating_sub(at) < DESK_CHANGE_WATCH_MS
+}
+
 pub(crate) fn sort_watch_active() -> bool {
     let at = SORT_WATCH_AT.load(Ordering::Relaxed);
-    if at == 0 {
-        return false;
+    (at != 0 && unsafe { GetTickCount64() }.saturating_sub(at) < SORT_WATCH_MS)
+        || desk_change_watch_active()
+}
+
+/// 钩子在 Explorer 的 LVN_INSERTITEM / LVN_DELETEITEM 里发来的事件：
+/// 立刻切高频同步窗口并唤醒一次后台预检，不再等 1500ms 轮询。
+pub(crate) fn on_desk_changed() {
+    unsafe {
+        DESK_CHANGE_WATCH_AT.store(GetTickCount64(), Ordering::Relaxed);
+        apply_sync_timer_interval();
     }
-    unsafe { GetTickCount64().saturating_sub(at) < SORT_WATCH_MS }
+    if desktop_drag_pending() {
+        return;
+    }
+    let busy = app::app()
+        .try_borrow()
+        .map(|a| {
+            a.drag.is_some()
+                || a.sliding()
+                || !a.reflows.is_empty()
+                || !a.rollup_anims.is_empty()
+        })
+        .unwrap_or(false);
+    if busy {
+        return;
+    }
+    if crate::platform::desk_io_active() {
+        // 跨进程预检在后台线程执行，主线程不阻塞，也不受「鼠标 250ms 内活跃跳过」限制
+        crate::platform::desk_io_poll_tick();
+    } else if !mouse_recently_active(250) {
+        let need = app::app()
+            .try_borrow_mut()
+            .map(|mut a| a.poll_sync_needed())
+            .unwrap_or(false);
+        if need {
+            let mut a = app::app().borrow_mut();
+            a.detect_external_sort = true;
+            a.animate_rearrange = desk_change_watch_active();
+            drop(a);
+            unsafe { sync_and_redraw(false, None) };
+            let mut a = app::app().borrow_mut();
+            a.animate_rearrange = false;
+            a.detect_external_sort = false;
+            a.external_sort_handled = false;
+        }
+    }
 }
 
 /// 最近 `ms` 毫秒内是否收到过真实鼠标事件（低层钩子心跳）。
@@ -307,10 +364,18 @@ pub(crate) fn mouse_recently_active(ms: u64) -> bool {
     last != 0 && unsafe { GetTickCount64() }.saturating_sub(last) < ms
 }
 
-/// 按排序警戒状态幂等切换同步定时器间隔（120ms / 1500ms）
+/// 按桌面增删 / 排序警戒状态幂等切换同步定时器间隔（60ms / 120ms / 1500ms）
 pub(crate) unsafe fn apply_sync_timer_interval() {
     unsafe {
-        let ms = if sort_watch_active() { SORT_FAST_INTERVAL_MS } else { SORT_IDLE_INTERVAL_MS };
+        // 增删事件后需要两拍确认缺失图标（防止残缺读清归属），60ms 让确认 + 补位补间
+        // 在约 0.3s 内一气呵成；窗口过期自动回落 120ms / 1500ms，不增加常驻开销。
+        let ms = if desk_change_watch_active() {
+            DESK_CHANGE_FAST_INTERVAL_MS
+        } else if sort_watch_active() {
+            SORT_FAST_INTERVAL_MS
+        } else {
+            SORT_IDLE_INTERVAL_MS
+        };
         if SYNC_INTERVAL_MS.load(Ordering::Relaxed) == ms {
             return;
         }

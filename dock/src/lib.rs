@@ -20,7 +20,7 @@
 //! 2. 子类化 `SHELLDLL_DefView`，拦截列表视图的 `NM_CUSTOMDRAW`；
 //! 3. 子类化 `SysListView32`，隐藏区域的点击 / 命中穿透给下层窗口。
 //!
-//! DLL 一旦注入永不卸载（卸载时 explorer 的窗口过程还指向本 DLL 的代码，会直接崩溃）。
+//! 正常情况下 DLL 随 explorer 常驻；收到卸载请求时由 `unload.rs` 还原子类化并自我卸载。
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
@@ -65,10 +65,11 @@ fn blend_premul_alpha() -> windows::Win32::Graphics::Gdi::BLENDFUNCTION {
 
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DefWindowProcW, FindWindowExW, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterWindowMessageW, SendMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HWND_MESSAGE, MSG, PM_REMOVE,
+    CallNextHookEx, DefWindowProcW, FindWindowExW, FindWindowW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterWindowMessageW, SendMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, MSG, PM_REMOVE,
     WH_GETMESSAGE, WM_NULL,
 };
+use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT,
@@ -80,7 +81,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, WM_NCHITTEST, WM_NOTIFY, WM_TIMER,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::System::Threading::{GetCurrentProcessId, Sleep};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 
 use windows::Win32::System::Memory::{OpenFileMappingW, FILE_MAP_ALL_ACCESS};
 
@@ -92,6 +93,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::System::Threading::{CreateThread, THREAD_CREATION_FLAGS};
 
 mod arrows;
+mod drive;
 mod ghost;
 mod hook;
 mod paint;
@@ -100,6 +102,7 @@ mod state;
 mod unload;
 
 pub(crate) use arrows::*;
+pub(crate) use drive::*;
 pub(crate) use ghost::*;
 pub(crate) use hook::*;
 pub(crate) use paint::*;
@@ -107,12 +110,61 @@ pub(crate) use redraw::*;
 pub(crate) use state::*;
 pub(crate) use unload::*;
 
+/// Explorer 启动时由 Shell Service Object 预加载本 DLL；引导 DLL 可能被 Explorer 随后卸载，
+/// 因此「拉起主程序」放在常驻的 dock 线程里，避免出现钩子已就位但主程序迟迟不启动的半成品状态。
+/// 正常注入路径下主程序已在运行，单实例检查会直接跳过。
+fn launch_owner() {
+    use std::os::windows::process::CommandExt;
+    unsafe {
+        if FindWindowW(w!("CorralFenceWindow"), None).is_ok()
+            || FindWindowW(w!("CorralTrayWindow"), None).is_ok()
+        {
+            return;
+        }
+        let hinst = HMODULE(HINST.load(Ordering::Acquire) as *mut c_void);
+        let mut buf = [0u16; 1024];
+        let len = GetModuleFileNameW(Some(hinst), &mut buf) as usize;
+        if len == 0 || len >= buf.len() {
+            return;
+        }
+        // <安装目录>\data\dock\corral_dock_<hash>.dll -> <安装目录>
+        let Some(install_dir) = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+        else {
+            return;
+        };
+        let exe = install_dir.join("corral.exe");
+        let cfg = install_dir.join("data").join("config.json");
+        if !exe.exists() || !cfg.exists() {
+            return;
+        }
+        let _ = std::process::Command::new(&exe)
+            .arg("--config")
+            .arg(&cfg)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn();
+    }
+}
+
 /// 常驻线程：建消息窗口、子类化 shell UI 线程上的 DefView，然后跑消息循环
 unsafe extern "system" fn dock_thread(_p: *mut c_void) -> u32 {
     unsafe {
         open_shared();
         MSG_ID.store(RegisterWindowMessageW(PCWSTR(names().msg.as_ptr())), Ordering::Release);
         ACK_MSG_ID.store(RegisterWindowMessageW(PCWSTR(names().ack.as_ptr())), Ordering::Release);
+        DESK_CHANGED_MSG_ID.store(
+            RegisterWindowMessageW(PCWSTR(names().changed.as_ptr())),
+            Ordering::Release,
+        );
+        {
+            let base = &names().msg;
+            let stem = String::from_utf16_lossy(&base[..base.len().saturating_sub(1)]);
+            let kick = wide(&format!("{stem}-DriveKick"));
+            DRIVE_KICK_MSG_ID.store(RegisterWindowMessageW(PCWSTR(kick.as_ptr())), Ordering::Release);
+        }
         let hinst = HINSTANCE(HINST.load(Ordering::Acquire) as *mut c_void);
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -156,6 +208,12 @@ unsafe extern "system" fn dock_thread(_p: *mut c_void) -> u32 {
         }
         hide_foreign_ghosts();
         install_on_ui_thread();
+        // Explorer 启动时由 Shell Service Object 提前加载本 DLL，此时桌面 DefView 可能还没创建；
+        // 100ms 重试直到子类化挂上，避免钩子永久缺位。
+        if let Ok(h) = dock {
+            let _ = SetTimer(Some(h), INSTALL_RETRY_TIMER_ID, 100, None);
+        }
+        launch_owner();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);

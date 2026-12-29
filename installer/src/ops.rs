@@ -23,12 +23,13 @@ pub const DISPLAY_NAME: &str = "Corral";
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Corral";
-const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// 内嵌的 Corral 主程序（由 package.ps1 先构建并放到 installer/payload/corral.exe）
 static CORRAL_EXE: &[u8] = include_bytes!("../payload/corral.exe");
 /// 内嵌的 Explorer 绘制钩子（与主程序同目录部署；缺少它图标会退回慢半拍的 region 裁剪）
 static CORRAL_DOCK_DLL: &[u8] = include_bytes!("../payload/corral_dock.dll");
+/// 内嵌的 Explorer 启动引导库（Shell Service Object：Explorer 启动时预装绘制钩子并拉起主程序）
+static CORRAL_SSO_DLL: &[u8] = include_bytes!("../payload/corral_sso.dll");
 /// 内嵌的桌面右键菜单扩展（稀疏 MSIX 包的 COM 服务器 DLL，与主程序同目录）
 static CORRAL_DESKTOP_MENU_DLL: &[u8] = include_bytes!("../payload/corral_desktop_menu.dll");
 /// 内嵌的桌面右键菜单稀疏 MSIX 包（注册时外部位置指向安装目录）
@@ -275,21 +276,17 @@ fn register_uninstall(dir: &Path) -> Result<(), String> {
     key.set_value("QuietUninstallString", &quiet_cmd).map_err(|e| e.to_string())?;
     key.set_value("NoModify", &1u32).map_err(|e| e.to_string())?;
     key.set_value("NoRepair", &1u32).map_err(|e| e.to_string())?;
-    let kb = (((CORRAL_EXE.len() + CORRAL_DOCK_DLL.len()) as u64) / 1024).max(1) as u32;
+    let kb = (((CORRAL_EXE.len() + CORRAL_DOCK_DLL.len() + CORRAL_SSO_DLL.len()) as u64) / 1024).max(1) as u32;
     let _ = key.set_value("EstimatedSize", &kb);
     Ok(())
 }
 
-fn set_autostart(exe: &Path, on: bool) -> Result<(), String> {
-    let hk = RegKey::predef(HKEY_CURRENT_USER);
+fn set_autostart(exe: &Path, cfg: &Path, on: bool) -> Result<(), String> {
     if on {
-        let (key, _) = hk.create_subkey(RUN_KEY).map_err(|e| format!("写入开机自启失败: {e}"))?;
-        let cmd = format!("\"{}\"", exe.display());
-        key.set_value("Corral", &cmd).map_err(|e| format!("写入开机自启失败: {e}"))?;
-    } else if let Ok(key) = hk.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
-        let _ = key.delete_value("Corral");
+        corral_autostart::enable(exe, cfg).map_err(|e| format!("写入开机自启失败: {e}"))
+    } else {
+        corral_autostart::disable().map_err(|e| format!("关闭开机自启失败: {e}"))
     }
-    Ok(())
 }
 
 fn powershell(script: &str) -> Result<(), String> {
@@ -454,6 +451,13 @@ fn elevate_cleanup(leftovers: &[PathBuf]) {
         "Get-ChildItem Cert:\\LocalMachine\\Root, Cert:\\LocalMachine\\TrustedPeople | \
          Where-Object {{ $_.Subject -eq {} }} | Remove-Item -Force -Confirm:$false\n",
         ps_quote(CERT_SUBJECT),
+    ));
+    // Explorer 启动加载项同样在 HKLM：并入这一次提权清理，避免二次 UAC
+    ps.push_str(&format!(
+        "Remove-Item -LiteralPath \"Registry::HKEY_LOCAL_MACHINE\\{}\" -Recurse -Force\n\
+         Remove-Item -LiteralPath \"Registry::HKEY_LOCAL_MACHINE\\{}\" -Recurse -Force\n",
+        corral_autostart::SSO_KEY,
+        corral_autostart::SSO_CLSID_KEY,
     ));
     if !leftovers.is_empty() {
         ps.push_str(
@@ -631,6 +635,7 @@ pub fn perform_install(opts: &InstallOpts, progress: Option<&dyn Fn(u32, &str)>)
     write_file_retry(&exe_dst, CORRAL_EXE)?;
     report(32, "正在释放桌面绘制组件…");
     write_file_retry(&dir.join("corral_dock.dll"), CORRAL_DOCK_DLL)?;
+    write_file_retry(&dir.join("corral_sso.dll"), CORRAL_SSO_DLL)?;
     write_file_retry(&dir.join(DESKTOP_MENU_DLL_NAME), CORRAL_DESKTOP_MENU_DLL)?;
     write_file_retry(&dir.join(DESKTOP_MENU_MSIX_NAME), CORRAL_DESKTOP_MENU_MSIX)?;
 
@@ -653,7 +658,7 @@ pub fn perform_install(opts: &InstallOpts, progress: Option<&dyn Fn(u32, &str)>)
 
     report(60, "正在写入卸载与自启配置…");
     register_uninstall(&dir)?;
-    set_autostart(&exe_dst, opts.autostart)?;
+    set_autostart(&exe_dst, &data_dir_for(&dir).join("config.json"), opts.autostart)?;
     // 系统级隐藏快捷方式左下角箭头（首次可能需要一次管理员授权；之后更新 / 卸载都保持无箭头）
     report(64, "正在隐藏快捷方式箭头…");
     if let Err(e) = hide_shortcut_arrows() {
@@ -809,12 +814,10 @@ pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), Str
     remove_file_quiet(&prog.join("Corral.lnk"));
     remove_file_quiet(&prog.join("Corral 设置.lnk"));
 
-    // 注册表：卸载项、开机自启
+    // 注册表：卸载项；开机自启计划任务与旧 Run 键一并清理
     let hk = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hk.delete_subkey_all(UNINSTALL_KEY);
-    if let Ok(key) = hk.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
-        let _ = key.delete_value("Corral");
-    }
+    corral_autostart::disable_best_effort();
 
     // 彻底删除数据：新版 data\，旧版 %LOCALAPPDATA%\Corral / %APPDATA%\Corral（含更新缓存），临时注册文件
     report(55, "正在删除配置与围栏数据…");
@@ -840,6 +843,7 @@ pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), Str
     for name in [
         "corral.exe",
         "corral_dock.dll",
+        "corral_sso.dll",
         DESKTOP_MENU_DLL_NAME,
         DESKTOP_MENU_MSIX_NAME,
     ] {
@@ -879,7 +883,8 @@ pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), Str
     report(90, "正在清理代码签名证书（首次可能需要系统授权）…");
     remove_user_certs();
     let lm_certs = local_machine_certs_present();
-    if lm_certs || !leftovers.is_empty() {
+    let sso_left = corral_autostart::sso_registered();
+    if lm_certs || sso_left || !leftovers.is_empty() {
         elevate_cleanup(&leftovers);
     }
 

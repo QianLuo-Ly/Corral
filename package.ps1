@@ -153,21 +153,26 @@ cargo build --release -p corral-dock --manifest-path (Join-Path $root 'Cargo.tom
 if ($LASTEXITCODE -ne 0) { throw 'cargo build (corral-dock) failed' }
 cargo build --release -p corral-desktopmenu --manifest-path (Join-Path $root 'Cargo.toml')
 if ($LASTEXITCODE -ne 0) { throw 'cargo build (corral-desktopmenu) failed' }
+cargo build --release -p corral-sso --manifest-path (Join-Path $root 'Cargo.toml')
+if ($LASTEXITCODE -ne 0) { throw 'cargo build (corral-sso) failed' }
 
-Write-Host "[2/5] Signing corral.exe / corral_dock.dll / corral_desktop_menu.dll ..."
+Write-Host "[2/5] Signing corral.exe / corral_dock.dll / corral_desktop_menu.dll / corral_sso.dll ..."
 $cert = Get-CorralSigningCert
 $signtool = Get-SignTool
 $corralExe = Join-Path $root 'target\release\corral.exe'
 $dockDll = Join-Path $root 'target\release\corral_dock.dll'
 $menuDll = Join-Path $root 'target\release\corral_desktop_menu.dll'
+$ssoDll = Join-Path $root 'target\release\corral_sso.dll'
 Sign-CorralFile $corralExe $cert $signtool
 Sign-CorralFile $dockDll $cert $signtool
 Sign-CorralFile $menuDll $cert $signtool
+Sign-CorralFile $ssoDll $cert $signtool
 $payload = Join-Path $root 'installer\payload'
 New-Item -ItemType Directory -Force -Path $payload | Out-Null
 Copy-Item $corralExe (Join-Path $payload 'corral.exe') -Force
 Copy-Item $dockDll (Join-Path $payload 'corral_dock.dll') -Force
 Copy-Item $menuDll (Join-Path $payload 'corral_desktop_menu.dll') -Force
+Copy-Item $ssoDll (Join-Path $payload 'corral_sso.dll') -Force
 # Public certificate for the desktop-menu sparse package: the installer imports it into
 # the machine trust stores (one UAC prompt on first install) before Add-AppxPackage.
 [System.IO.File]::WriteAllBytes(

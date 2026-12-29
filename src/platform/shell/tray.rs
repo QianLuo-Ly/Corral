@@ -12,31 +12,17 @@ fn tray_class() -> PCWSTR {
 }
 
 pub(crate) fn autostart_enabled() -> bool {
-    use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
-    RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
-        .ok()
-        .and_then(|k| k.get_value::<String, _>("Corral").ok())
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
+    corral_autostart::is_enabled()
 }
 
 pub(crate) fn set_autostart(on: bool) -> Result<()> {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
-    let hk = RegKey::predef(HKEY_CURRENT_USER);
-    let run = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     if on {
-        let (key, _) = hk.create_subkey(run)?;
         let exe = std::env::current_exe()?;
         let cfg = app::app().borrow().path.clone();
-        let cmd = format!("\"{}\" --config \"{}\"", exe.display(), cfg.display());
-        key.set_value("Corral", &cmd)?;
-    } else if let Ok(key) = hk.open_subkey_with_flags(run, KEY_SET_VALUE) {
-        let _ = key.delete_value("Corral");
+        corral_autostart::enable(&exe, &cfg).map_err(|e| anyhow::anyhow!(e))
+    } else {
+        corral_autostart::disable().map_err(|e| anyhow::anyhow!(e))
     }
-    Ok(())
 }
 
 const TIMER_TRAY_RETRY: usize = 5;
@@ -421,6 +407,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 }
                 return LRESULT(0);
             }
+            msg if Some(msg) == crate::dock::desk_changed_msg() => {
+                // Explorer 桌面图标增删：立刻进入短高频同步窗口并唤醒预检
+                crate::platform::on_desk_changed();
+                return LRESULT(0);
+            }
             WM_TIMER if wparam.0 == TIMER_DEBUG_NUDGE => {
                 debug_nudge_tick(hwnd);
                 return LRESULT(0);
@@ -762,6 +753,8 @@ pub(crate) unsafe fn reattach_desktop() -> bool {
             a.drawn_local.clear();
             a.move_pending.clear();
             a.known.clear();
+            a.free_seen.clear();
+            a.free_watch_ticks = 0;
             a.icons_hidden = false;
             a.peek_showing = false;
             a.renaming = false;
@@ -886,6 +879,8 @@ unsafe fn try_attach_desktop() -> bool {
             a.drawn_local.clear();
             a.move_pending.clear();
             a.known.clear();
+            a.free_seen.clear();
+            a.free_watch_ticks = 0;
             a.icons_hidden = false;
             a.peek_showing = false;
             a.renaming = false;

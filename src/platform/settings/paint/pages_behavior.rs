@@ -64,7 +64,7 @@ pub(super) fn draw_behavior(st: &mut SettingsState, hdc: HDC) {
         hdc,
         426,
         "开机自动启动",
-        "登录 Windows 后自动启动 Corral 并恢复围栏（写入当前用户的启动项，无需管理员权限）。",
+        "登录 Windows 时随 Explorer 立即启动 Corral 并恢复围栏（Explorer 启动加载项，与桌面同帧生效；首次开关需管理员授权，未授权时回退登录时计划任务）。",
         autostart,
         Act::Toggle(ToggleId::Autostart),
     );

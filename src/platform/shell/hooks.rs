@@ -677,8 +677,12 @@ pub(crate) unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lpara
                 WM_RBUTTONUP => {
                     RBTN_SWALLOWED.store(false, Ordering::Relaxed);
                     // 桌面右键菜单（含「排序方式」）即将弹出：开启短时高频预检，
-                    // 让 Explorer 原生排序后几乎立刻归位，不再等满 1.5s 轮询
-                    begin_sort_watch();
+                    // 让 Explorer 原生排序后几乎立刻归位，不再等满 1.5s 轮询。
+                    // 只对桌面上下文里的右键开启：之前全系统任何右键（浏览器 / IDE / 其它软件）
+                    // 都会拉开 8s 高频窗口，每 120ms 跨进程查一遍归属图标位置，持续占用 explorer。
+                    if over_desktop_context(pt) {
+                        begin_sort_watch();
+                    }
                 }
                 _ => {}
             }

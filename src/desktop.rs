@@ -33,8 +33,8 @@ use windows::Win32::UI::Shell::{
     SWC_DESKTOP, SWFO_NEEDDISPATCH, SVSI_POSITIONITEM, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetParent, GetWindowThreadProcessId, PostMessageW, SendMessageTimeoutW,
-    SMTO_ABORTIFHUNG,
+    FindWindowExW, FindWindowW, GetParent, GetWindowThreadProcessId, IsWindow, PostMessageW,
+    SendMessageTimeoutW, SMTO_ABORTIFHUNG,
 };
 use windows::core::{IUnknown, Interface, w};
 
@@ -46,6 +46,7 @@ const LVM_GETITEMSPACING: u32 = 0x1033;
 const LVM_GETITEMTEXTW: u32 = 0x1073;
 const LVM_GETSELECTEDCOUNT: u32 = 0x1032;
 const LVM_GETNEXTITEM: u32 = 0x100C;
+const LVM_GETEDITCONTROL: u32 = 0x103F;
 const LVNI_SELECTED: isize = 0x0002;
 
 /// IFolderView2 的浏览视图标志里和图标位置相关的两位：
@@ -410,13 +411,11 @@ impl Desktop {
         unsafe { view.folder.SetCurrentFolderFlags(POSITION_FLAG_MASK, orig).is_ok() }
     }
 
-    /// 退出时把桌面图标按当前排序方式重新自动排列（从左列起依次排满），而不是让图标
-    /// 死板留在围栏消失时的坐标上。
-    ///
-    /// 做法：经 `IFolderView2` 短暂打开 `FWF_AUTOARRANGE` —— Explorer 会立刻按当前排序
-    /// （名称等）把所有图标重新排到左侧网格，随后再把标志还原成接管前的原值
-    /// （用户原来的「自动排列图标 / 对齐到网格」设置保持不变）。原本就开着自动排列时
-    /// 只需还原标志，Explorer 自己会排好，这里直接返回成功。
+    /// 退出时把桌面图标按名称重新整齐排列（从左列起纵向排满，再换下一列）：
+    /// 直接由 Corral 算好网格坐标后用官方接口 `SelectAndPositionItems` 写入，
+    /// **不切换**桌面的「自动排列图标 / 对齐到网格」标志——改标志会让 Explorer 按它自己的
+    /// 内部排序重排全部图标（还会连带重置刷新状态），属于干涉原生桌面状态。
+    /// 用户原本就开着「自动排列」时（此时标志已是开着的），Explorer 自己会排好，这里直接返回成功。
     pub fn arrange_icons(&self) -> bool {
         let Some(view) = self.view.as_ref() else { return false };
         unsafe {
@@ -424,19 +423,74 @@ impl Desktop {
             if flags & FWF_AUTOARRANGE_BIT != 0 {
                 return true;
             }
-            // 打开自动排列：触发 Explorer 按当前排序重排全部图标
-            if view
-                .folder
-                .SetCurrentFolderFlags(FWF_AUTOARRANGE_BIT, FWF_AUTOARRANGE_BIT)
-                .is_err()
-            {
-                return false;
-            }
-            // 排好后立刻恢复原来的两个位置标志（保持用户设置，不擅自启用自动排列）
-            let restore = flags & POSITION_FLAG_MASK;
-            let _ = view.folder.SetCurrentFolderFlags(POSITION_FLAG_MASK, restore);
-            true
         }
+        let Some(icons) = self.read_icons() else { return false };
+        if icons.is_empty() {
+            return true;
+        }
+        let (cw, ch) = (self.spacing.0.max(1), self.spacing.1.max(1));
+        let (lvx, lvy) = self.lv_origin;
+        // 排序：系统图标最前，其余与 Explorer「按名称」一致（StrCmpLogicalW 自然序/区域排序）
+        let mut ordered: Vec<&IconInfo> = icons.iter().collect();
+        ordered.sort_by(|a, b| crate::app::free_icon_cmp(&a.name, &b.name));
+
+        // 原生桌面网格原点（ListView 客户端坐标）：
+        // 横向按格子中心 - 图标中心偏移（100% DPI 下 76/2 - 24 = 14）；
+        // 纵向取现有图标 y 对步进取余的众数（100% DPI 下是 2），取不到用 2。
+        let vw = crate::app::appearance::icon_visual_w(cw);
+        let ax = cw / 2 - crate::app::appearance::icon_center_offset(vw);
+        let mut y_modes: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
+        for ic in &icons {
+            *y_modes.entry(ic.y.rem_euclid(ch)).or_insert(0) += 1;
+        }
+        let ay = y_modes
+            .into_iter()
+            .max_by_key(|&(r, c)| (c, std::cmp::Reverse(r)))
+            .map(|(r, _)| r)
+            .unwrap_or(2);
+
+        // 虚拟屏与显示器工作区（屏幕坐标）：逐格判断是否落在某块显示器工作区内，
+        // 跳过任务栏与多显示器之间的缝隙
+        let env = crate::platform::capture_screen_env();
+        let (vx, vy, vw_s, vh_s) = if env.monitors.is_empty() {
+            (0, 0, env.screen.0, env.screen.1)
+        } else {
+            crate::monitors::virtual_screen_of(&env.monitors)
+        };
+        let ax_s = vx + ax;
+        let ay_s = vy + ay;
+        let cols = ((vw_s - ax).max(1) + cw - 1) / cw;
+        let mut slots: Vec<(i32, i32)> = Vec::with_capacity(ordered.len());
+        for col in 0..cols {
+            let x = ax_s + col * cw;
+            let mut y = ay_s;
+            while y + ch <= vy + vh_s {
+                let (wl, wt, wr, wb) = crate::monitors::work_for_rect(
+                    &env.monitors,
+                    (x, y, x + cw, y + ch),
+                    env.work_area,
+                );
+                if x >= wl && y >= wt && x + cw <= wr && y + ch <= wb {
+                    slots.push((x, y));
+                    if slots.len() >= ordered.len() {
+                        break;
+                    }
+                }
+                y += ch;
+            }
+            if slots.len() >= ordered.len() {
+                break;
+            }
+        }
+        let mut moves: Vec<(i32, i32, i32)> = Vec::new();
+        for (ic, &(sx, sy)) in ordered.iter().zip(slots.iter()) {
+            let (cx, cy) = (sx - lvx, sy - lvy);
+            if (ic.x - cx).abs() > 2 || (ic.y - cy).abs() > 2 {
+                moves.push((ic.index, sx, sy));
+            }
+        }
+        self.apply_moves(&moves);
+        true
     }
 
     /// 当前桌面中被选中的图标名（用于多选拖动整组处理）。
@@ -844,8 +898,9 @@ pub(crate) struct DeskLink {
 
 /// 后台桌面 I/O 线程回传主线程的结果
 pub(crate) enum DeskReply {
-    /// 轮询预检结果：need = 本轮是否需要全量同步
-    Probe { epoch: u32, seq: u64, need: bool },
+    /// 轮询预检结果：need = 本轮是否需要全量同步；editing = 桌面图标正在内联重命名
+    /// （新建文件夹 / F2 改名），此时不搬图标，等编辑结束再同步
+    Probe { epoch: u32, seq: u64, need: bool, editing: bool },
     /// 全量读取结果：icons / flags 为 None 表示后台连接尚不可用
     ReadAll {
         epoch: u32,
@@ -1047,6 +1102,15 @@ impl IoConn {
     fn icon_count(&self) -> Option<usize> {
         send_timeout_for(self.lv, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0), SEND_TIMEOUT_MS)
             .map(|v| v as usize)
+    }
+
+    /// 桌面图标是否正处于内联重命名编辑（新建文件夹 / F2）：`LVM_GETEDITCONTROL` 在非编辑态
+    /// 可能返回一个并非窗口的句柄，所以必须用 `IsWindow` 确认编辑框真实存在。
+    fn is_editing(&self) -> bool {
+        match send_timeout_for(self.lv, LVM_GETEDITCONTROL, WPARAM(0), LPARAM(0), PROBE_TIMEOUT_MS) {
+            Some(h) if h != 0 => unsafe { IsWindow(Some(HWND(h as *mut c_void))).as_bool() },
+            _ => false,
+        }
     }
 
     unsafe fn lvm_position(&self, index: i32) -> Option<(i32, i32)> {
@@ -1384,11 +1448,12 @@ fn io_thread(rx: mpsc::Receiver<DeskJob>) {
                 {
                     conn = IoConn::open(l);
                 }
-                let need = match conn.as_ref() {
+                let (need, editing) = match conn.as_ref() {
+                    Some(c) if c.is_editing() => (false, true),
                     Some(c) => match c.icon_count() {
-                        None => false,
+                        None => (false, false),
                         Some(count) => {
-                            if count != known_len {
+                            let need = if count != known_len {
                                 true
                             } else if force_full || immediate {
                                 true
@@ -1409,12 +1474,13 @@ fn io_thread(rx: mpsc::Receiver<DeskJob>) {
                                     }
                                 }
                                 dev
-                            }
+                            };
+                            (need, false)
                         }
                     },
-                    None => false,
+                    None => (false, false),
                 };
-                io_push_reply(DeskReply::Probe { epoch, seq, need });
+                io_push_reply(DeskReply::Probe { epoch, seq, need, editing });
             }
             DeskJob::ReadAll { epoch, seq, saved_flags } => {
                 if conn.is_none()

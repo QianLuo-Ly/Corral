@@ -1,15 +1,16 @@
 [package]
 name = "corral"
-version = "0.6.4"
+version = "0.6.5"
 edition = "2024"
 description = "Corral — a Rust desktop fence organizer for Windows"
 
 [workspace]
-members = ["dock", "desktopmenu", "protocol"]
+members = ["autostart", "dock", "desktopmenu", "protocol", "sso"]
 exclude = ["installer"]
 
 [dependencies]
 anyhow = "1"
+corral-autostart = { path = "autostart" }
 corral-dock-protocol = { path = "protocol" }
 fontdue = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

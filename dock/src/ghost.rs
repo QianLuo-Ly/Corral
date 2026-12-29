@@ -48,6 +48,10 @@ pub(crate) struct OverlaySlot {
 }
 pub(crate) static OVERLAYS: Mutex<Vec<OverlaySlot>> = Mutex::new(Vec::new());
 pub(crate) static OVERLAYS_VISIBLE: AtomicBool = AtomicBool::new(false);
+/// 每个浮窗槽位当前显示的定格签名 `(spec, rect, px 指针)`；`spec == usize::MAX` = 空槽。
+/// 按 spec 复用槽位：图标列表里去掉某几项时只更新有变化的槽位，不再每次变化都把全部浮窗
+/// 重传一遍（Explorer 补间期间逐项恢复自绘会连续触发，全量重传会把桌面拖卡）
+static OVERLAY_SLOT_SIG: Mutex<Vec<(usize, [i32; 4], usize)>> = Mutex::new(Vec::new());
 pub(crate) static GHOST_CLASS: OnceLock<Vec<u16>> = OnceLock::new();
 
 pub(crate) unsafe extern "system" fn ghost_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -145,7 +149,13 @@ pub(crate) unsafe fn ghost_overlay_update(slot: &mut OverlaySlot, dst: POINT, g:
         let dstp = std::slice::from_raw_parts_mut(slot.bits as *mut u32, n);
         let src = &g.px[..n];
         for i in 0..n {
-            dstp[i] = src[i] | 0xFF00_0000;
+            // 桌面 ListView 的底色是纯黑：DefView 用 LWA_COLORKEY 把黑色当透明色，壁纸在
+            // DefView 之下。从 ListView DC 截到的定格像素因此带一圈「透明黑」；若像原来那样
+            // 强行写成不透明 alpha，顶层浮窗会给每颗被钉住的桌面快捷方式罩上一块黑色背景。
+            // 这里把纯黑像素写成完全透明（预乘 alpha 下透明像素 RGB 必须为 0），
+            // 其余像素保持不透明 —— 效果与桌面 DefView 的黑色彩键一致。
+            let rgb = src[i] & 0x00FF_FFFF;
+            dstp[i] = if rgb == 0 { 0 } else { rgb | 0xFF00_0000 };
         }
         let sdc = GetDC(None);
         if sdc.0.is_null() {
@@ -171,6 +181,11 @@ pub(crate) unsafe fn ghost_overlay_update(slot: &mut OverlaySlot, dst: POINT, g:
 
 pub(crate) unsafe fn ghost_overlay_hide() {
     unsafe {
+        if let Ok(mut sig) = OVERLAY_SLOT_SIG.lock() {
+            for s in sig.iter_mut() {
+                s.0 = usize::MAX;
+            }
+        }
         if !OVERLAYS_VISIBLE.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -192,6 +207,9 @@ pub(crate) unsafe fn ghost_overlay_hide() {
 pub(crate) unsafe fn ghost_overlay_destroy_all() {
     unsafe {
         ghost_overlay_hide();
+        if let Ok(mut s) = OVERLAY_SLOT_SIG.lock() {
+            s.clear();
+        }
         if let Ok(mut wins) = OVERLAYS.lock() {
             for mut s in wins.drain(..) {
                 if s.hwnd != 0 {
@@ -215,34 +233,70 @@ pub(crate) unsafe fn ghost_overlay_show(lv: HWND, gs: &[Ghost]) {
             Ok(w) => w,
             Err(_) => return,
         };
+        let mut slot_sig = match OVERLAY_SLOT_SIG.lock() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
         while wins.len() < gs.len() {
             let h = ghost_window_create();
             wins.push(OverlaySlot { hwnd: h.0 as isize, ..OverlaySlot::default() });
         }
-        for i in 0..wins.len() {
-            let h = HWND(wins[i].hwnd as *mut c_void);
-            if h.0.is_null() {
-                continue;
-            }
-            if i < gs.len() {
-                let g = &gs[i];
+        if slot_sig.len() < wins.len() {
+            slot_sig.resize(wins.len(), (usize::MAX, [0; 4], 0));
+        }
+        let was_visible = OVERLAYS_VISIBLE.load(Ordering::Acquire);
+        let mut any = false;
+        for g in gs {
+            let sig = (
+                g.spec,
+                [g.rect.left, g.rect.top, g.rect.right, g.rect.bottom],
+                Arc::as_ptr(&g.px) as usize,
+            );
+            // 先找正在承载这颗图标的槽位（复用），否则占一个空槽
+            let idx = slot_sig
+                .iter()
+                .position(|s| s.0 == g.spec)
+                .or_else(|| slot_sig.iter().position(|s| s.0 == usize::MAX));
+            let Some(idx) = idx else { continue };
+            if slot_sig[idx] != sig || !was_visible {
                 let mut dst = POINT { x: g.rect.left, y: g.rect.top };
                 let _ = ClientToScreen(lv, &mut dst);
-                ghost_overlay_update(&mut wins[i], dst, g);
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    h,
-                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
-                );
-            } else if OVERLAYS_VISIBLE.load(Ordering::Acquire) {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    h,
-                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                );
+                ghost_overlay_update(&mut wins[idx], dst, g);
+                let h = HWND(wins[idx].hwnd as *mut c_void);
+                if !h.0.is_null() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        h,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+                    );
+                }
+                slot_sig[idx] = sig;
+            }
+            any = true;
+        }
+        // 本帧不再显示的槽位全部隐藏，槽位留待复用
+        if any {
+            for i in 0..wins.len() {
+                let spec = slot_sig[i].0;
+                if spec != usize::MAX && !gs.iter().any(|g| g.spec == spec) {
+                    if was_visible {
+                        let h = HWND(wins[i].hwnd as *mut c_void);
+                        if !h.0.is_null() {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                                h,
+                                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                            );
+                        }
+                    }
+                    slot_sig[i] = (usize::MAX, [0; 4], 0);
+                }
             }
         }
-        OVERLAYS_VISIBLE.store(true, Ordering::Release);
+        OVERLAYS_VISIBLE.store(any, Ordering::Release);
+        drop(slot_sig);
         drop(wins);
-        ghost_timer_arm();
+        if any {
+            ghost_timer_arm();
+        }
     }
 }
 
@@ -350,6 +404,20 @@ pub(crate) unsafe fn capture_hdc_rect(hdc: HDC, rc: RECT, out: &mut Vec<u32>) ->
             std::ptr::copy_nonoverlapping(sp, dp, dw);
         }
         true
+    }
+}
+
+/// 某个列表项当前是否处于选中态（LVM_GETITEMSTATE，stateMask = LVIS_SELECTED）。
+/// Windows 11 桌面图标的选中高亮由 Explorer 独立图层按项的真实位置绘制，不跟随
+/// 钉住绘制时的 DC 原点平移：选中项绝不能生成/显示定格浮窗——不透明的浮窗矩形会盖住
+/// 选中高亮，只在浮窗边缘漏出高亮的一条边（表现为快捷方式左侧多出一块竖条）。
+pub(crate) unsafe fn item_selected(lv: HWND, spec: usize) -> bool {
+    const LVM_GETITEMSTATE: u32 = 0x102C;
+    const LVIS_SELECTED: isize = 2;
+    unsafe {
+        SendMessageW(lv, LVM_GETITEMSTATE, Some(WPARAM(spec)), Some(LPARAM(LVIS_SELECTED))).0
+            & LVIS_SELECTED
+            != 0
     }
 }
 
@@ -462,11 +530,13 @@ pub(crate) unsafe fn ghost_overlay_sync(lv: HWND) {
             ghost_overlay_hide();
             return;
         }
-        // 已经整块藏在面板/折叠条下面的图标不能再补画到屏幕上（折叠态的残影就是从这里来的）
-        let gs: Vec<Ghost> = GHOSTS
+        // 已经整块藏在面板/折叠条下面的图标不能再补画到屏幕上（折叠态的残影就是从这里来的）；
+        // 选中项也不显示定格浮窗（高亮不跟随钉子平移，浮窗会盖出「左侧一块」）
+        let candidates: Vec<Ghost> = GHOSTS
             .lock()
             .map(|g| g.iter().filter(|g| !snap.fully_hidden(&g.rect)).cloned().collect())
             .unwrap_or_default();
+        let gs: Vec<Ghost> = candidates.into_iter().filter(|g| !item_selected(lv, g.spec)).collect();
         if gs.is_empty() {
             ghost_overlay_hide();
         } else {

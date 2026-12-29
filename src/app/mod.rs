@@ -14,6 +14,7 @@ pub mod appearance; // 外观增强纯逻辑：有效底色 / 图标着色格 / 
 mod avoid;    // 自由图标避让围栏的平滑让位补间
 mod create;   // 新建围栏 / 拖框创建
 mod drop;     // 图标拖放归属判定与桌面网格吸附
+pub(crate) use drop::free_icon_cmp;
 mod geometry; // 命中测试与拖动/缩放几何
 mod layout;   // 纯几何：吸附、防重叠、找空位（可单测）
 pub use geometry::{clamp_scroll_row, icon_park_pos, scroll_for_wheel, scroll_metrics};
@@ -273,6 +274,12 @@ pub struct App {
     pub hint_open: bool,
     /// 上次同步时桌面上的全部图标名（用来区分「新出现的图标」和「一直没归属的自由图标」）
     pub known: HashSet<String>,
+    /// 上拍同步时桌面自由图标（不属于任何围栏）的名称集合：新增 / 删除 / 改名都会变化，
+    /// 据此自动把新放到桌面的图标排进自由图标队列
+    pub free_seen: HashSet<String>,
+    /// 刚出现新自由图标后还允许做几次全量复核（捕捉新建后的改名；按时间节流，
+    /// 不会在右键菜单后的 120ms 快速警戒窗口里每拍都跨进程读整桌图标）
+    pub free_watch_ticks: u8,
     /// 桌面图标是否被快速隐藏（速隐）
     pub icons_hidden: bool,
     /// Peek 浮空预览是否正在显示（速隐期间把光标移到屏幕顶边感应条临时浮出；
@@ -308,8 +315,9 @@ pub struct App {
     /// 滑动补间已到终点、等待 explorer 按最终钉子位置画完一帧的版本与起始时间：
     /// 钩子截下的定格像素必须是最终排布画面，否则会把中途位置叠在真实图标上形成重影
     pub slides_hold: Option<(u32, Instant)>,
-    /// 1500ms 轮询节拍计数（轻量预检据此决定是否做全量同步 / 周期兜底复核）
-    pub poll_ticks: u32,
+    /// 最近一次成功应用全量同步的时刻：周期兜底复核 / 新图标观察窗口都按它做时间节流
+    /// （不能用「拍数」——右键后的 120ms 快速警戒拍会把 4 拍压成 0.48s 一次全量读）
+    pub last_full_sync: Option<Instant>,
     /// Tab 组运行时激活成员（group id → 成员围栏 id），不写盘；缺省取组内配置顺序首个成员
     pub tab_active: HashMap<u32, u32>,
     /// 最近一次拖动光标位置（松手合并 / 落点判定用，运行时）
@@ -327,6 +335,9 @@ pub struct App {
     pub on_apply_moves: Option<fn(&[(i32, i32, i32)]) -> bool>,
     /// 平台注入：撤掉一组钉子（平台在后台同步 / 移动未落地时延后撤除，避免图标闪回旧位置）
     pub on_clear_pin_group: Option<fn(u32)>,
+    /// 本次同步由桌面图标增删事件（回收站 / 新建 / 粘贴）触发：允许补位重排走滑行补间，
+    /// 而不是瞬间提交位置。启动 / 排序 / 还原 / 重连等同步不置位，消费一次即清零。
+    pub animate_rearrange: bool,
     /// 仅由轮询同步置位：允许用户桌面原生排序触发「归属图标归位 + 自由图标补空位」。
     /// 拖动围栏松手 / 拖放落位等主动同步不置位，避免把正常的围栏位移误判成外部排序。
     pub detect_external_sort: bool,
@@ -391,6 +402,8 @@ impl App {
             renaming: false,
             hint_open: false,
             known: HashSet::new(),
+            free_seen: HashSet::new(),
+            free_watch_ticks: 0,
             icons_hidden: false,
             peek_showing: false,
             icon_screen: Vec::new(),
@@ -406,7 +419,7 @@ impl App {
             move_pending: HashMap::new(),
             slides: Vec::new(),
             slides_hold: None,
-            poll_ticks: 0,
+            last_full_sync: None,
             tab_active: HashMap::new(),
             drag_cursor: (0, 0),
             drag_kind_last: None,
@@ -414,6 +427,7 @@ impl App {
             on_need_anim_timer: None,
             on_apply_moves: None,
             on_clear_pin_group: None,
+            animate_rearrange: false,
             detect_external_sort: false,
             external_sort_handled: false,
             free_anchor: None,
