@@ -214,6 +214,11 @@ fn attach_parent_console() {
 }
 
 fn main() {
+    // 提权助手入口（自启开关等）：在初始化日志 / 单实例 / GUI 之前直接处理并退出
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = corral_autostart::handle_elevated_cli(&argv) {
+        std::process::exit(code);
+    }
     attach_parent_console();
     log::init();
     if let Err(e) = run_main() {
@@ -313,15 +318,28 @@ fn run_main() -> Result<()> {
         );
     }
 
-    // 已有实例在跑：无论是 --settings 还是直接双击快捷方式 / 程序图标，都唤起它的设置窗口后退出。
-    // 开机自启在没有实例时冷启动（不弹面板）；有实例说明用户主动点了界面入口，弹出设置即可。
-    if args.shot.is_none() && !args.restore && another_instance_running() {
-        if platform::request_open_settings() {
-            println!("已请求正在运行的 Corral 打开设置窗口");
-        } else {
-            log_warn!("已经有另一个 Corral 在运行，但未能唤起它的设置窗口；请从托盘菜单打开");
+    // 单实例锁：开机自启同时挂了 SSO 快路径与登录计划任务兜底，可能同一瞬间各拉起一个进程；
+    // 先抢命名互斥量，抢不到的直接退出（带 --settings 的仍唤起已运行实例的设置页）。
+    // 锁句柄在进程生命周期内一直持有（故意不主动释放）。
+    if args.shot.is_none() && !args.restore {
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows::Win32::System::Threading::CreateMutexW;
+        use windows::core::w;
+        // 句柄不 CloseHandle：进程存活期间一直持有互斥量
+        let _lock = unsafe { CreateMutexW(None, true, w!("Local\\Corral.SingleInstance")) };
+        let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if already || another_instance_running() {
+            if args.settings {
+                if platform::request_open_settings() {
+                    println!("已请求正在运行的 Corral 打开设置窗口");
+                } else {
+                    log_warn!("已经有另一个 Corral 在运行，但未能唤起它的设置窗口；请从托盘菜单打开");
+                }
+            } else {
+                log_info!("已有另一个 Corral 正在启动或运行，本次重复启动直接退出");
+            }
+            return Ok(());
         }
-        return Ok(());
     }
     if args.settings {
         platform::set_open_settings_on_start();

@@ -104,6 +104,57 @@ pub(super) fn explorer_listview() -> Option<HWND> {
     }
 }
 
+/// 升级后 explorer 里可能同时挂着多个历史版本的绘制钩子：旧 Corral 进程注入的 DLL 不随
+/// 旧进程退出，只随 explorer 退出才消失，新旧子类化层层叠加会拖慢每一次绘制 / 命中回调。
+/// 钩子就绪时枚举 explorer 里其它 Corral 绘制钩子消息窗口，请它们自我卸载（旧版本不认识该消息则忽略）。
+pub(super) unsafe fn unload_foreign_hooks() {
+    unsafe {
+        const WM_CORRAL_UNLOAD: u32 = 0x8000 + 0x0D;
+        let Some(cur) = names() else { return };
+        let Some(lv) = explorer_listview() else { return };
+        let mut lv_pid = 0u32;
+        GetWindowThreadProcessId(lv, Some(&mut lv_pid));
+        if lv_pid == 0 {
+            return;
+        }
+        let prefix: Vec<u16> = corral_dock_protocol::WND_SUFFIX.encode_utf16().collect();
+        let cur_wnd: Vec<u16> = cur.wnd.encode_utf16().collect();
+        let mut after: Option<HWND> = None;
+        let mut count = 0usize;
+        loop {
+            let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), after, None, None) else { break };
+            if h.0.is_null() {
+                break;
+            }
+            after = Some(h);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != lv_pid {
+                continue;
+            }
+            let mut buf = [0u16; 128];
+            let n = GetClassNameW(h, &mut buf);
+            if n <= 0 {
+                continue;
+            }
+            let cls = &buf[..n as usize];
+            if cls == cur_wnd.as_slice() {
+                continue;
+            }
+            let Some(rest) = cls.strip_prefix(prefix.as_slice()) else { continue };
+            // 定格浮窗等派生命名（`...-Ghost`）不是绘制钩子的消息窗口
+            if rest.contains(&(b'-' as u16)) {
+                continue;
+            }
+            let _ = PostMessageW(Some(h), WM_CORRAL_UNLOAD, WPARAM(0), LPARAM(0));
+            count += 1;
+        }
+        if count > 0 {
+            crate::log_info!("已通知 {count} 个旧版绘制钩子退出");
+        }
+    }
+}
+
 /// Explorer 重启（旧 explorer 进程里的钩子随之消失）后重置对接状态：
 /// 清掉旧裁剪 / 钉子 / 面板 / 脏区与注入退避，等新 explorer 加载 DLL 后按正常激活流程重新发布。
 pub fn reset_after_explorer_restart() {
@@ -236,6 +287,7 @@ pub fn init() {
                 pending_dirty: Vec::new(),
                 pending_full: false,
                 need_post: false,
+                drive_dirty: false,
                 painted: version,
                 ack,
                 changed,
@@ -247,6 +299,7 @@ pub fn init() {
                 drive_disabled: false,
                 drive_retry_at: None,
                 drive_retries: 0,
+                move_grace_until: None,
                 panels: [PanelSlot::EMPTY; MAX_PANELS],
             });
         }
@@ -327,6 +380,7 @@ pub(super) unsafe fn inject_if_needed(d: &mut Dock) -> bool {
             if !d.active {
                 d.active = true;
                 NEED_REPUBLISH.store(true, Ordering::Release);
+                unload_foreign_hooks();
             }
             d.inject_fails = 0;
             d.last_fail_log = None;
@@ -393,6 +447,7 @@ pub fn check_ready() -> bool {
                 d.inject_fails = 0;
                 d.last_fail_log = None;
                 NEED_REPUBLISH.store(true, Ordering::Release);
+                unload_foreign_hooks();
             }
             true
         } else {

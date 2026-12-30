@@ -69,13 +69,25 @@ impl App {
     /// 立即结束拖放滑动补间：提交真实位置并撤掉本来源的 pins。
     /// 后台异步写入时钉子延后到移动落地再撤（`clear_pin_group`），避免真实位置未就位先撤钉闪回。
     pub fn finish_slides(&mut self) {
-        self.slides_hold = None;
+        // 只有「最终格那一帧已经发布并等过回执」的阶段（slides_hold 非空）才允许跳过真实提交：
+        // 其它入口（同步打断、拖围栏收尾）可能停在动画中途，驱动已落地的只是中间帧，必须提交终点。
+        let at_final = self.slides_hold.take().is_some();
         if self.slides.is_empty() {
             return;
         }
         let slides = std::mem::take(&mut self.slides);
-        let moves: Vec<(i32, i32, i32)> = slides.iter().map(|s| (s.idx, s.to.0, s.to.1)).collect();
-        self.submit_moves(&moves);
+        // 进程内位置驱动已把真实图标逐帧推到目标格且最新一帧已落地：真实位置就是终点，
+        // 不必再经后台 I/O 线程补发一次相同坐标的移动（多一次整批位置写入 = 整批图标
+        // 再被 Explorer 失效重绘一遍，动画结束后又闪一下，还要多等一个 MovesDone 往返）。
+        // 驱动不可用 / 回退旧路径 / 最后一帧没消费到时仍走真实提交，保证图标一定落位。
+        if !(at_final && crate::dock::drive_at_target()) {
+            let moves: Vec<(i32, i32, i32)> = slides.iter().map(|s| (s.idx, s.to.0, s.to.1)).collect();
+            self.submit_moves(&moves);
+        } else {
+            // 已落位：同样给一小段错位校验宽限，避免 Explorer 的项位置读回晚一拍时
+            // 把刚停好的图标误判成 displaced 整项跳过（收尾闪一下）
+            crate::dock::note_moves_submitted();
+        }
         self.clear_pin_group(crate::dock::PIN_GROUP_SLIDE);
     }
 

@@ -73,7 +73,7 @@ pub fn window_exists(class: &str) -> bool {
     unsafe { FindWindowW(PCWSTR(w.as_ptr()), PCWSTR::null()).is_ok() }
 }
 
-/// 未指定安装目录时的默认位置：%LOCALAPPDATA%\Programs\Corral（当前用户安装，无需管理员权限）
+/// 未指定安装目录时的默认位置：%LOCALAPPDATA%\Programs\Corral（安装器以管理员运行时仍是当前用户目录）
 pub fn default_install_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -185,75 +185,49 @@ fn create_shortcut(lnk: &Path, target: &Path, args: &str, desc: &str) -> Result<
     Ok(())
 }
 
-/// 快捷方式左下角小箭头由 HKLM\SOFTWARE\Classes 下这三类文件类型的 `IsShortcut` 值触发。
-/// 删掉后资源管理器不再给 .lnk / .pif / .url 叠快捷方式箭头，且重启后依然生效。
-/// 卸载时有意不恢复（卸载后也不要箭头）；覆盖更新时值已删掉直接跳过，不再弹 UAC。
-const SHORTCUT_ARROW_KEYS: [&str; 3] = [
+/// 系统快捷方式关联自检：`HKLM\SOFTWARE\Classes` 下三类文件类型的 `IsShortcut` 值（空 REG_SZ）
+/// 是 Shell 识别 `.lnk` / `.pif` / `.url` 快捷方式的前提。缺失时双击这些文件会报
+/// 「该文件没有与之关联的应用来执行该操作」，任务栏固定项 / 开始菜单更新同样会失败。
+///
+/// 安装器的硬约束：**只能补缺失的标准值，绝不删除或改写已有值**。安装 / 覆盖更新结束时
+/// 体检并自愈，旧版遗留或外部工具造成的缺失都会在这里恢复。
+const SHORTCUT_ASSOC_KEYS: [&str; 3] = [
     r"SOFTWARE\Classes\lnkfile",
     r"SOFTWARE\Classes\piffile",
     r"SOFTWARE\Classes\InternetShortcut",
 ];
 
-fn shortcut_arrow_values_present() -> bool {
+fn shortcut_assoc_missing() -> Vec<&'static str> {
     let hk = RegKey::predef(HKEY_LOCAL_MACHINE);
-    SHORTCUT_ARROW_KEYS.iter().any(|sub| {
-        hk.open_subkey(sub)
-            .ok()
-            .is_some_and(|key| key.get_raw_value("IsShortcut").is_ok())
-    })
+    SHORTCUT_ASSOC_KEYS
+        .iter()
+        .copied()
+        .filter(|sub| {
+            hk.open_subkey(sub)
+                .ok()
+                .is_some_and(|key| key.get_raw_value("IsShortcut").is_err())
+        })
+        .collect()
 }
 
-fn try_remove_arrow_values() -> bool {
+/// 普通权限直接补缺失值（标准值必须是空 REG_SZ）；已有值一律跳过
+fn try_restore_shortcut_assoc(missing: &[&str]) -> bool {
     let hk = RegKey::predef(HKEY_LOCAL_MACHINE);
-    for sub in SHORTCUT_ARROW_KEYS {
-        if let Ok(key) = hk.open_subkey_with_flags(sub, KEY_SET_VALUE) {
-            let _ = key.delete_value("IsShortcut");
+    for sub in missing {
+        if let Ok(key) = hk.open_subkey_with_flags(sub, KEY_SET_VALUE)
+            && key.get_raw_value("IsShortcut").is_err()
+        {
+            let _ = key.set_value("IsShortcut", &"");
         }
     }
-    !shortcut_arrow_values_present()
+    shortcut_assoc_missing().is_empty()
 }
 
-fn refresh_shell_icons() {
+fn refresh_shell_associations() {
     use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
-}
-
-fn elevate_hide_shortcut_arrows() -> Result<(), String> {
-    let mut ps = String::from("$ErrorActionPreference='SilentlyContinue'\n");
-    for sub in SHORTCUT_ARROW_KEYS {
-        ps.push_str(&format!(
-            "Remove-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\\{sub}' -Name 'IsShortcut' -ErrorAction SilentlyContinue\n"
-        ));
-    }
-    let ps1 = write_setup_temp("hide-shortcut-arrows.ps1", ps.as_bytes())
-        .ok_or_else(|| "无法写入临时脚本".to_string())?;
-    let ps1_s = ps1.display().to_string();
-    let elevate = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList \
-         '-NoProfile','-ExecutionPolicy','Bypass','-File',{}; exit $p.ExitCode",
-        ps_quote(&ps1_s),
-    );
-    powershell(&elevate)?;
-    if shortcut_arrow_values_present() {
-        Err("隐藏快捷方式箭头未完成（可能取消了管理员授权）".to_string())
-    } else {
-        Ok(())
-    }
-}
-
-/// 系统级永久隐藏快捷方式左下角小箭头（安装 / 覆盖更新都保证生效；卸载不恢复）。
-/// 普通权限可直接写 HKLM 时立即生效；否则弹一次 UAC，值删掉后后续更新不再弹。
-fn hide_shortcut_arrows() -> Result<(), String> {
-    if !shortcut_arrow_values_present() {
-        return Ok(());
-    }
-    if !try_remove_arrow_values() {
-        elevate_hide_shortcut_arrows()?;
-    }
-    refresh_shell_icons();
-    Ok(())
 }
 
 fn register_uninstall(dir: &Path) -> Result<(), String> {
@@ -281,11 +255,14 @@ fn register_uninstall(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 关闭自启（普通权限部分）：删除登录时计划任务与旧 Run 键；
+/// Explorer 启动加载项（HKLM）若存在，由安装末尾那次提权一并注销。
 fn set_autostart(exe: &Path, cfg: &Path, on: bool) -> Result<(), String> {
     if on {
-        corral_autostart::enable(exe, cfg).map_err(|e| format!("写入开机自启失败: {e}"))
+        corral_autostart::enable_task_only(exe, cfg).map_err(|e| format!("写入开机自启失败: {e}"))
     } else {
-        corral_autostart::disable().map_err(|e| format!("关闭开机自启失败: {e}"))
+        corral_autostart::disable_best_effort();
+        Ok(())
     }
 }
 
@@ -337,9 +314,10 @@ fn write_setup_temp(name: &str, bytes: &[u8]) -> Option<PathBuf> {
     Some(p)
 }
 
-/// 首次安装回退：自签名证书还没进机器级受信存储时，弹一次 UAC 导入证书并注册稀疏包
-/// （Add-AppxPackage 只认 LocalMachine\Root / TrustedPeople 里的根证书）。之后升级不再需要提权。
-fn elevate_register_desktop_menu(dir: &Path) -> Result<(), String> {
+/// 首次安装回退（须在已提权进程里执行）：自签名证书还没进机器级受信存储时，
+/// 导入证书并注册稀疏包（Add-AppxPackage 只认 LocalMachine\Root / TrustedPeople 里的根证书）。
+/// 这里直接跑脚本，不再自己发起 UAC —— 提权由安装器入口统一完成一次。
+fn register_desktop_menu_direct(dir: &Path) -> Result<(), String> {
     let cer_s = write_setup_temp("corral-codesign.cer", CORRAL_CODESIGN_CER)
         .ok_or_else(|| "无法写入临时证书文件".to_string())?
         .display()
@@ -353,28 +331,16 @@ fn elevate_register_desktop_menu(dir: &Path) -> Result<(), String> {
         msix = ps_quote(&msix_s),
         dir = ps_quote(&dir_s),
     );
-    let ps1 = write_setup_temp("register-desktop-menu.ps1", script.as_bytes())
-        .ok_or_else(|| "无法写入临时注册脚本".to_string())?
-        .display()
-        .to_string();
-    let elevate = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',{}; exit $p.ExitCode",
-        ps_quote(&ps1),
-    );
-    powershell(&elevate)?;
+    powershell(&script)?;
     let check = format!(
         "if (Get-AppxPackage -Name {}) {{ exit 0 }} else {{ exit 1 }}",
         ps_quote(DESKTOP_MENU_PACKAGE)
     );
-    powershell(&check).map_err(|_| "桌面右键菜单注册未完成（可能取消了管理员授权）".to_string())
-}
-
-/// 注册桌面右键菜单稀疏包（Win11 原生菜单里的「配置 Corral」）。失败只影响这个入口，不阻断安装。
-fn register_desktop_menu(dir: &Path) -> Result<(), String> {
-    if try_register_desktop_menu(dir).is_ok() {
-        return Ok(());
+    if matches!(powershell_code(&check), Ok(0)) {
+        Ok(())
+    } else {
+        Err("桌面右键菜单注册未完成".to_string())
     }
-    elevate_register_desktop_menu(dir)
 }
 
 fn unregister_desktop_menu() {
@@ -441,10 +407,10 @@ fn remove_temp_setup() {
     let _ = fs::remove_dir_all(std::env::temp_dir().join("corral-setup"));
 }
 
-/// 提权收尾：删除机器级受信存储里的自签证书；把暂时删不掉的残留（被 explorer 占用的旧 DLL、
-/// 删不掉的目录）登记到重启后删除（PendingFileRenameOperations）。只在确实需要时调用，
-/// 普通权限卸载不会弹 UAC。
-fn elevate_cleanup(leftovers: &[PathBuf]) {
+/// 卸载收尾：删除机器级受信存储里的自签证书、注销残留的 Explorer 启动加载项；把暂时删不掉的
+/// 残留（被 explorer 占用的旧 DLL、删不掉的目录）登记到重启后删除（PendingFileRenameOperations）。
+/// 卸载程序（安装包副本）同样以管理员身份运行，这里直接执行脚本，不再二次提权。
+fn cleanup_system(leftovers: &[PathBuf]) {
     let mut ps = String::new();
     ps.push_str("$ErrorActionPreference='SilentlyContinue'\n");
     ps.push_str(&format!(
@@ -480,13 +446,20 @@ fn elevate_cleanup(leftovers: &[PathBuf]) {
     let Some(ps1) = write_setup_temp("uninstall-cleanup.ps1", ps.as_bytes()) else {
         return;
     };
-    let ps1_s = ps1.display().to_string();
-    let elevate = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList \
-         '-NoProfile','-ExecutionPolicy','Bypass','-File',{}; exit $p.ExitCode",
-        ps_quote(&ps1_s),
-    );
-    let _ = powershell(&elevate);
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &ps1.display().to_string(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    if let Err(e) = status {
+        eprintln!("[corral-setup] run uninstall cleanup failed: {e}");
+    }
     remove_temp_setup();
 }
 
@@ -659,15 +632,34 @@ pub fn perform_install(opts: &InstallOpts, progress: Option<&dyn Fn(u32, &str)>)
     report(60, "正在写入卸载与自启配置…");
     register_uninstall(&dir)?;
     set_autostart(&exe_dst, &data_dir_for(&dir).join("config.json"), opts.autostart)?;
-    // 系统级隐藏快捷方式左下角箭头（首次可能需要一次管理员授权；之后更新 / 卸载都保持无箭头）
-    report(64, "正在隐藏快捷方式箭头…");
-    if let Err(e) = hide_shortcut_arrows() {
-        eprintln!("[corral-setup] hide shortcut arrows failed: {e}");
+
+    // 系统组件：安装器清单声明 requireAdministrator，进程本身就是管理员，直接写入即可，不再二次提权。
+    // 快捷方式关联只补缺失的标准空值（已有值一律不动）；自启按选项注册 / 注销 Explorer 启动加载项；
+    // 桌面右键菜单稀疏包优先轻量重注册，证书未受信时再导入证书并注册。失败只影响对应入口，不阻断安装。
+    report(66, "正在配置系统组件…");
+    let missing = shortcut_assoc_missing();
+    if !missing.is_empty() {
+        if !try_restore_shortcut_assoc(&missing) {
+            eprintln!("[corral-setup] restore shortcut associations failed");
+        }
+        refresh_shell_associations();
     }
-    // 桌面右键菜单项（稀疏 MSIX 包）：首次注册可能需要一次系统授权；失败只影响这个入口，不阻断安装
-    report(70, "正在注册桌面右键菜单（首次可能需要系统授权）…");
-    if let Err(e) = register_desktop_menu(&dir) {
-        eprintln!("[corral-setup] desktop menu registration failed: {e}");
+    if opts.autostart {
+        if !(corral_autostart::sso_registered() && corral_autostart::sso_points_to(&dir))
+            && let Err(e) = corral_autostart::register_sso(&dir)
+        {
+            eprintln!("[corral-setup] register explorer startup loader failed: {e}");
+        }
+    } else if corral_autostart::sso_registered()
+        && let Err(e) = corral_autostart::unregister_sso()
+    {
+        eprintln!("[corral-setup] unregister explorer startup loader failed: {e}");
+    }
+    if let Err(e) = try_register_desktop_menu(&dir) {
+        eprintln!("[corral-setup] desktop menu quick registration failed: {e}");
+        if let Err(e) = register_desktop_menu_direct(&dir) {
+            eprintln!("[corral-setup] desktop menu registration failed: {e}");
+        }
     }
     report(95, "正在清理临时文件…");
     cleanup_update_cache(&self_exe, &dir);
@@ -782,8 +774,8 @@ fn remove_tree(path: &Path, leftovers: &mut Vec<PathBuf>) {
 /// 卸载：程序文件、快捷方式、注册表、桌面右键菜单、配置数据、旧版数据目录、临时文件、
 /// 自签证书全部清除，不留任何用户数据与设置。
 ///
-/// 少数被 explorer 等进程占用的残留（老版本钩子 DLL 不会响应卸载消息）以及机器级存储里的
-/// 证书需要管理员权限：这时提权一次（UAC）删除证书并把残留登记到重启后删除；普通情况不需要。
+/// 卸载程序是安装包副本，清单同样要求管理员权限（启动时系统弹一次 UAC），
+/// 证书、Explorer 启动加载项与延迟删除残留都在当前提权进程里直接处理，不再二次提权。
 pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), String> {
     let report = |pct, stage: &str| {
         if let Some(f) = progress {
@@ -794,6 +786,20 @@ pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), Str
     let dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(current_install_dir);
     let corral = dir.join("corral.exe");
     let data_dir = data_dir_for(&dir);
+
+    // 先确认这确实是 Corral 安装目录（有主程序或注入 / 菜单组件）：卸载器只是被拷到桌面、
+    // 下载目录等别处运行时，绝不能停掉正在运行的 Corral，更不能递归删除所在目录或它的 data
+    let install_dir_like = corral.exists()
+        || dir.join("corral_dock.dll").exists()
+        || dir.join("corral_sso.dll").exists()
+        || dir.join(DESKTOP_MENU_DLL_NAME).exists()
+        || dir.join(DESKTOP_MENU_MSIX_NAME).exists();
+    if !install_dir_like {
+        return Err(format!(
+            "当前目录不是 Corral 安装目录（{}），已取消卸载",
+            dir.display()
+        ));
+    }
 
     report(5, "正在检查运行中的 Corral…");
     stop_corral(&corral)?;
@@ -831,13 +837,6 @@ pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), Str
     }
     remove_temp_setup();
 
-    // 确认这确实是 Corral 安装目录（里面原本有主程序、注入/菜单 DLL 或数据目录）：
-    // 卸载器只是被拷到桌面 / 下载目录等别处运行时，绝不能把所在整个目录递归删掉
-    let install_dir_like = corral.exists()
-        || dir.join("corral_dock.dll").exists()
-        || dir.join(DESKTOP_MENU_DLL_NAME).exists()
-        || dir.join(DESKTOP_MENU_MSIX_NAME).exists()
-        || data_dir.exists();
     // 主程序直接删除；卸载程序自身与安装目录安排在退出后清理
     report(75, "正在清理程序文件…");
     for name in [
@@ -854,7 +853,7 @@ pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), Str
     }
     schedule_delete(&exe);
     // 程序文件没删干净：把安装目录放在最后登记，重启后等文件删掉再删目录
-    if install_dir_like && !leftovers.is_empty() {
+    if !leftovers.is_empty() {
         leftovers.push(dir.clone());
     }
 
@@ -869,7 +868,7 @@ pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), Str
         && !dir_str.contains(['%', '"', '\r', '\n'])
         && Path::new(&dir_str).parent().is_some()
         && !is_drive_root;
-    if install_dir_like && cmd_safe {
+    if cmd_safe {
         let script = format!("ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"{}\"", trimmed);
         // /D 禁用 AutoRun（HKCU\...\Command Processor\AutoRun），避免用户注册表里的自动命令被顺带执行
         let _ = Command::new("cmd.exe")
@@ -879,26 +878,112 @@ pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), Str
             .spawn();
     }
 
-    // 证书：当前用户的直接删；机器级存储里的证书和删不掉的残留需要一次管理员授权
-    report(90, "正在清理代码签名证书（首次可能需要系统授权）…");
+    // 证书与残留清理：卸载程序已是管理员，当前进程直接执行清理脚本
+    report(90, "正在清理代码签名证书与残留文件…");
     remove_user_certs();
     let lm_certs = local_machine_certs_present();
     let sso_left = corral_autostart::sso_registered();
     if lm_certs || sso_left || !leftovers.is_empty() {
-        elevate_cleanup(&leftovers);
+        cleanup_system(&leftovers);
     }
 
     report(100, "卸载完成");
     Ok(())
 }
 
-/// 启动已安装的 Corral；open_settings 用于交互安装完成后拉起欢迎/设置面板
+/// 借桌面外壳 explorer.exe 的令牌以普通用户身份（中完整性）启动目标程序。
+/// 安装器 / 卸载程序以管理员身份运行，直接 `Command::spawn` 会让 Corral 继承高完整性令牌，
+/// 与 explorer 之间的窗口消息、拖放会被 UIPI 拦截；成功后返回 true。
+fn spawn_unelevated(exe: &Path, args: &[&str]) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_QUERY,
+        TokenPrimary,
+    };
+    use windows::Win32::System::Threading::{
+        CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, LOGON_WITH_PROFILE, OpenProcess,
+        OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+    use windows::core::PWSTR;
+
+    let exe_w = wide(exe.as_os_str());
+    let mut cmdline = format!("\"{}\"", exe.display());
+    for a in args {
+        cmdline.push(' ');
+        cmdline.push_str(a);
+    }
+    let mut cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    let dir_w = wide(exe.parent().unwrap_or_else(|| Path::new(".")).as_os_str());
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut user_token = HANDLE::default();
+        let opened = OpenProcessToken(proc, TOKEN_QUERY | TOKEN_DUPLICATE, &mut user_token).is_ok();
+        let _ = CloseHandle(proc);
+        if !opened {
+            return false;
+        }
+        let mut primary = HANDLE::default();
+        let dup = DuplicateTokenEx(
+            user_token,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        );
+        let _ = CloseHandle(user_token);
+        if dup.is_err() {
+            return false;
+        }
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let res = CreateProcessWithTokenW(
+            primary,
+            LOGON_WITH_PROFILE,
+            PCWSTR(exe_w.as_ptr()),
+            Some(PWSTR(cmdline_w.as_mut_ptr())),
+            CREATE_UNICODE_ENVIRONMENT,
+            None,
+            PCWSTR(dir_w.as_ptr()),
+            &si,
+            &mut pi,
+        );
+        let _ = CloseHandle(primary);
+        if res.is_err() {
+            return false;
+        }
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+        true
+    }
+}
+
+/// 启动已安装的 Corral；open_settings 用于交互安装完成后拉起欢迎/设置面板。
+/// 安装器以管理员身份运行，优先借 explorer 令牌以普通权限启动，避免 Corral 以高完整性常驻。
 pub fn launch_corral(dir: &Path, open_settings: bool) {
     let exe = dir.join("corral.exe");
-    let mut cmd = Command::new(exe);
-    if open_settings {
-        cmd.arg("--settings");
+    let args: &[&str] = if open_settings { &["--settings"] } else { &[] };
+    if !spawn_unelevated(&exe, args) {
+        let mut cmd = Command::new(&exe);
+        if open_settings {
+            cmd.arg("--settings");
+        }
+        let _ = cmd.spawn();
     }
-    let _ = cmd.spawn();
 }
 

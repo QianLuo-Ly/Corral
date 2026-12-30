@@ -236,6 +236,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 flush_selection_preview();
                 return LRESULT(0);
             }
+            WM_APP_DROP_HL => {
+                // 图标拖放落点高亮：低层鼠标钩子只入队目标格，主线程异步渲染并贴图
+                apply_drop_highlight();
+                return LRESULT(0);
+            }
             WM_APP_CREATE_FENCE => {
                 finish_pending_fence();
                 return LRESULT(0);
@@ -321,11 +326,28 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                             .unwrap_or(false)
                     })
                     .unwrap_or(false);
+                // 松手瞬间先把落进围栏的图标乐观纳入归属并让钩子把它留在面板之上：
+                // 否则 130ms 落位等待期间图标会被面板盖住、之后再冒出来滑向格子（闪一下 + 顿一下）。
+                if !fast
+                    && let Some(d) = drop.as_ref()
+                {
+                    let claimed = app::try_app()
+                        .and_then(|c| c.try_borrow_mut().ok())
+                        .map(|mut a| a.preclaim_drop(d))
+                        .unwrap_or(false);
+                    if claimed {
+                        update_icon_clipping();
+                        crate::dock::flush();
+                    }
+                }
                 if let Ok(mut a) = ACTIVE_ICON_DROP.lock() {
                     *a = drop;
                 }
                 SETTLE_LEFT.store(SETTLE_TICKS, Ordering::Relaxed);
-                let _ = SetTimer(Some(hwnd), TIMER_SETTLE, if fast { 30 } else { 130 }, None);
+                // 外部拖入的首拍等待只用于等 Explorer 的 OLE 拖放收尾把图标写到松手点；
+                // 130ms 是保守值，体感上就是「松手后愣一下才开始动」，缩到 90ms 仍留足余量，
+                // 万一 Explorer 写晚了，后面的复核拍（left=5 / left=1）还会按真实位置再校正
+                let _ = SetTimer(Some(hwnd), TIMER_SETTLE, if fast { 30 } else { 90 }, None);
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == TIMER_SETTLE => {
@@ -745,6 +767,8 @@ pub(crate) unsafe fn reattach_desktop() -> bool {
             a.reflows.clear();
             a.slides.clear();
             a.slides_hold = None;
+            a.avoid.clear();
+            a.avoid_hold = None;
             a.expected.clear();
             a.icon_screen.clear();
             a.icon_screen_idx.clear();
@@ -871,6 +895,8 @@ unsafe fn try_attach_desktop() -> bool {
             a.reflows.clear();
             a.slides.clear();
             a.slides_hold = None;
+            a.avoid.clear();
+            a.avoid_hold = None;
             a.expected.clear();
             a.icon_screen.clear();
             a.icon_screen_idx.clear();

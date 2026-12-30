@@ -84,7 +84,7 @@ struct UiState {
     hover: Option<u32>,
     status: String,
     error: Option<String>,
-    /// 后台任务（安装/卸载要跑脚本、等 UAC，不能阻塞 UI 线程）进行中
+    /// 后台任务（安装/卸载要复制文件、跑系统脚本，不能阻塞 UI 线程）进行中
     busy: bool,
     task: Option<Receiver<Result<(), String>>>,
     /// 安装阶段进度（后台线程发送，主线程定时读取刷新 UI）
@@ -443,7 +443,7 @@ fn paint_install_ready(st: &mut UiState, hdc: HDC) {
     button(st, hdc, 484, 130, 84, 36, "浏览…", BtnKind::Secondary, HIT_BROWSE);
     text(
         hdc,
-        "默认安装到当前用户目录（C 盘）；可直接修改路径或点「浏览…」选其他磁盘，无需管理员权限。",
+        "默认安装到当前用户目录（C 盘）；可直接修改路径或点「浏览…」选其他磁盘。安装 / 卸载需要管理员权限，启动时会请求一次 UAC 授权，之后全程不再弹窗。",
         st.srect(32, 172, 536, 20),
         st.s(11),
         false,

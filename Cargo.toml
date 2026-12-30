@@ -1,6 +1,6 @@
 [package]
 name = "corral"
-version = "0.6.5"
+version = "0.6.7"
 edition = "2024"
 description = "Corral — a Rust desktop fence organizer for Windows"
 

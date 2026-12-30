@@ -20,7 +20,7 @@ use corral_dock_protocol::{
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, WPARAM};
@@ -35,7 +35,7 @@ use windows::Win32::System::Threading::{
     PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowThreadProcessId, HWND_MESSAGE, IsWindow, PostMessageW,
+    FindWindowExW, GetClassNameW, GetWindowThreadProcessId, HWND_MESSAGE, IsWindow, PostMessageW,
     RegisterWindowMessageW,
 };
 
@@ -119,6 +119,8 @@ struct Dock {
     pending_full: bool,
     /// 自上次写入共享内存以来又有新的脏区需要通知钩子
     need_post: bool,
+    /// 驱动模式下有待下发的位置帧：不产生绘制脏区，但必须写共享内存并通知 DLL 推进真实位置
+    drive_dirty: bool,
     /// 钩子最近一次回执「已画完」的版本号
     painted: u32,
     /// 「已重绘」回执消息 id
@@ -141,6 +143,9 @@ struct Dock {
     drive_retry_at: Option<Instant>,
     /// 已安排的驱动重试次数
     drive_retries: u32,
+    /// 最近一次提交真实图标移动后的宽限截止时刻：期间不做归属格位的错位校验，
+    /// 避免 Explorer 自己的移动补间还没走完就把图标判成「错位」而整项隐藏（动画收尾闪一下）
+    move_grace_until: Option<Instant>,
     panels: [PanelSlot; MAX_PANELS],
 }
 
@@ -167,6 +172,28 @@ mod region;
 pub use dll::*;
 pub use region::*;
 
+/// 后台已排队但还没落地的真实图标移动批次数（由 desk_io 维护）
+static MOVES_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// 同步后台移动在途数：在途期间不做期望位置校验。
+/// 不能只靠 `note_moves_submitted` 的固定宽限：I/O 线程排队慢于宽限期时，
+/// 真实位置还没写进 explorer，`keep_pos` 校验会把图标判成 displaced 整项跳过（闪没/闪回）。
+pub fn set_moves_inflight(n: usize) {
+    MOVES_INFLIGHT.store(n, Ordering::Release);
+}
+
+/// 每次提交一批真实图标移动时调用：接下来一小段时间内暂停归属格位错位校验
+/// （Explorer 的移动补间结束前 `LVM_GETITEMPOSITION` 仍可能停在过渡位置）。
+/// 与 App 的 `MOVE_GRACE_MS` 同一量级，足以覆盖原生补间，又不会长期关闭排序保护。
+pub fn note_moves_submitted() {
+    const MOVE_SETTLE_MS: u64 = 600;
+    if let Ok(mut guard) = DOCK.lock()
+        && let Some(d) = guard.as_mut()
+    {
+        d.move_grace_until = Some(Instant::now() + std::time::Duration::from_millis(MOVE_SETTLE_MS));
+    }
+}
+
 /// 把内存视图整体写进共享内存（seqlock：奇数 = 写入中，写完 +1 变偶数）
 unsafe fn write_shared(d: &mut Dock) {
     unsafe {
@@ -190,6 +217,13 @@ unsafe fn write_shared(d: &mut Dock) {
             } else {
                 None
             };
+            // 首次判定驱动不可用：回退旧路径后当前这一帧钉子要靠绘制平移才看得出来，
+            // 驱动期间没有为它发过绘制脏区，这里补一次（驱动重试成功前的几帧不会逐帧跑到这里）
+            if !d.pins.is_empty() {
+                let pins = std::mem::take(&mut d.pins);
+                push_pin_dirty_clustered(d, &pins);
+                d.pins = pins;
+            }
         }
         if d.drive_disabled
             && let Some(at) = d.drive_retry_at
@@ -271,11 +305,19 @@ unsafe fn write_shared(d: &mut Dock) {
         let mut expect: std::collections::HashMap<i32, [i32; 2]> = std::collections::HashMap::new();
         // 驱动模式动画中（pins 非空）真实位置由 DLL 逐帧推进，此刻的期望位置不成立：
         // 保持 `MIN`（不校验），否则正在滑动的图标会被判成 displaced 而整项跳过绘制。
-        let check_static = !driving || d.pins.is_empty();
+        // 刚提交完真实位置的一小段宽限期内同样不校验：Explorer 的移动补间还没走完时
+        // 读到的仍是过渡位置，判成错位会把刚落到格子里的图标整项跳过（动画收尾闪一下）。
+        let settling = MOVES_INFLIGHT.load(Ordering::Acquire) > 0
+            || d.move_grace_until.is_some_and(|t| Instant::now() < t);
+        let check_static = !driving || (d.pins.is_empty() && !settling);
         if check_static
             && let Some(a) = crate::app::try_app().and_then(|c| c.try_borrow().ok())
         {
             for (n, x, y) in &a.icon_screen {
+                // 松手瞬间预认领的图标：当前位置就是松手点，还没有格子坐标可校验
+                if !a.preclaimed.is_empty() && a.preclaimed.contains(n) {
+                    continue;
+                }
                 if let Some(&idx) = a.icon_indices.get(n) {
                     expect.insert(idx, [x - ox, y - oy]);
                 }
@@ -346,13 +388,9 @@ fn push_dirty_rect(d: &mut Dock, r: RECT) {
         }
     }
 }
-/// 把一组钉子（ListView 客户区坐标）按 240px 块聚类后标脏，避免分散的钉子合成一个全屏大脏区。
-/// `set` 中同时包含旧位置与新位置：ListView 只在无效区相交时才绘制对应项，
-/// 两边都标脏才不会留残影或整颗消失。
-fn push_pin_dirty_clustered(d: &mut Dock, set: &[(i32, i32, i32)]) {
-    const CELL: i32 = 240;
-    let (ox, oy) = lv_origin();
-    let (cw, ch) = match crate::app::try_app().and_then(|a| a.try_borrow().ok()) {
+/// 当前格子尺寸（用于按图标矩形标脏）；App 借不到时回退最近一次缓存值
+fn dirty_cell_size() -> (i32, i32) {
+    match crate::app::try_app().and_then(|a| a.try_borrow().ok()) {
         Some(a) => {
             let size = (a.cell_w.max(a.fence_cell_w).max(1), a.cell_h.max(a.fence_cell_h).max(1));
             if let Ok(mut c) = LAST_CELL.lock() {
@@ -361,7 +399,16 @@ fn push_pin_dirty_clustered(d: &mut Dock, set: &[(i32, i32, i32)]) {
             size
         }
         None => LAST_CELL.lock().ok().map(|g| *g).unwrap_or((76, 100)),
-    };
+    }
+}
+
+/// 把一组钉子（ListView 客户区坐标）按 240px 块聚类后标脏，避免分散的钉子合成一个全屏大脏区。
+/// `set` 中同时包含旧位置与新位置：ListView 只在无效区相交时才绘制对应项，
+/// 两边都标脏才不会留残影或整颗消失。
+fn push_pin_dirty_clustered(d: &mut Dock, set: &[(i32, i32, i32)]) {
+    const CELL: i32 = 240;
+    let (ox, oy) = lv_origin();
+    let (cw, ch) = dirty_cell_size();
     let mut buckets_keys = [(0i32, 0i32); MAX_PINS];
     let mut buckets_bounds = [[i32::MAX, i32::MAX, i32::MIN, i32::MIN]; MAX_PINS];
     let mut n_buckets = 0usize;
@@ -409,6 +456,30 @@ fn push_pin_dirty_clustered(d: &mut Dock, set: &[(i32, i32, i32)]) {
             let _ = windows::Win32::Graphics::Gdi::InflateRect(&mut rr, 6, 6);
         }
         push_dirty_rect(d, rr);
+    }
+}
+
+/// 驱动模式下按「图标实际占用的矩形」逐项标脏（旧位置 + 新位置）。
+///
+/// 驱动模式的 pins 是 DLL 逐帧推进真实位置的目标：Explorer 移动项时一般会让旧/新项矩形失效，
+/// 这里仍按真实图标尺寸补一遍，保证每一帧被移动的图标一定重画；但绝不能用 240px 聚类块 ——
+/// 那会把周边的邻格图标一起卷进同步重绘，一帧就是大半张桌面，动画必然掉帧、闪屏。
+fn push_pin_dirty_precise(d: &mut Dock, set: &[(i32, i32, i32)]) {
+    let (ox, oy) = lv_origin();
+    let (cw, ch) = dirty_cell_size();
+    for &(idx, x, y) in set {
+        if idx < 0 {
+            continue;
+        }
+        push_dirty_rect(
+            d,
+            RECT {
+                left: x + ox - 6,
+                top: y + oy - 4,
+                right: x + ox + cw + 6,
+                bottom: y + oy + ch + 4,
+            },
+        );
     }
 }
 
@@ -704,9 +775,8 @@ fn publish_inner(
             std::mem::swap(&mut old, &mut d.pins);
             d.pins.clear();
             d.pins.extend_from_slice(p);
-            // 只标脏「位置真的变了」的钉子，并按 240px 块聚类成多个小脏区。
-            // 若对整个 pins 集合求一个 bbox，自由图标一分散就会把整块桌面标脏，
-            // 拖动围栏每帧全屏重绘必然掉帧。复用两份缓冲，不每帧分配。
+            // 只处理「位置真的变了」的钉子（旧位置 + 新位置都要标脏，否则会留残影或整颗消失）。
+            // 两个 Vec 交替租用，避免每帧分配。
             let mut changed_old = std::mem::take(&mut d.changed_old_scratch);
             let mut changed_new = std::mem::take(&mut d.changed_new_scratch);
             changed_old.clear();
@@ -721,8 +791,22 @@ fn publish_inner(
                     changed_new.push(*item);
                 }
             }
-            push_pin_dirty_clustered(d, &changed_old);
-            push_pin_dirty_clustered(d, &changed_new);
+            // 驱动模式（`!drive_disabled`）下 pins 是「位置目标」而不是「绘制平移」：
+            // DLL 在 explorer 内逐帧把真实图标挪过去，脏区必须只覆盖真正在动的那些图标
+            // （`push_pin_dirty_precise`）；绝不按 240px 聚类块标脏——那会把邻格图标也卷进
+            // 同步重绘，每帧重绘大半张桌面，动画期间脏区还会越积越大，最后合成整屏刷新，
+            // 表现就是拖入图标时先卡顿、随后整屏闪一下。旧路径（驱动不可用）仍按 240px
+            // 块聚类，避免分散的钉子合成一个全屏大脏区。
+            if d.drive_disabled || d.shared.is_null() {
+                push_pin_dirty_clustered(d, &changed_old);
+                push_pin_dirty_clustered(d, &changed_new);
+            } else {
+                push_pin_dirty_precise(d, &changed_old);
+                push_pin_dirty_precise(d, &changed_new);
+                // 即使本帧没有脏区（静止 + 只改了目标位置）也必须把位置帧写出去并通知 DLL
+                d.drive_dirty = true;
+                d.need_post = true;
+            }
             changed_old.clear();
             changed_new.clear();
             d.changed_old_scratch = changed_old;
@@ -781,18 +865,24 @@ pub fn request_redraw(dirty: Dirty) -> Option<u32> {
             // 没有新脏区（例如只改了面板自身的悬停控件）：不需要钩子重画
             return None;
         }
-        if d.pending_dirty.is_empty() && !d.pending_full {
+        if !needs_send(d) {
             d.need_post = false;
             return None;
         }
         write_shared(d);
         let ver = d.version;
         d.need_post = false;
+        d.drive_dirty = false;
         if let Some(w) = dll_window() {
             let _ = PostMessageW(Some(w), d.msg, WPARAM(0), LPARAM(0));
         }
         Some(ver)
     }
+}
+
+/// 是否还有必须写给钩子的内容：待画脏区，或驱动模式下待下发的位置帧
+fn needs_send(d: &Dock) -> bool {
+    d.pending_full || !d.pending_dirty.is_empty() || d.drive_dirty
 }
 
 /// 把之前 `publish` 累积下来但还没通知钩子重画的脏区发出去（不延后任何面板几何）
@@ -803,7 +893,7 @@ pub fn flush() {
         if !d.need_post {
             return;
         }
-        if d.pending_dirty.is_empty() && !d.pending_full {
+        if !needs_send(d) {
             d.need_post = false;
             return;
         }
@@ -812,6 +902,7 @@ pub fn flush() {
         }
         write_shared(d);
         d.need_post = false;
+        d.drive_dirty = false;
         if let Some(w) = dll_window() {
             let _ = PostMessageW(Some(w), d.msg, WPARAM(0), LPARAM(0));
         }
@@ -841,10 +932,30 @@ pub fn drive_settled() -> bool {
         let s = d.shared;
         let mode = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_mode));
         let failed = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_failed));
+        let seq = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_seq));
+        let done = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_done_seq));
+        // 必须真的消费掉最新帧号才算落定：`drive_count == 0`（清钉后）只说明 DLL 下一拍
+        // 即使什么都不做也能对到帧号，不能拿它当「上一帧位置已落地」的证据。
+        mode == 0 || failed != 0 || seq == done
+    }
+}
+
+/// 驱动模式生效且 DLL 已把最新一帧位置落到真实图标上（`drive_count > 0`）：
+/// 动画结束后真实图标已经在目标格，无需再通过后台 I/O 线程补发一次相同坐标的移动。
+pub fn drive_at_target() -> bool {
+    let Ok(guard) = DOCK.lock() else { return false };
+    let Some(d) = guard.as_ref() else { return false };
+    if d.shared.is_null() || d.drive_disabled {
+        return false;
+    }
+    unsafe {
+        let s = d.shared;
+        let mode = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_mode));
+        let failed = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_failed));
         let count = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_count));
         let seq = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_seq));
         let done = std::ptr::read_volatile(std::ptr::addr_of!((*s).drive_done_seq));
-        mode == 0 || failed != 0 || count == 0 || seq == done
+        mode == 1 && failed == 0 && count > 0 && seq == done
     }
 }
 

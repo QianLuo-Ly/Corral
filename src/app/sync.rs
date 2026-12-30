@@ -9,9 +9,11 @@ const MOVE_GRACE_MS: u64 = 900;
 /// 把 explorer UI 线程打满导致桌面整体发卡；
 /// 兜底复核只需要覆盖 Shell 复位 / 改名这类低频变化，6s 足够。
 const FULL_POLL_INTERVAL_MS: u64 = 6000;
-/// 新自由图标观察窗口内两次全量复核的最小间隔（毫秒）：既能在半秒内捕捉到改名，
-/// 又不会让连续多拍全量读把 explorer 压垮。
-const FREE_WATCH_INTERVAL_MS: u64 = 500;
+/// 新自由图标观察窗口内两次全量复核的最小间隔（毫秒）：新建文件夹会立刻进入
+/// 重命名编辑，用户敲完名字几乎不会再收到桌面事件；改名结束现由预检的编辑态翻转 /
+/// 改名通知立即触发全量同步，这里作为事件全丢时的兜底，保留 0.3s 节流避免连续多次
+/// 全量跨进程读取压住 explorer。
+const FREE_WATCH_INTERVAL_MS: u64 = 300;
 /// 新自由图标出现后最多再做几次全量复核（捕捉改名 / 再次变化）
 const FREE_WATCH_TICKS: u8 = 2;
 
@@ -79,6 +81,42 @@ fn prune_missing_icons(
     }
     *pending = still_pending;
     changed
+}
+
+/// 识别「围栏内图标被 Explorer 原地改名」：某个归属图标名从桌面消失，同时出现一个
+/// 之前不在预期名单里的新名字，且它仍是同一个 ListView 项（索引一致）、屏幕位置仍在
+/// 旧名期望格附近（±4px）。返回 (旧名, 新名) 对。
+/// 只在普通同步（非拖放落位 / 非预认领）调用，拖放改归属按原逻辑处理。
+fn detect_owned_renames(
+    fences: &[FenceConfig],
+    old_indices: &HashMap<String, i32>,
+    expected: &HashMap<String, (i32, i32)>,
+    actual: &[(i32, String, i32, i32)],
+) -> Vec<(String, String)> {
+    let present: HashSet<&str> = actual.iter().map(|(_, n, _, _)| n.as_str()).collect();
+    let owned: HashSet<&str> =
+        fences.iter().flat_map(|f| f.icons.iter().map(String::as_str)).collect();
+    // 候选：桌面上新出现的未归属名字（上一拍 expected 里没有它，排除原本就存在的自由图标）
+    let mut candidates: Vec<(i32, &str, i32, i32)> = actual
+        .iter()
+        .filter(|(_, n, _, _)| !owned.contains(n.as_str()) && !expected.contains_key(n.as_str()))
+        .map(|(idx, n, x, y)| (*idx, n.as_str(), *x, *y))
+        .collect();
+    let mut out = Vec::new();
+    for old in owned {
+        if present.contains(old) {
+            continue;
+        }
+        let Some(&old_idx) = old_indices.get(old) else { continue };
+        let Some(&(ex, ey)) = expected.get(old) else { continue };
+        if let Some(pos) = candidates.iter().position(|(idx, _, x, y)| {
+            *idx == old_idx && (*x - ex).abs() <= 4 && (*y - ey).abs() <= 4
+        }) {
+            let (_, new_name, _, _) = candidates.remove(pos);
+            out.push((old.to_string(), new_name.to_string()));
+        }
+    }
+    out
 }
 
 /// 本轮 moves 是否走 180ms pins 滑行补间，而不是瞬间提交真实位置。
@@ -167,6 +205,11 @@ impl App {
         flags: Option<(u32, bool)>,
     ) -> (Vec<u32>, bool) {
         let mut changed = initial;
+        // 松手瞬间乐观预认领的图标（见 preclaim_drop）：归属已经在内存里，本次同步视为已改变并保存
+        let preclaimed = std::mem::take(&mut self.preclaimed);
+        if !preclaimed.is_empty() {
+            changed = true;
+        }
         // 消费「桌面增删事件触发的补位动画」标记：只作用于这一次同步，不污染后续轮询
         let animate = self.animate_rearrange;
         self.animate_rearrange = false;
@@ -179,6 +222,11 @@ impl App {
         }
         // 提交真实图标位置时绝不能残留换行补间，否则下一帧 pins 会把图标又拉回插值位置
         self.stop_reflows();
+        // 拖放落位优先：自由图标自动整理补间若还在跑，先取消（只撤绘制定位，真实位置没动过），
+        // 否则它稍后收尾提交时会把刚落位的图标又按旧目标格搬走
+        if drop.is_some() && !self.avoid.is_empty() {
+            self.cancel_free_avoidance();
+        }
         // 用户在桌面上重新打开了「自动排列图标 / 对齐网格」也要及时关掉，否则图标摆不动；
         // 原始标志持久化到配置里，崩溃/强杀后下次启动仍能还原（读取/设置由 I/O 线程完成）
         let saved = self.cfg.desktop_folder_flags.unwrap_or(0);
@@ -189,11 +237,23 @@ impl App {
             changed = true;
         }
         let Some(lv_o) = self.desk.as_ref().map(|d| d.lv_origin) else {
-            return (Vec::new(), false);
+            // 桌面连接没了：避让钉子没有目标坐标系，必须撤掉；乐观预认领留到下次成功同步
+            self.preclaimed = preclaimed;
+            self.cancel_free_avoidance();
+            return (Vec::new(), changed);
         };
         // 跨进程读取超时/失败：跳过本轮同步（不能当成桌面没图标去清归属）；
         // 若刚才修正了桌面标志持久化仍需落盘，避免这次变化丢掉
         let Some(icons) = icons else {
+            // 预认领已改过归属，这次没读回结果不能当成已经同步过，留给下一拍继续消费
+            self.preclaimed = preclaimed;
+            // 避让补间可能正被拖动松手后的本轮同步接管（动画定时器已被收尾流程停掉）：
+            // 读回失败也必须让定时器继续跑，否则 avoid 永远非空、轮询被 busy 永久挡住
+            if !self.avoid.is_empty()
+                && let Some(hook) = self.on_need_anim_timer
+            {
+                hook();
+            }
             if changed {
                 self.save();
             }
@@ -207,15 +267,46 @@ impl App {
             .collect();
         let external_sort = self.external_sort_detected(&actual);
         self.external_sort_handled = external_sort;
+        // 归属是否与上一拍不同（图标消失 / 拖放改归属 / 围栏内调整顺序 / 围栏内图标改名）：
+        // 变化后设置了自动排序的围栏需要立刻重排
+        let mut ownership_changed = false;
+        // 围栏内图标被 Explorer 原地改名（F2）：名字变了但仍是同一个 ListView 项、仍在同一格。
+        // 必须在清理缺失图标之前把归属改名接过来，否则旧名两拍后被当成删除、
+        // 新名被当成新自由图标，图标会被踢出围栏。
+        if !initial && drop.is_none() && preclaimed.is_empty() {
+            let renames = detect_owned_renames(
+                &self.cfg.fences,
+                &self.icon_indices,
+                &self.expected,
+                &actual,
+            );
+            if !renames.is_empty() {
+                for (old, new) in &renames {
+                    for f in self.cfg.fences.iter_mut() {
+                        for name in f.icons.iter_mut() {
+                            if name == old {
+                                *name = new.clone();
+                            }
+                        }
+                    }
+                    self.ownership_missing.remove(old);
+                    if let Some(v) = self.drawn_local.remove(old) {
+                        self.drawn_local.insert(new.clone(), v);
+                    }
+                    if let Some(v) = self.move_pending.remove(old) {
+                        self.move_pending.insert(new.clone(), v);
+                    }
+                }
+                changed = true;
+                ownership_changed = true;
+            }
+        }
         // 缓存图标名到 ListView 索引，供拖动围栏时实时搬图标复用
         self.icon_indices = actual
             .iter()
             .map(|(idx, name, _, _)| (name.clone(), *idx))
             .collect();
         let mut dirty: Vec<u32> = Vec::new();
-        // 归属是否与上一拍不同（图标消失 / 拖放改归属 / 围栏内调整顺序）：
-        // 变化后设置了自动排序的围栏需要立刻重排
-        let mut ownership_changed = false;
 
         // 1. 清理已经不存在的图标（空列表 / 残缺读取不清归属，缺失项连续两拍确认才移除）
         if prune_missing_icons(&mut self.cfg.fences, &actual, &mut self.ownership_missing) {
@@ -243,7 +334,11 @@ impl App {
             if let Some(drop) = drop.as_ref() {
                 // 落在同一围栏内的拖动 = 调整图标排列顺序（拖到第几格就插到第几格）；
                 // 必须先在原归属上判断，外部图标拖进来仍然按原逻辑收编到末尾
-                if self.apply_internal_reorder(drop) {
+                // 预认领已经把它们写进目标围栏，这时再当「围栏内排序」会把外部图标插到落点格，
+                // 所以有预认领时跳过排序、只走归属判定
+                if !preclaimed.is_empty() {
+                    ownership_changed = true;
+                } else if self.apply_internal_reorder(drop) {
                     changed = true;
                     ownership_changed = true;
                 }
@@ -368,9 +463,10 @@ impl App {
 
         // 3.5 桌面自由图标自动排布：列优先（纵向）填满空网格，跳过围栏覆盖区与任务栏
         // 网格锚点在此算一次并缓存，拖动围栏热路径直接复用（不每帧算众数 / 分配 HashMap）
+        // 注意 grid_anchor 的谓词是「是否归属围栏」：此刻 new_expected 里只有归属图标
         self.free_anchor = self.grid_anchor(
             &actual,
-            |n| !new_expected.contains_key(n),
+            |n| new_expected.contains_key(n),
             self.cell_w.max(1),
             self.cell_h.max(1),
         );
@@ -401,12 +497,12 @@ impl App {
             || free_changed;
         self.reflow_free_on_sync = false;
         // 非首次接管且绘制钩子可用：自由图标的重排走避让补间平滑滑过去，不在这里直接瞬移提交
-        let avoid_mode = auto_sort
-            && !initial
+        let can_avoid = !initial
             && !external_sort
             && crate::dock::active()
             && self.desk.is_some()
             && !self.sliding();
+        let avoid_mode = auto_sort && can_avoid;
         if !initial && !auto_sort
             && let Some(drop) = drop.as_ref()
                 && drop.over_desktop {
@@ -477,6 +573,21 @@ impl App {
             {
                 hook();
             }
+        } else if !self.avoid.is_empty() {
+            if can_avoid {
+                // 本次同步不是自由图标整理触发的，但上一段避让补间还在飞：按当前布局
+                // 重算目标让它继续滑完，别半路把钉子撤掉让图标弹回旧位置
+                self.plan_free_avoidance(Instant::now());
+                if !self.avoid.is_empty()
+                    && let Some(hook) = self.on_need_anim_timer
+                {
+                    hook();
+                }
+            } else {
+                // 原生排序 / 钩子不可用 / 滑动中 / 启动接管：本次已经把自由图标直接提交到新位置，
+                // 旧的避让钉子还按旧目标钉着，继续补间收尾会把刚提交的图标又搬回旧目标格
+                self.cancel_free_avoidance();
+            }
         }
         if changed {
             self.save();
@@ -542,7 +653,7 @@ impl App {
         // 全量复核一律按「距上次全量同步的毫秒数」节流：
         // 右键菜单后的 120ms 快速警戒窗口里只做轻量预检（数量 + 归属图标位置），
         // 绝不在每拍都去跨进程读整桌图标——那会把 explorer UI 线程打满，桌面整体发卡。
-        // 新自由图标观察窗口（新建 / 改名）同样限制为最多每 500ms 一次全量。
+        // 新自由图标观察窗口（新建 / 改名）同样限制为最多每 200ms 一次全量。
         let watch = self.free_watch_ticks > 0 && age >= FREE_WATCH_INTERVAL_MS;
         let force_full = age >= FULL_POLL_INTERVAL_MS || watch;
         if watch {
@@ -561,7 +672,7 @@ impl App {
                 .collect();
             owned = sampled;
         }
-        Some(PollSpec { known_len: self.known.len(), immediate, force_full, owned })
+        Some(PollSpec { known_len: self.known.len(), immediate, force_full, event_full: false, owned })
     }
 
     /// 拖放收尾复核拍的轻量预检输入：只查归属图标是否偏离期望位置（不做每 4 拍全量复核）
@@ -570,7 +681,13 @@ impl App {
             return None;
         }
         let (immediate, owned) = self.owned_probe_inputs();
-        Some(PollSpec { known_len: self.known.len(), immediate, force_full: false, owned })
+        Some(PollSpec {
+            known_len: self.known.len(),
+            immediate,
+            force_full: false,
+            event_full: false,
+            owned,
+        })
     }
 
     fn owned_probe_inputs(&self) -> (bool, Vec<(i32, i32, i32)>) {
@@ -930,6 +1047,36 @@ mod tests {
         assert!(!should_slide(false, false, true, false, false), "钩子不可用时降级瞬移");
         assert!(should_slide(false, true, false, false, hook), "拖放落位走补间");
         assert!(should_slide(false, false, true, false, hook), "桌面增删补位走补间");
+    }
+
+    #[test]
+    fn detect_owned_renames_requires_same_item_and_position() {
+        let fences = vec![fence_with(&["旧名"])];
+        let indices: HashMap<String, i32> = [("旧名".to_string(), 4)].into_iter().collect();
+        let expected: HashMap<String, (i32, i32)> = [("旧名".to_string(), (100, 200))].into_iter().collect();
+        // 同一 ListView 项、位置未变、名字是新的 → 认定为围栏内改名
+        let renamed = vec![
+            (4, "新名".to_string(), 101, 200),
+            (2, "别的图标".to_string(), 0, 0),
+        ];
+        assert_eq!(
+            detect_owned_renames(&fences, &indices, &expected, &renamed),
+            vec![("旧名".to_string(), "新名".to_string())]
+        );
+        // 索引变了（不是同一项）→ 不认
+        let other_idx = vec![(9, "新名".to_string(), 100, 200)];
+        assert!(detect_owned_renames(&fences, &indices, &expected, &other_idx).is_empty());
+        // 位置变了（图标已被挪走）→ 不认
+        let moved = vec![(4, "新名".to_string(), 500, 500)];
+        assert!(detect_owned_renames(&fences, &indices, &expected, &moved).is_empty());
+        // 旧名还在桌面上（没改名）→ 不认
+        let still = vec![(4, "旧名".to_string(), 100, 200), (5, "新名".to_string(), 100, 200)];
+        assert!(detect_owned_renames(&fences, &indices, &expected, &still).is_empty());
+        // 新名字原本就是已知自由图标 → 不当作改名
+        let mut exp2 = expected.clone();
+        exp2.insert("新名".to_string(), (0, 0));
+        let known_free = vec![(4, "新名".to_string(), 100, 200)];
+        assert!(detect_owned_renames(&fences, &indices, &exp2, &known_free).is_empty());
     }
 
     #[test]

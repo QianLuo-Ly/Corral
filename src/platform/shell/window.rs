@@ -298,9 +298,7 @@ pub fn run() -> Result<()> {
                     retry_desktop_view();
                     // 图标按下/拖放落位复核期间绝不跑全量轮询：否则轮询会抢在归属判定前
                     // 把刚拖出去的图标拽回围栏，或把刚拖进来的图标摆回旧位置。
-                    // 最近 250ms 内用户动过鼠标也不跑：主线程同时承载低层鼠标钩子，
-                    // 跨进程读取 explorer 一慢就会把点击/双击拖住（丢点击）。
-                    if !desktop_drag_pending() && !mouse_recently_active(250) {
+                    if !desktop_drag_pending() {
                         // 拖动 / 缩放 / 卷帘 / 换行补间期间不做全量同步：跨进程读桌面图标
                         // 要几毫秒到十几毫秒，正好会卡在动画中间造成掉帧
                         let busy = app::app()
@@ -315,21 +313,35 @@ pub fn run() -> Result<()> {
                             .unwrap_or(false);
                         if !busy {
                             if crate::platform::desk_io_active() {
-                                // 正常路径：轮询预检交给后台 I/O 线程，主线程不阻塞等 explorer
+                                // 正常路径：轮询预检交给后台 I/O 线程，主线程不阻塞等 explorer。
+                                // 这里只读内存并投一笔任务，耗时微秒级，用户刚动过鼠标（例如
+                                // 点击空白结束重命名）也照常预检，不再白等 250ms
                                 crate::platform::desk_io_poll_tick();
-                            } else {
-                                // 后台线程不可用（启动早期 / 发送失败）：退回主线程同步预检
-                                let need = app::app()
-                                    .try_borrow_mut()
-                                    .map(|mut a| a.poll_sync_needed())
-                                    .unwrap_or(false);
+                            } else if !mouse_recently_active(250) {
+                                // 后台线程不可用（启动早期 / 发送失败）退回主线程同步预检：
+                                // 主线程同时承载低层鼠标钩子，跨进程查询会拖住点击，鼠标
+                                // 刚动过就先跳过，绝不卡住输入
+                                let need = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
+                                    Some(mut a) => {
+                                        // 桌面事件（改名结束）可能不改变图标数量，一次性全量标记必须消费
+                                        let force = crate::platform::take_desk_full_once();
+                                        force || a.poll_sync_needed()
+                                    }
+                                    None => false,
+                                };
                                 if need {
                                     // 轮询 / 右键排序后的快速检测窗口允许识别 Explorer 原生排序：
-                                    // 归属图标归位后顺带把自由图标按名称纵向补齐空位
-                                    app::app().borrow_mut().detect_external_sort = true;
+                                    // 归属图标归位后顺带把自由图标按名称纵向补齐空位；
+                                    // 桌面事件窗口内同样允许补位走滑行补间（与 on_desk_changed 兜底一致）
+                                    {
+                                        let mut a = app::app().borrow_mut();
+                                        a.detect_external_sort = true;
+                                        a.animate_rearrange = crate::platform::desk_change_watch_active();
+                                    }
                                     sync_and_redraw(false, None);
                                     let handled = {
                                         let mut a = app::app().borrow_mut();
+                                        a.animate_rearrange = false;
                                         a.detect_external_sort = false;
                                         let h = a.external_sort_handled;
                                         a.external_sort_handled = false;

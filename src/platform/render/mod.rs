@@ -850,7 +850,14 @@ pub(crate) unsafe fn finish_fence_drag(id: u32) {
             }
             ids
         };
-        kill_reflow_timer();
+        // 自由图标避让补间还没收尾（拖动中补间已到终点、等松手提交）：不能连定时器一起停掉，
+        // 否则后续同步读失败/早退时 avoid 永久非空，定时器不推进、轮询又被 busy 挡住
+        let keep_anim_timer = app::app().try_borrow().map(|a| !a.avoid.is_empty()).unwrap_or(false);
+        if keep_anim_timer {
+            crate::platform::request_anim_timer();
+        } else {
+            kill_reflow_timer();
+        }
         sync_and_redraw(false, None);
         // 提交已完成（或已交给后台）：真实图标坐标就是目标位置。钉子等后台写入落地再撤，
         // 交给钩子的定格浮窗覆盖 Explorer 提交补间期的擦空帧；若此时已经有新一轮拖动在进行

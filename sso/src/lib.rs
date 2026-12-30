@@ -6,19 +6,27 @@
 //! 1. 预加载当前版本的 `corral_dock_*.dll`：绘制钩子在 Explorer 进程刚出生时就完成
 //!    子类化注册，主程序随后启动即可直接发布裁剪状态，不必等远程注入。
 //!
-//! 拉起 `corral.exe` 由常驻的 dock 线程负责（见 `dock/src/lib.rs::launch_owner`）：
-//! Explorer 的 Shell Service Object 加载器可能在 `CoCreateInstance` 之后直接 `FreeLibrary`
-//! 本引导 DLL，把启动主程序放在这里会出现「钩子已就位、主程序永不起」的半成品状态。
+//! Explorer 的 Shell Service Object 加载器在 `CoCreateInstance` 之后会直接 `FreeLibrary`
+//! 本引导 DLL（`DllCanUnloadNow=S_FALSE` 拦不住），后台 boot 线程会连同代码一起被卸掉，
+//! 出现「DLL 进过 Explorer、dock 没加载、主程序也没起」的间歇性失效。因此 `DllMain` 里先
+//! 给自身加一份引用（`GetModuleHandleExW` 非 PIN）：Explorer 那一次 `FreeLibrary` 只减掉它自己的计数，
+//! boot 线程照常跑完；boot 末尾 `FreeLibraryAndExitThread` 释放这份引用，模块随即卸载、文件解锁，
+//! 升级安装才能直接覆盖 `corral_sso.dll`（PIN 会让文件一直锁到 Explorer 退出，升级写文件必失败）。
+//!
+//! 拉起 `corral.exe` 由常驻的 dock 线程负责（见 `dock/src/lib.rs::launch_owner`）；
 //! 仅当数据目录尚无哈希版 dock DLL（首次安装）时，本引导库直接拉起主程序完成物化。
 //! 本 DLL 不绘制、不挂钩消息、不碰配置。
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, E_POINTER, HMODULE};
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
-use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    FreeLibraryAndExitThread, GetModuleFileNameW, GetModuleHandleExW, LoadLibraryW,
+};
 use windows::Win32::System::Threading::{CreateThread, THREAD_CREATION_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement, w};
@@ -27,6 +35,12 @@ use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, Resul
 pub const CLSID_CORRAL_SSO: GUID = GUID::from_u128(0x7e3c_9a5f_2b41_4d68_9f03_5a8b_6c4e_1d72);
 
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x0000_0000_0000_0000_c000_0000_0000_0046);
+
+/// DllMain 额外引用成功后记下的模块句柄；0 表示没加成，boot 线程不能去释放别人的引用
+static HELD_HMOD: AtomicIsize = AtomicIsize::new(0);
+
+/// 自引用定位锚点：静态数据地址一定落在本 DLL 映像内（函数指针可能被链接器 ICF 合并到别处）
+static HOLD_ANCHOR: u8 = 0;
 
 /// 本 DLL 所在目录（安装时与 corral.exe 同目录）
 fn install_dir() -> Option<PathBuf> {
@@ -92,20 +106,46 @@ fn launch_corral(dir: &PathBuf) {
         .spawn();
 }
 
+/// 向 `<安装目录>\data\logs\sso.log` 追加一行诊断（每次登录最多一行，方便确认 Explorer 是否加载了本库）
+fn trace(dir: &PathBuf, msg: &str) {
+    use std::io::Write;
+    let logs = dir.join("data").join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("sso.log")) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
+}
+
 unsafe extern "system" fn boot(_p: *mut c_void) -> u32 {
     unsafe {
-        let Some(dir) = install_dir() else { return 0 };
-        if let Some(dll) = current_dock_dll(&dir) {
-            // 预加载绘制钩子：Explorer 的桌面视图可能还没创建，dock 内部会重试挂子类化，
-            // 并由常驻的 dock 线程拉起主程序；本引导 DLL 随后被 Explorer 卸载也无害。
-            let path: Vec<u16> = dll.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            let _ = LoadLibraryW(PCWSTR(path.as_ptr()));
-        } else {
-            // 首次安装或数据目录缓存缺失/过期：先拉起主程序物化当前版本并注入
-            launch_corral(&dir);
+        if let Some(dir) = install_dir() {
+            if let Some(dll) = current_dock_dll(&dir) {
+                // 预加载绘制钩子：Explorer 的桌面视图可能还没创建，dock 内部会重试挂子类化，
+                // 并由常驻的 dock 线程拉起主程序；DllMain 的额外引用保证本线程不被提前卸载。
+                let path: Vec<u16> = dll.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                let ok = LoadLibraryW(PCWSTR(path.as_ptr())).is_ok();
+                trace(&dir, &format!("boot: preload dock {} -> {ok}", dll.display()));
+                if !ok {
+                    // 预加载失败时至少把主程序拉起来，让它在自己的注入流程里补上钩子
+                    launch_corral(&dir);
+                }
+            } else {
+                // 首次安装或数据目录缓存缺失/过期：先拉起主程序物化当前版本并注入
+                trace(&dir, "boot: no hashed dock dll, launch corral");
+                launch_corral(&dir);
+            }
         }
+        // 释放 DllMain 加的那份引用并退出线程：Explorer 已释放它的引用时模块就地卸载、文件解锁
+        let held = HELD_HMOD.load(Ordering::Acquire);
+        if held != 0 {
+            FreeLibraryAndExitThread(HMODULE(held as *mut c_void), 0)
+        }
+        0
     }
-    0
 }
 
 #[unsafe(no_mangle)]
@@ -113,6 +153,18 @@ pub extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *mut c_vo
     // DLL_PROCESS_ATTACH == 1
     if reason == 1 {
         unsafe {
+            // 给自己加一份引用（FROM_ADDRESS 且不带 UNCHANGED_REFCOUNT/PIN）：Explorer 随后
+            // FreeLibrary 只减掉它自己的计数，boot 线程不会被连带杀掉；boot 结束自行释放。
+            let mut held = HMODULE::default();
+            if GetModuleHandleExW(
+                0x0000_0004, // FROM_ADDRESS（默认增加模块引用计数）
+                PCWSTR((&HOLD_ANCHOR as *const u8) as *const u16),
+                &mut held,
+            )
+            .is_ok()
+            {
+                HELD_HMOD.store(held.0 as isize, Ordering::Release);
+            }
             if let Ok(h) = CreateThread(None, 0, Some(boot), None, THREAD_CREATION_FLAGS(0), None) {
                 let _ = windows::Win32::Foundation::CloseHandle(h);
             }
@@ -123,8 +175,8 @@ pub extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *mut c_vo
 }
 
 /// 常驻的 SSO 对象：只实现 IUnknown，供 Explorer 的 CoCreateInstance 成功返回。
-/// 引用计数恒定，无需分配 / 释放；但 Explorer 的 SSO 加载器仍可能在 CoCreateInstance
-/// 之后直接 FreeLibrary 本 DLL，因此不能把持续运行的职责放在本库里。
+/// 引用计数恒定，无需分配 / 释放；本库 boot 线程结束后自行释放额外引用，模块随即卸载，
+/// 不会长期占用 `corral_sso.dll` 文件（升级安装可直接覆盖）。
 #[repr(C)]
 struct SsoObject {
     vtable: *const SsoVtable,

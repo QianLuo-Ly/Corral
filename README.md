@@ -61,7 +61,7 @@ Corral 是用 Rust 写的 Windows 桌面图标分区工具：把散乱的桌面�
 
 ## 安装
 
-从 Release 下载 `Corral-Setup-<版本>.exe`。默认安装到 `%LOCALAPPDATA%\Programs\Corral`（当前用户安装，无需管理员权限），创建桌面 / 开始菜单快捷方式，写入卸载项与开机自启（注册 Explorer 启动加载项 `corral_sso.dll`，Explorer 启动时预装绘制钩子并拉起主程序，桌面迅速生效；若未获管理员授权则回退当前用户的「登录时」计划任务，绕过 Windows 11 对 `HKCU\...\Run` 的启动延迟队列；旧版 Run 项会在启动时自动迁移），并注册桌面右键菜单扩展「配置 Corral」（首次注册若证书尚未受信，会请求一次管理员授权导入，之后升级不再需要）。
+从 Release 下载 `Corral-Setup-<版本>.exe`。安装包声明要求管理员权限，双击启动时系统会弹一次 UAC；整个安装过程都在管理员进程内完成。默认安装到 `%LOCALAPPDATA%\Programs\Corral`，创建桌面 / 开始菜单快捷方式，写入卸载项与开机自启（注册 Explorer 启动加载项 `corral_sso.dll`，Explorer 启动时预装绘制钩子并拉起主程序，桌面迅速生效；同时保留当前用户的「登录时」计划任务兜底，绕过 Windows 11 对 `HKCU\...\Run` 的启动延迟队列；旧版 Run 项会在启动时自动迁移），并导入签名证书、注册桌面右键菜单扩展「配置 Corral」。装完自动启动的 Corral 以普通用户身份运行，不是管理员进程。
 
 安装器参数：
 
@@ -77,7 +77,7 @@ Corral 是用 Rust 写的 Windows 桌面图标分区工具：把散乱的桌面�
 
 安装 / 卸载前会自动优雅停掉运行中的 Corral。
 
-卸载（「设置 → 应用」里卸载，或运行安装目录下的 `uninstall.exe`）是彻底清理、不保留任何用户数据：程序文件、桌面右键菜单包、快捷方式、开机自启与卸载注册表项、全部配置与围栏数据（安装目录 `data`、旧版 `%LOCALAPPDATA%\Corral` 与 `%APPDATA%\Corral`）、安装器临时文件、自签代码签名证书全部删除。卸载前会让 explorer 里加载的绘制钩子 DLL 自我卸载，释放 `data\dock` 下 DLL 的文件锁；Explorer 启动加载项、机器级证书与极少数被占用的残留文件需要一次管理员授权（UAC），删不掉的残留登记到重启后自动清除。
+卸载（「设置 → 应用」里卸载，或运行安装目录下的 `uninstall.exe`）是彻底清理、不保留任何用户数据：程序文件、桌面右键菜单包、快捷方式、开机自启与卸载注册表项、全部配置与围栏数据（安装目录 `data`、旧版 `%LOCALAPPDATA%\Corral` 与 `%APPDATA%\Corral`）、安装器临时文件、自签代码签名证书全部删除。卸载前会让 explorer 里加载的绘制钩子 DLL 自我卸载，释放 `data\dock` 下 DLL 的文件锁；卸载程序（安装包副本）同样声明要求管理员权限，启动时弹一次 UAC，注销 Explorer 启动加载项、删除机器级证书，删不掉的残留登记到重启后自动清除。安装 / 卸载全程各只弹一次 UAC（显示 Corral Setup），不再出现 PowerShell 授权框。
 
 ## 从源码构建
 

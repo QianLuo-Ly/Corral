@@ -146,6 +146,10 @@ foreach ($docFile in (Get-ChildItem -LiteralPath $root -Filter '*.md' -File)) {
 }
 Write-Host "Version: $ver (from VERSION)"
 
+Write-Host "[0/5] Checking system association safety ..."
+& (Join-Path $root 'tools\check-system-associations.ps1') -Root $root
+if ($LASTEXITCODE -ne 0) { throw 'system association safety guard failed' }
+
 Write-Host "[1/5] Building Corral (release) ..."
 cargo build --release --manifest-path (Join-Path $root 'Cargo.toml')
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }

@@ -1,14 +1,17 @@
-//! Corral 开机自启：Explorer Shell Service Object 优先，登录时计划任务兜底。
+//! Corral 开机自启：Explorer Shell Service Object 快路径 + 登录时计划任务兜底，两者同时注册。
 //!
 //! Windows 11 会把 `HKCU\...\Run` 里的启动项排进 Explorer 的延迟队列（本机实测晚 113 秒才拉起），
-//! 登录时计划任务虽能提前拉起独立进程，但仍有冷启动与桌面连接的空窗。
+//! 登录时计划任务能把拉起时间压到与 Explorer 几乎同时，但独立进程仍有冷启动空窗。
 //! 注册 `HKLM\...\Explorer\ShellServiceObjects` 后，Explorer 进程出生时就加载
 //! `corral_sso.dll`，预装绘制钩子并拉起主程序，与桌面视图同帧生效。
 //!
-//! 写 HKLM 需要管理员权限：安装器安装时申请一次 UAC 完成注册；普通权限下操作自启开关
-//! 也会提权执行同一次注册/注销。若用户拒绝授权，回退到当前用户的登录时计划任务
-//! （Task Scheduler COM，不经过 `schtasks.exe`），保证自启不会凭空消失。
-//! 读写时一并清理旧版 `HKCU\...\Run` 的 `Corral` 项，避免重复拉起或关闭后仍自启。
+//! SSO 依赖 Explorer 的加载器行为，可能被系统更新 / 安全策略拦掉（表现为登录后完全不自启），
+//! 所以登录时计划任务始终保留作兜底；两条路同时拉起时由主程序的命名互斥量保证只留一个实例。
+//!
+//! 写 HKLM 需要管理员权限：安装器本身声明 requireAdministrator（启动即弹一次 UAC），
+//! 整个安装在提权进程里完成注册；运行期普通权限下切换自启开关时，以管理员身份重启当前程序
+//! （UAC 弹窗是 Corral 自身，不再是 Windows PowerShell）执行同一次注册/注销。若用户拒绝授权，
+//! 仅靠计划任务，自启不会凭空消失。读写时一并清理旧版 `HKCU\...\Run` 的 `Corral` 项，避免重复拉起或关闭后仍自启。
 
 use std::path::Path;
 use winreg::RegKey;
@@ -219,8 +222,9 @@ pub fn sso_points_to(dir: &Path) -> bool {
         .is_some_and(|v| v.trim().trim_matches('"').to_lowercase() == expected)
 }
 
-/// 开启：优先注册 Explorer 启动加载项（同帧生效）；无管理员授权时回退登录时计划任务。
-/// 两者互斥，避免 Explorer 与计划任务各拉起一次 Corral。
+/// 开启：注册 Explorer 启动加载项（SSO 快路径，同帧生效）并同时保留登录时计划任务兜底。
+/// 两者同时启用不会重复起两个实例 —— 主程序用命名互斥量保证只有一个实例继续初始化；
+/// SSO 被系统拦截或注册失败（如拒绝 UAC）时，计划任务仍能保证登录后自启。
 pub fn enable(exe: &Path, cfg: &Path) -> Result<(), String> {
     let dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let sso_ok = if sso_registered() && sso_points_to(dir) {
@@ -229,19 +233,33 @@ pub fn enable(exe: &Path, cfg: &Path) -> Result<(), String> {
         match register_sso_elevated(dir) {
             Ok(()) => true,
             Err(e) => {
-                // 用户拒绝 UAC 或系统限制 HKLM：回退计划任务，不让自启凭空消失
-                eprintln!("[corral-autostart] SSO 注册失败，回退登录时计划任务: {e}");
+                eprintln!("[corral-autostart] SSO 注册失败，仅使用登录时计划任务: {e}");
                 false
             }
         }
     };
-    if sso_ok {
-        let _ = delete_task();
-        clear_legacy_run();
-        Ok(())
-    } else {
-        enable_task(exe, cfg)
+    let task_res = enable_task(exe, cfg);
+    match (sso_ok, task_res) {
+        (_, Ok(())) => {
+            clear_legacy_run();
+            Ok(())
+        }
+        (true, Err(e)) => {
+            // 计划任务建不起来（极少见）但 SSO 已就位，仍算开启成功
+            eprintln!("[corral-autostart] 登录时计划任务注册失败: {e}");
+            clear_legacy_run();
+            Ok(())
+        }
+        (false, Err(e)) => Err(e),
     }
+}
+
+/// 只建登录时计划任务并清理旧 Run 键（不碰 HKLM 的 SSO 注册，不需要管理员权限）。
+/// 安装器把 SSO 注册并入自己的提权助手，普通权限阶段用这个保证兜底自启已就位。
+pub fn enable_task_only(exe: &Path, cfg: &Path) -> Result<(), String> {
+    enable_task(exe, cfg)?;
+    clear_legacy_run();
+    Ok(())
 }
 
 /// 关闭（托盘 / 设置页调用）：必要时弹一次 UAC 注销 Explorer 启动加载项，
@@ -328,46 +346,117 @@ pub fn unregister_sso() -> Result<(), String> {
     Ok(())
 }
 
-/// 提权执行一段 PowerShell 脚本（复用安装器的 UAC 路径）
-fn run_elevated_ps(script: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let tmp = std::env::temp_dir().join(format!("corral-sso-{}.ps1", std::process::id()));
-    std::fs::write(&tmp, script).map_err(|e| format!("写入临时提权脚本失败: {e}"))?;
-    let tmp_s = tmp.display().to_string();
-    let escaped = tmp_s.replace('\'', "''");
-    let elevate = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
-         -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}'; exit $p.ExitCode"
-    );
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &elevate])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .status();
-    let _ = std::fs::remove_file(&tmp);
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        other => Err(format!("管理员授权未完成: {other:?}")),
+/// 按 Windows 命令行规则转义单个参数（始终加引号，兼容空格与中文路径）
+fn quote_arg(s: &str) -> String {
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(other);
+            }
+        }
     }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// 以管理员身份重新启动当前程序并等待退出（UAC 授权对话框显示的是 Corral 自身，
+/// 不是 Windows PowerShell）。`args` 为传给提权进程的参数（不含程序路径），
+/// 提权进程需在入口处处理这些参数并尽快退出；返回其退出码。
+pub fn elevate_current_exe(args: &[String]) -> Result<i32, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::PCWSTR;
+
+    let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let params = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
+    let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb_w: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: PCWSTR(verb_w.as_ptr()),
+            lpFile: PCWSTR(exe_w.as_ptr()),
+            lpParameters: if params.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(params_w.as_ptr())
+            },
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        if let Err(e) = ShellExecuteExW(&mut info) {
+            if com.is_ok() {
+                CoUninitialize();
+            }
+            return Err(format!("管理员授权未完成（可能已取消 UAC）: {e}"));
+        }
+        if info.hProcess.is_invalid() {
+            if com.is_ok() {
+                CoUninitialize();
+            }
+            return Err("未能启动提权进程".to_string());
+        }
+        let _ = WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 0u32;
+        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        Ok(code as i32)
+    }
+}
+
+/// 提权助手入口：处理 `--corral-elevated-sso register <dir>` / `unregister`。
+/// 由主程序与安装器在入口最前面调用；返回 Some(exit_code) 表示已处理、应直接退出。
+pub fn handle_elevated_cli(args: &[String]) -> Option<i32> {
+    if args.first().map(String::as_str) != Some("--corral-elevated-sso") {
+        return None;
+    }
+    let ok = match args.get(1).map(String::as_str) {
+        Some("register") => args
+            .get(2)
+            .is_some_and(|dir| register_sso(Path::new(dir)).is_ok()),
+        Some("unregister") => unregister_sso().is_ok(),
+        _ => false,
+    };
+    Some(if ok { 0 } else { 1 })
 }
 
 fn register_sso_elevated(dir: &Path) -> Result<(), String> {
     if register_sso(dir).is_ok() {
         return Ok(());
     }
-    let dll = dir.join(SSO_DLL).display().to_string().replace('\'', "''");
-    let ps = format!(
-        "$ErrorActionPreference='Stop'\n\
-         $clsid='{SSO_CLSID}'\n\
-         $inproc=\"Registry::HKEY_LOCAL_MACHINE\\{SSO_CLSID_KEY}\\InprocServer32\"\n\
-         New-Item -Path $inproc -Force | Out-Null\n\
-         Set-Item -Path $inproc -Value '{dll}'\n\
-         Set-ItemProperty -Path $inproc -Name 'ThreadingModel' -Value 'Apartment'\n\
-         $sso=\"Registry::HKEY_LOCAL_MACHINE\\{SSO_KEY}\"\n\
-         New-Item -Path $sso -Force | Out-Null\n\
-         New-ItemProperty -Path $sso -Name 'AutoStart' -Value '' -PropertyType String -Force | Out-Null\n"
-    );
-    run_elevated_ps(&ps)?;
-    if sso_registered() {
+    let code = elevate_current_exe(&[
+        "--corral-elevated-sso".to_string(),
+        "register".to_string(),
+        dir.display().to_string(),
+    ])?;
+    if code == 0 && sso_registered() {
         Ok(())
     } else {
         Err("注册 Explorer 启动加载项失败（可能取消了管理员授权）".to_string())
@@ -378,13 +467,11 @@ fn unregister_sso_elevated() -> Result<(), String> {
     if unregister_sso().is_ok() {
         return Ok(());
     }
-    let ps = format!(
-        "$ErrorActionPreference='SilentlyContinue'\n\
-         Remove-Item -LiteralPath \"Registry::HKEY_LOCAL_MACHINE\\{SSO_KEY}\" -Recurse -Force\n\
-         Remove-Item -LiteralPath \"Registry::HKEY_LOCAL_MACHINE\\{SSO_CLSID_KEY}\" -Recurse -Force\n"
-    );
-    run_elevated_ps(&ps)?;
-    if !sso_registered() {
+    let code = elevate_current_exe(&[
+        "--corral-elevated-sso".to_string(),
+        "unregister".to_string(),
+    ])?;
+    if code == 0 && !sso_registered() {
         Ok(())
     } else {
         Err("注销 Explorer 启动加载项失败（可能取消了管理员授权）".to_string())

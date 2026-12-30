@@ -132,11 +132,13 @@ pub(crate) unsafe fn drive_tick(lv: HWND) {
         }
         let n = (s.drive_count as usize).min(MAX_PINS);
         let mut placed: Vec<(i32, *mut ITEMIDLIST, POINT)> = Vec::with_capacity(n);
+        let mut needed = 0usize;
         for i in 0..n {
             let [idx, x, y] = s.drive_items[i];
             if idx < 0 {
                 continue;
             }
+            needed += 1;
             if let Ok(pidl) = view.Item(idx)
                 && !pidl.is_null()
             {
@@ -184,6 +186,13 @@ pub(crate) unsafe fn drive_tick(lv: HWND) {
         }
         for (_, pidl, _) in &placed {
             let _ = ILFree(Some(*pidl as *const ITEMIDLIST));
+        }
+        if placed.len() < needed {
+            // 有图标拿不到 pidl（索引过期 / 桌面项刚增删）：这一帧没有完整落地，
+            // 绝不能记成已消费——否则主程序会认为图标已到目标格而跳过真实位置提交，
+            // 错位的图标随后会被 keep 校验判成 displaced 整项隐藏（闪没）。保持待消费状态，
+            // 由主程序收尾超时走 `submit_moves` 兜底，或下一帧新 seq 重试。
+            return;
         }
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).drive_done_seq), seq);
         // 真实图标位置已推进到这一帧：叫醒 dock 消息线程执行之前被推迟的那次重绘

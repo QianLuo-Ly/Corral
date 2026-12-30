@@ -78,9 +78,10 @@ impl SlideItem {
     }
 }
 
-/// 自由图标避让围栏的平滑补间（屏幕坐标，ease-out-cubic，与换行补间同速 180ms）：
+/// 自由图标避让围栏的平滑补间（屏幕坐标，ease-out-cubic）：
 /// 拖动/缩放围栏时目标格随围栏位置变化，目标没变就继续原补间，目标变了从当前插值位置重新补间，
-/// 避免「从旧位置重新计时」造成的走走停停。
+/// 避免「从旧位置重新计时」造成的走走停停。拖动跟随用 `REFLOW_MS` 求跟手；
+/// 桌面图标增删后的自动重排用 `AUTO_SORT_MS`，稍长一档让整列图标的位移看得出缓动、不发飘。
 #[derive(Clone, Debug)]
 pub struct AvoidItem {
     pub name: String,
@@ -88,14 +89,15 @@ pub struct AvoidItem {
     pub from: (i32, i32),
     pub to: (i32, i32),
     pub start: Instant,
+    pub ms: u64,
 }
 impl AvoidItem {
     pub fn current(&self, now: Instant) -> (i32, i32) {
-        let t = now.saturating_duration_since(self.start).as_millis() as f64 / REFLOW_MS as f64;
+        let t = now.saturating_duration_since(self.start).as_millis() as f64 / self.ms.max(1) as f64;
         lerp_pt(self.from, self.to, ease_out_cubic(t))
     }
     pub fn done(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start).as_millis() >= REFLOW_MS as u128
+        now.saturating_duration_since(self.start).as_millis() >= self.ms as u128
     }
 }
 
@@ -357,6 +359,9 @@ pub struct App {
     /// 拖动热路径复用缓冲（不写盘）：围栏移动 pins / 自由图标避让 pins
     pub pin_scratch: Vec<(i32, i32, i32)>,
     pub avoid_pins_scratch: Vec<(i32, i32, i32)>,
+    /// 松手瞬间已乐观写入归属、但还没被完整同步确认的图标名：
+    /// 期间钩子按真实位置把它们留在面板之上，write_shared 也不拿旧格子校验位置
+    pub preclaimed: HashSet<String>,
     /// 拖动吸附 / 防重叠计算用的「其他围栏矩形」复用缓冲
     pub others_scratch: Vec<(i32, i32, i32, i32)>,
 }
@@ -438,6 +443,7 @@ impl App {
             pin_scratch: Vec::new(),
             avoid_pins_scratch: Vec::new(),
             others_scratch: Vec::new(),
+            preclaimed: HashSet::new(),
         };
         app.apply_desktop(desk, env);
         app
@@ -600,6 +606,9 @@ pub struct PollSpec {
     pub immediate: bool,
     /// 每 4 拍一次的周期兜底全量复核
     pub force_full: bool,
+    /// 本次全量来自桌面事件的一次性标记（不是周期兜底 / 观察窗口）：
+    /// 读回后若名单没变，预检层据此保留一拍复核，兜住 Explorer 晚提交改名
+    pub event_full: bool,
     pub owned: Vec<(i32, i32, i32)>,
 }
 
@@ -617,6 +626,7 @@ impl App {
         }
         if let Some(d) = self.desk.as_ref() {
             d.apply_moves(moves);
+            crate::dock::note_moves_submitted();
         }
         false
     }

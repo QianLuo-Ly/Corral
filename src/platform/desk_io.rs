@@ -17,6 +17,8 @@ static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 static PROBE_INFLIGHT: AtomicBool = AtomicBool::new(false);
+/// 在途预检是否来自桌面事件的一次性全量标记（见 `PollSpec::event_full`）
+static PROBE_EVENT_FULL: AtomicBool = AtomicBool::new(false);
 static APPLYING_SYNC: AtomicBool = AtomicBool::new(false);
 /// 已交给后台线程、尚未收到 MovesDone 的图标移动批次数（钉子撤除依赖它）
 static MOVES_PENDING: AtomicUsize = AtomicUsize::new(0);
@@ -40,6 +42,9 @@ static PENDING_PIN_CLEARS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// 回执到达时 App 正被嵌套消息泵借用（如菜单/模态框）：暂存读回结果，下一轮消息循环再应用
 type ReadPayload = (PendingSync, Option<Vec<crate::desktop::IconInfo>>, Option<(u32, bool)>);
 static STUCK_READ: Mutex<Option<ReadPayload>> = Mutex::new(None);
+/// 上一拍预检是否看到桌面处于内联重命名编辑（新建文件夹 / F2）：
+/// 由 true 变 false 的那一刻立刻全量同步，不等改名观察窗口的下一次全量读
+static DESK_WAS_EDITING: AtomicBool = AtomicBool::new(false);
 
 /// 启动 / 重连后台桌面 I/O 线程：清空旧代次上下文并把新桌面连接交给后台线程
 pub(crate) unsafe fn reset_desk_io() {
@@ -67,10 +72,14 @@ pub(crate) unsafe fn reset_desk_io() {
     }
     PROBE_INFLIGHT.store(false, Ordering::Release);
     PROBE_SEQ.store(0, Ordering::Relaxed);
+    PROBE_EVENT_FULL.store(false, Ordering::Release);
     APPLYING_SYNC.store(false, Ordering::Release);
     MOVES_PENDING.store(0, Ordering::Release);
+    crate::dock::set_moves_inflight(0);
     PRESS_SNAP_REQ.store(0, Ordering::Release);
     PRESS_SNAP_DONE.store(0, Ordering::Release);
+    DESK_WAS_EDITING.store(false, Ordering::Release);
+    let _ = super::take_desk_full_once();
     crate::desktop::io_drop_replies();
     crate::desktop::io_start(link, TRAY_HWND.load(Ordering::Relaxed), WM_APP_DESK_IO);
 }
@@ -98,10 +107,13 @@ pub(crate) fn apply_moves_async(moves: &[(i32, i32, i32)]) -> bool {
     let epoch = SYNC_EPOCH.load(Ordering::Acquire);
     let tag = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
     MOVES_PENDING.fetch_add(1, Ordering::AcqRel);
+    crate::dock::set_moves_inflight(MOVES_PENDING.load(Ordering::Acquire));
     if crate::desktop::io_apply_moves(epoch, tag, moves.to_vec()) {
+        crate::dock::note_moves_submitted();
         true
     } else {
         let _ = MOVES_PENDING.try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1));
+        crate::dock::set_moves_inflight(MOVES_PENDING.load(Ordering::Acquire));
         false
     }
 }
@@ -281,12 +293,31 @@ pub(crate) fn desk_io_poll_tick() {
     if SYNC_QUEUE.lock().map(|q| !q.is_empty()).unwrap_or(true) {
         return;
     }
-    let spec = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
-        Some(mut a) => a.prepare_poll_spec(),
-        None => return,
+    let (spec, force_for_retry) =
+        match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
+            Some(mut a) => {
+                let force_full = super::take_desk_full_once();
+                let spec = a.prepare_poll_spec().map(|mut s| {
+                    if force_full {
+                        s.force_full = true;
+                        s.event_full = true;
+                    }
+                    s
+                });
+                (spec, force_full)
+            }
+            None => return,
+        };
+    let Some(spec) = spec else {
+        if force_for_retry {
+            super::request_desk_full_once();
+        }
+        return;
     };
-    let Some(spec) = spec else { return };
-    issue_probe(spec);
+    if !issue_probe(spec) && force_for_retry {
+        // 后台通道发送失败：一次性全量标记放回去，下一拍重试
+        super::request_desk_full_once();
+    }
 }
 
 /// 拖放收尾复核拍：后台轻量检查归属图标是否偏离期望位置，偏离才触发全量同步
@@ -311,10 +342,11 @@ pub(crate) fn desk_io_owned_check() {
     }
 }
 
-fn issue_probe(spec: app::PollSpec) {
+fn issue_probe(spec: app::PollSpec) -> bool {
     let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
     let epoch = SYNC_EPOCH.load(Ordering::Acquire);
     PROBE_SEQ.store(seq, Ordering::Relaxed);
+    PROBE_EVENT_FULL.store(spec.event_full, Ordering::Release);
     PROBE_INFLIGHT.store(true, Ordering::Release);
     if !crate::desktop::io_probe(
         epoch,
@@ -325,7 +357,9 @@ fn issue_probe(spec: app::PollSpec) {
         spec.owned,
     ) {
         PROBE_INFLIGHT.store(false, Ordering::Release);
+        return false;
     }
+    true
 }
 
 /// 请求后台抓一次图标按下快照；返回 false 表示后台不可用（调用方应退回同步查询）
@@ -395,18 +429,33 @@ pub(crate) fn handle_desk_io() {
                     continue;
                 }
                 PROBE_INFLIGHT.store(false, Ordering::Release);
+                let event_full = PROBE_EVENT_FULL.swap(false, Ordering::AcqRel);
                 if editing {
                     // 桌面图标正在内联重命名（新建文件夹 / F2）：编辑期间不搬图标，
-                    // 编辑结束后保留少量（按时间节流、每 500ms 一次）全量复核拍，
-                    // 用户按回车 / Esc 后马上同步到新名字；不要每拍都全量读
-                    if let Some(c) = app::try_app()
-                        && let Ok(mut a) = c.try_borrow_mut()
-                    {
-                        a.free_watch_ticks = a.free_watch_ticks.max(2);
+                    // 但必须保持 60ms 快速预检窗口活跃——编辑可能持续几秒，窗口一旦过期
+                    // 就会回落到 1500ms 兜底轮询，用户按回车后干等半秒多才开始重排
+                    DESK_WAS_EDITING.store(true, Ordering::Release);
+                    super::hold_desk_change_watch();
+                } else {
+                    let was_editing = DESK_WAS_EDITING.swap(false, Ordering::AcqRel);
+                    if was_editing {
+                        // 重命名刚结束：立刻全量读一次按新名字重排（名字变了数量没变，
+                        // 不能等兜底轮询，也不必等改名观察窗口的时间间隔）
+                        super::hold_desk_change_watch();
                     }
-                }
-                if need {
-                    let _ = request_sync(false, None, true);
+                    if was_editing || event_full {
+                        // was_editing：这一拍可能赶上 Explorer 还没把新名字提交到列表；
+                        // event_full：桌面事件触发的全量读回若碰上改名晚提交，同样兜一拍。
+                        // 只保留一拍（按 FREE_WATCH_INTERVAL_MS 节流），不会循环重读
+                        if let Some(c) = app::try_app()
+                            && let Ok(mut a) = c.try_borrow_mut()
+                        {
+                            a.free_watch_ticks = a.free_watch_ticks.max(1);
+                        }
+                    }
+                    if need || was_editing {
+                        let _ = request_sync(false, None, true);
+                    }
                 }
                 try_drain_deferred_pin_clears();
             }
@@ -449,6 +498,9 @@ pub(crate) fn handle_desk_io() {
                 }
                 let _ = MOVES_PENDING
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1));
+                crate::dock::set_moves_inflight(MOVES_PENDING.load(Ordering::Acquire));
+                // 移动真正落地后再给一段校验宽限：覆盖 Explorer 原生移动补间与位置读回延迟
+                crate::dock::note_moves_submitted();
                 try_drain_deferred_pin_clears();
             }
             DeskReply::PressSnapshot { epoch: e, tick, name, selected, ok } => {

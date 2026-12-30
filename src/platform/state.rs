@@ -97,6 +97,8 @@ pub(crate) const WM_APP_PEEK_SYNC: u32 = WM_APP + 21;
 pub(crate) const WM_APP_SELECTION_PREVIEW: u32 = WM_APP + 22;
 /// 后台桌面 I/O 线程完成读取 / 移动 / 快照后投递：主线程只取结果改内存状态，绝不阻塞等 explorer
 pub(crate) const WM_APP_DESK_IO: u32 = WM_APP + 23;
+/// 落点高亮贴图（钩子只入队，主线程收到本消息才渲染 / UpdateLayeredWindow）
+pub(crate) const WM_APP_DROP_HL: u32 = WM_APP + 24;
 
 // ---- 定时器 id（线程级 / 托盘窗口级） ----
 pub(crate) const TIMER_SYNC: usize = 1;

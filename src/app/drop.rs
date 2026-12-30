@@ -91,6 +91,53 @@ impl App {
         changed
     }
 
+    /// 拖放松手瞬间的乐观归属：图标落在围栏上时先把归属写进内存，并把它计入待确认集合，
+    /// 让钩子立刻把它留在面板之上（`keep`），不必等 130ms 落位等待结束才露面。
+    /// 否则松手后图标先被面板整块盖住、延迟一拍才重新出现再滑向格子，表现为「闪一下 + 顿一下」。
+    /// 只做与 `apply_drop_ownership` 相同的归属变更（追加到目标围栏末尾），不调整顺序、不落盘；
+    /// 完整同步到达后照常做归属判定与排位。返回是否有图标被预认领。
+    pub fn preclaim_drop(&mut self, drop: &IconDrop) -> bool {
+        if drop.names.is_empty() || !drop.over_desktop {
+            return false;
+        }
+        let Some(t) = self.drop_target_index(drop) else { return false };
+        let target_id = self.cfg.fences[t].id;
+        // 全部图标本来就属于目标围栏 = 围栏内调整顺序，走正常的排序链路，不做预认领
+        if drop.names.iter().all(|n| self.cfg.fences[t].icons.iter().any(|x| x == n)) {
+            return false;
+        }
+        let mut claimed = false;
+        for name in &drop.names {
+            // 只认当前桌面列表里认得的图标：ListView 索引已知才能进 keep
+            if !self.icon_indices.contains_key(name) {
+                continue;
+            }
+            let owner = self.cfg.fences.iter().position(|f| f.icons.iter().any(|n| n == name));
+            if let Some(idx) = owner
+                && self.cfg.fences[idx].id != target_id
+            {
+                self.cfg.fences[idx].icons.retain(|n| n != name);
+            }
+            if owner.is_none_or(|idx| self.cfg.fences[idx].id != target_id) {
+                let f = &mut self.cfg.fences[t];
+                if !f.icons.iter().any(|n| n == name) {
+                    f.icons.push(name.clone());
+                }
+            }
+            self.preclaimed.insert(name.clone());
+            // 预认领期间图标实际位置就是松手点：脏区按它标，write_shared 也不拿旧格子校验位置
+            if let Some(&pos) = self.icon_screen_idx.get(name) {
+                self.icon_screen[pos].1 = drop.point.0;
+                self.icon_screen[pos].2 = drop.point.1;
+            } else {
+                self.icon_screen.push((name.clone(), drop.point.0, drop.point.1));
+                self.rebuild_icon_screen_index();
+            }
+            claimed = true;
+        }
+        claimed
+    }
+
     /// 这次拖放是不是「围栏内调整图标顺序」（松手点在同一围栏里，且被拖图标都归属于它）。
     /// 平台层据此缩短落位等待：自家的排序动画要尽快接上，不能停在 Explorer 把图标
     /// 压在目标格上的过渡画面里反复闪。

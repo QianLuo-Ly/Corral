@@ -61,7 +61,7 @@ static HL_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 当前是否处于显示状态：隐藏路径据此 O(1) 早退（鼠标钩子每次移动都会调用）
 static HL_SHOWN: AtomicBool = AtomicBool::new(false);
 /// 最近一次贴图的内容指纹：围栏 id + 目标格下标 + 矩形 + 底色；未变化时鼠标移动不重渲染
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct HlKey {
     fence_id: u32,
     index: i32,
@@ -69,6 +69,10 @@ struct HlKey {
     color: [u8; 3],
 }
 static HL_LAST: Mutex<Option<HlKey>> = Mutex::new(None);
+/// 取消代数：隐藏 / 松手时 +1，使钩子先前排队的贴图请求作废（迟到的消息不得再显示）
+static HL_GEN: AtomicU64 = AtomicU64::new(0);
+/// 钩子只负责把「要显示哪一格」记在这里并投递消息；渲染与 UpdateLayeredWindow 由主线程消息循环执行
+static HL_PENDING: Mutex<Option<(u64, HlKey)>> = Mutex::new(None);
 /// 高亮卡片专用小画布（复用 DIB，容量按 64px 向上取整，避免换格时反复重建位图）
 static HL_SURF: Mutex<Option<SelectSurface>> = Mutex::new(None);
 
@@ -128,9 +132,12 @@ unsafe fn present_drop_highlight(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, bas
     }
 }
 
-/// 鼠标拖动图标时按当前指针位置更新高亮：命中围栏目标格则显示 / 更新，否则隐藏。
-/// - 目标格（围栏 id + 下标 + 矩形 + 底色）未变化时不重渲染（鼠标在格内移动零开销）；
-/// - 高亮只在目标格变化时用 UpdateLayeredWindow 重贴，小画布 DIB 复用；
+/// 鼠标拖动图标时按当前指针位置预约落点高亮：命中围栏目标格则记下目标并入队，否则隐藏。
+/// - 目标格（围栏 id + 下标 + 矩形 + 底色）未变化时不入队（鼠标在格内移动零开销）；
+/// - 真正的像素渲染 + UpdateLayeredWindow 绝不在 WH_MOUSE_LL 回调里同步做：
+///   低层鼠标钩子回调必须尽快返回，否则拖过围栏的每次换格都要在钩子里软光栅 91×91 并
+///   同步贴一层分层窗口，整个拖动手感发卡甚至触发 LowLevelHooksTimeout；
+///   这里只记 pending 并投递消息，由主线程消息循环执行 `apply_drop_highlight`。
 /// - 钩子回调里可能撞上主线程持有 App 可变借用：借不到就跳过本拍（不隐藏，下一拍自愈）。
 pub(crate) unsafe fn update_drop_highlight(pt: (i32, i32)) {
     unsafe {
@@ -151,13 +158,46 @@ pub(crate) unsafe fn update_drop_highlight(pt: (i32, i32)) {
             rect: h.rect,
             color: h.color,
         };
-        if HL_SHOWN.load(Ordering::Acquire) {
-            let same = HL_LAST.lock().map(|g| *g == Some(key)).unwrap_or(false);
-            if same {
-                return;
+        if HL_SHOWN.load(Ordering::Acquire)
+            && HL_LAST.lock().map(|g| *g == Some(key)).unwrap_or(false)
+        {
+            return;
+        }
+        let (_, _, w, hh) = h.rect;
+        if w <= 0 || hh <= 0 {
+            hide_drop_highlight();
+            return;
+        }
+        let epoch = HL_GEN.load(Ordering::Acquire);
+        let mut queued = false;
+        if let Ok(mut p) = HL_PENDING.lock() {
+            if !p.as_ref().is_some_and(|(g, k)| *g == epoch && *k == key) {
+                *p = Some((epoch, key));
+                queued = true;
             }
         }
-        let (x, y, w, hh) = h.rect;
+        if queued {
+            post_any(WM_APP_DROP_HL);
+        }
+    }
+}
+
+/// 取出钩子预约的落点（取消代数已过期的一律作废），供主线程贴图前校验
+fn take_pending_key() -> Option<HlKey> {
+    let (epoch, key) = HL_PENDING.lock().ok().and_then(|mut g| g.take())?;
+    (epoch == HL_GEN.load(Ordering::Acquire)).then_some(key)
+}
+
+/// 主线程执行落点高亮贴图：渲染目标格卡片并把它贴到最上层（只在这里做 UpdateLayeredWindow）
+pub(crate) unsafe fn apply_drop_highlight() {
+    unsafe {
+        let Some(key) = take_pending_key() else { return };
+        if HL_SHOWN.load(Ordering::Acquire)
+            && HL_LAST.lock().map(|g| *g == Some(key)).unwrap_or(false)
+        {
+            return;
+        }
+        let (x, y, w, hh) = key.rect;
         if w <= 0 || hh <= 0 {
             hide_drop_highlight();
             return;
@@ -165,7 +205,7 @@ pub(crate) unsafe fn update_drop_highlight(pt: (i32, i32)) {
         let Some(hwnd) = ensure_hl_window() else {
             return;
         };
-        present_drop_highlight(hwnd, x, y, w, hh, h.color);
+        present_drop_highlight(hwnd, x, y, w, hh, key.color);
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         HL_SHOWN.store(true, Ordering::Release);
         if let Ok(mut last) = HL_LAST.lock() {
@@ -177,6 +217,9 @@ pub(crate) unsafe fn update_drop_highlight(pt: (i32, i32)) {
 /// 立即隐藏落点高亮（松手 / 离开围栏 / 取消拖动 / 菜单打开 / 速隐 / 看门狗清理残留）。
 /// 未显示时只做一次原子读，可在鼠标钩子高频路径上安全调用。
 pub(crate) unsafe fn hide_drop_highlight() {
+    // 先让代数失效：钩子已排队、尚未被主线程处理的贴图请求之后会被丢弃，
+    // 不会在松手隐藏之后才迟到显示（松手后网格上闪一下高亮卡片）
+    HL_GEN.fetch_add(1, Ordering::AcqRel);
     if !HL_SHOWN.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -229,6 +272,17 @@ mod tests {
         let mut warm = vec![0u32; w * h];
         render_drop_highlight(&mut warm, w, w, h, [70, 38, 21]);
         assert!((px(&warm, w, w / 2, h / 2) >> 24) & 0xFF > 0);
+    }
+
+    #[test]
+    fn stale_pending_highlight_is_dropped_after_hide() {
+        let key = HlKey { fence_id: 3, index: 1, rect: (10, 20, 91, 91), color: [1, 2, 3] };
+        let epoch = HL_GEN.load(Ordering::Acquire);
+        *HL_PENDING.lock().unwrap() = Some((epoch, key));
+        assert_eq!(take_pending_key(), Some(key), "同代数的预约应被主线程接收");
+        *HL_PENDING.lock().unwrap() = Some((epoch, key));
+        HL_GEN.fetch_add(1, Ordering::AcqRel); // 等价于 hide_drop_highlight 的取消代数 +1
+        assert_eq!(take_pending_key(), None, "隐藏之后迟到的贴图请求必须作废，不能在松手后闪出高亮");
     }
 
     #[test]

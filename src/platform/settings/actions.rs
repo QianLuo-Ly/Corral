@@ -7,13 +7,43 @@ use std::os::windows::process::CommandExt;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 以管理员身份启动安装包：安装包清单声明 requireAdministrator，普通权限进程必须用
+/// ShellExecute 的 `runas` 动词打开，由系统弹一次 UAC（标题显示 Corral Setup、发布者为签名证书）。
+/// 用户取消授权或系统拒绝启动时返回错误。
+fn shell_runas(path: &str, params: Option<&str>, show: i32) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD;
+    use windows::core::PCWSTR;
+    let file = to_wide(path);
+    let verb = to_wide("runas");
+    let params_w = params.map(to_wide);
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            params_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            None,
+            SHOW_WINDOW_CMD(show),
+        )
+    };
+    if (h.0 as usize) <= 32 {
+        Err(format!(
+            "管理员授权未完成或安装程序无法启动（错误码 {}）",
+            h.0 as usize
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// 拉起下载好的安装包做静默安装（`--silent`）：安装器会先优雅退出 Corral、替换文件、
 /// 恢复快捷方式与自启动，再自动启动新版本（见 installer/src/main.rs 静默分支）。
-pub(super) fn launch_silent_installer(path: &str) -> std::io::Result<()> {
-    std::process::Command::new(path)
-        .arg("--silent")
-        .spawn()
-        .map(|_| ())
+pub(super) fn launch_silent_installer(path: &str) -> Result<(), String> {
+    shell_runas(path, Some("--silent"), windows::Win32::UI::WindowsAndMessaging::SW_HIDE.0)
 }
 
 fn refresh_list(ids: &[u32]) {
@@ -574,8 +604,12 @@ pub(super) fn press_button(hwnd: HWND, st: &mut SettingsState, b: ButtonId) {
                 UpdateStatus::Downloaded { path, .. } => path.clone(),
                 _ => return,
             };
-            match std::process::Command::new(&path).spawn() {
-                Ok(_) => log_info!("已启动安装向导：{path}"),
+            match shell_runas(
+                &path,
+                None,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL.0,
+            ) {
+                Ok(()) => log_info!("已启动安装向导：{path}"),
                 Err(e) => {
                     st.update = UpdateStatus::Failed(format!("启动安装程序失败：{e}"));
                     unsafe {

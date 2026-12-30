@@ -170,6 +170,8 @@ pub(crate) unsafe fn special_frame_fix_rects(lv: HWND, snap: &Snap) -> Vec<RECT>
 /// 也不会走 `LVM_INSERTITEMW` / `LVM_DELETEITEM`，只有 `LVM_SETITEMCOUNT` 会随项数变化发出。
 const LVN_INSERTITEM: u32 = (-100i32 - 2) as u32;
 const LVN_DELETEITEM: u32 = (-100i32 - 3) as u32;
+/// 图标内联重命名结束（回车 / 点击别处 / Esc）：`LVN_FIRST - 76`
+const LVN_ENDLABELEDITW: u32 = (-100i32 - 76) as u32;
 const LVM_SETITEMCOUNT: u32 = 0x102F;
 
 /// 桌面图标增删时立刻唤醒主程序做一次同步，不再等 1500ms 低频轮询。
@@ -220,9 +222,11 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                 }
                 return ret;
             }
-            if hdr.code == LVN_INSERTITEM || hdr.code == LVN_DELETEITEM {
+            if hdr.code == LVN_INSERTITEM || hdr.code == LVN_DELETEITEM || hdr.code == LVN_ENDLABELEDITW {
                 let lv_raw = LV.load(Ordering::Acquire);
-                if lv_raw != 0 && hdr.hwndFrom.0 as isize == lv_raw {
+                // 共享状态不新鲜（Corral 已退出 / 心跳过期）时 ack_hwnd 可能是残留句柄，
+                // 绝不能往可能被别的窗口复用的 HWND 投消息
+                if lv_raw != 0 && hdr.hwndFrom.0 as isize == lv_raw && shared_fresh() {
                     notify_desk_changed();
                 }
                 return ret;

@@ -9,6 +9,8 @@ use super::*;
 
 /// 等待 explorer 按最终钉子位置画完一帧的最长时间（毫秒）
 const AVOID_HOLD_MAX_MS: u64 = 140;
+/// 桌面图标增删 / 自动重排引起的自由图标整理时长（毫秒）：比拖动跟随略长，整列滑动更像「滑过去」
+const AUTO_SORT_MS: u64 = 240;
 
 impl App {
     /// 计算自由图标目标格并更新避让补间：目标未变的进行中补间不打断，目标变了从当前插值位置重新补间。
@@ -55,13 +57,22 @@ impl App {
             .map(|((n, _, _, _), _)| n.as_str())
             .collect();
 
-        // 已不属于避让范围（图标消失 / 改归属 / 空间不足未分到格）的项：按当前绘制位置提交真实位置，
-        // 撤 pin 后画面不跳动
+        // 已不属于避让范围（图标消失 / 改归属 / 空间不足未分到格）的项：
+        // - 图标已从桌面删除（或改名换名）：没有可搬的目标，直接丢掉，绝不能用旧索引误搬别的图标
+        // - 已归入围栏：真实位置交给围栏同步处理，这里只撤掉旧的避让钉子，不改 expected
+        // - 仍是自由图标但没分到格：按当前绘制位置提交真实位置并撤 pin，画面不跳动
         let stale: Vec<(i32, String, (i32, i32))> = self
             .avoid
             .iter()
             .filter(|a| !target_names.contains(a.name.as_str()))
-            .map(|a| (a.idx, a.name.clone(), a.current(now)))
+            .filter_map(|a| {
+                // 用当前索引缓存按名字解析：删图标后 ListView 索引会整体前移，缓存的旧 idx 不可信
+                let idx = *self.icon_indices.get(a.name.as_str())?;
+                if owned.contains(a.name.as_str()) {
+                    return None;
+                }
+                Some((idx, a.name.clone(), a.current(now)))
+            })
             .collect();
         self.avoid.retain(|a| target_names.contains(a.name.as_str()));
         if !stale.is_empty() {
@@ -77,6 +88,8 @@ impl App {
             self.avoid_hold = None;
         }
 
+        // 拖动围栏时的让位要跟手（180ms）；非拖动状态的自动整理稍长一档（240ms）
+        let ms = if self.drag.is_some() { REFLOW_MS } else { AUTO_SORT_MS };
         for ((name, idx, rx, ry), &(gx, gy)) in free.iter().zip(slots.iter()) {
             let at_target_real = (rx - gx).abs() <= 2 && (ry - gy).abs() <= 2;
             match self.avoid.iter_mut().find(|a| &a.name == name) {
@@ -91,6 +104,7 @@ impl App {
                             item.from = cur;
                             item.to = (gx, gy);
                             item.start = now;
+                            item.ms = ms;
                         }
                     }
                 }
@@ -102,6 +116,7 @@ impl App {
                             from: (*rx, *ry),
                             to: (gx, gy),
                             start: now,
+                            ms,
                         });
                     }
                 }
@@ -120,8 +135,10 @@ impl App {
         pins.clear();
         pins.reserve(self.avoid.len());
         for a in &self.avoid {
+            // 按名字取最新 ListView 索引：动画期间桌面上别的图标被删除 / 新增会改变索引
+            let Some(&idx) = self.icon_indices.get(a.name.as_str()) else { continue };
             let p = a.current(now);
-            pins.push((a.idx, p.0 - lv_o.0, p.1 - lv_o.1));
+            pins.push((idx, p.0 - lv_o.0, p.1 - lv_o.1));
         }
         crate::dock::set_pin_group(crate::dock::PIN_GROUP_AVOID, &pins);
         pins.clear();
@@ -179,14 +196,24 @@ impl App {
         self.avoid_hold = None;
         let mut moves = Vec::with_capacity(items.len());
         for it in &items {
-            let cur_real = self
+            // 只对仍在桌面上的图标提交位置；已删除 / 改名的名字不能再按旧索引去搬
+            let Some(&idx) = self.icon_indices.get(it.name.as_str()) else {
+                self.expected.remove(&it.name);
+                continue;
+            };
+            // 记录里找不到真实位置时不能当成「已在目标格」（否则不提交移动却把 expected 写成
+            // 目标格，撤钉后图标原地不动、下次同步才发现偏离）；按需要移动处理
+            let need_move = match self
                 .icon_screen
                 .iter()
                 .find(|(n, _, _)| n == &it.name)
                 .map(|(_, x, y)| (*x, *y))
-                .unwrap_or(it.to);
-            if (cur_real.0 - it.to.0).abs() > 2 || (cur_real.1 - it.to.1).abs() > 2 {
-                moves.push((it.idx, it.to.0, it.to.1));
+            {
+                Some((x, y)) => (x - it.to.0).abs() > 2 || (y - it.to.1).abs() > 2,
+                None => true,
+            };
+            if need_move {
+                moves.push((idx, it.to.0, it.to.1));
             }
             self.expected.insert(it.name.clone(), it.to);
             if let Some(pos) = self.icon_screen_idx.get(&it.name).copied() {
@@ -195,8 +222,15 @@ impl App {
             }
         }
         if !moves.is_empty() {
-            self.submit_moves(&moves);
+            if crate::dock::drive_at_target() {
+                // 驱动模式且最新一帧位置已落地：真实图标就在 `to`，无需后台线程再写一遍
+                crate::dock::note_moves_submitted();
+            } else {
+                self.submit_moves(&moves);
+            }
         }
+        // pin 撤除同样交给 on_clear_pin_group（后台移动未落地时会延后撤钉），
+        // 避免图标先闪回旧位置再被后台写入拉走
         self.clear_pin_group(crate::dock::PIN_GROUP_AVOID);
         crate::dock::flush();
     }

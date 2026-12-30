@@ -264,13 +264,15 @@ pub(crate) unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wparam: WPAR
             // 每补一次都是一次跨线程同步 UpdateWindow，动画（16ms/帧）时会把 explorer 的
             // UI 线程钉在重复绘制旧帧上，鼠标输入和其它窗口跟着发卡。
             let Some(s) = read_shared() else { return LRESULT(0) };
-            // 进程内位置驱动：还有没被 DLL 应用的位置帧时，先把 kick 投给 shell UI 线程推进真实图标位置，
-            // 等 drive_tick 消费完再把重绘请求投回来。位置推进之前先重绘只会画出旧位置、下一拍再跳一下。
+            // 进程内位置驱动：还有没被 DLL 应用的位置帧时，先把 kick 投给 shell UI 线程推进真实图标位置。
+            // 驱动模式下图标位置由 Explorer 原生绘制，面板 / 裁剪的脏区与「位置推进到哪一帧」无关，
+            // 绝不能在这里 return 把本次重绘连同回执一起丢掉：那样只要主程序按 16ms 连续发帧，
+            // dock 线程就会一直在「kick → 收到通知 → 又有待推进帧 → 再 kick」里打转，
+            // `redraw_now` 永远轮不到，积压的脏区越滚越大，动画结束才一次性全屏刷新（卡顿 + 闪屏）。
             if INSTALLED.load(Ordering::Acquire) && drive_pending(&s) {
                 let kick = DRIVE_KICK_MSG_ID.load(Ordering::Acquire);
                 if kick != 0 {
                     let _ = PostMessageW(Some(lv), kick, WPARAM(0), LPARAM(0));
-                    return LRESULT(0);
                 }
             }
             let ver = s.version;

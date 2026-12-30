@@ -61,7 +61,9 @@ pub(crate) use rollup::{
 };
 pub(crate) use reflow::{kill_reflow_timer, tick_reflow_anims};
 pub(crate) use shell::hooks::{keyboard_hook, mouse_hook};
-pub(crate) use overlay::highlight::{hide_drop_highlight, update_drop_highlight};
+pub(crate) use overlay::highlight::{
+    apply_drop_highlight, hide_drop_highlight, update_drop_highlight,
+};
 pub(crate) use overlay::quickhide::{close_quick_hide_hint, show_quick_hide_hint};
 pub(crate) use shell::tray::{
     autostart_enabled, create_tray_window, exit_app, reattach_desktop, retry_desktop_view,
@@ -300,25 +302,22 @@ const DESK_CHANGE_WATCH_MS: u64 = 900;
 /// 增删事件窗口内的同步节拍：两拍确认 + 补位起身要快，过期回落 120ms
 const DESK_CHANGE_FAST_INTERVAL_MS: u32 = 60;
 static DESK_CHANGE_WATCH_AT: AtomicU64 = AtomicU64::new(0);
+/// 下一次轻量预检无条件升级为全量读取：桌面事件不改变图标数量时（如重命名结束）用，
+/// 数量没变但名字变了，只有读回图标列表才能按新名字重排
+static DESK_FULL_ONCE: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn desk_change_watch_active() -> bool {
-    let at = DESK_CHANGE_WATCH_AT.load(Ordering::Relaxed);
-    at != 0 && unsafe { GetTickCount64() }.saturating_sub(at) < DESK_CHANGE_WATCH_MS
+pub(crate) fn request_desk_full_once() {
+    DESK_FULL_ONCE.store(true, Ordering::Release);
 }
 
-pub(crate) fn sort_watch_active() -> bool {
-    let at = SORT_WATCH_AT.load(Ordering::Relaxed);
-    (at != 0 && unsafe { GetTickCount64() }.saturating_sub(at) < SORT_WATCH_MS)
-        || desk_change_watch_active()
+pub(crate) fn take_desk_full_once() -> bool {
+    DESK_FULL_ONCE.swap(false, Ordering::AcqRel)
 }
 
-/// 钩子在 Explorer 的 LVN_INSERTITEM / LVN_DELETEITEM 里发来的事件：
-/// 立刻切高频同步窗口并唤醒一次后台预检，不再等 1500ms 轮询。
 pub(crate) fn on_desk_changed() {
-    unsafe {
-        DESK_CHANGE_WATCH_AT.store(GetTickCount64(), Ordering::Relaxed);
-        apply_sync_timer_interval();
-    }
+    hold_desk_change_watch();
+    // 改名结束这类不改变图标数量的桌面事件也要立刻读回新名单
+    request_desk_full_once();
     if desktop_drag_pending() {
         return;
     }
@@ -329,6 +328,7 @@ pub(crate) fn on_desk_changed() {
                 || a.sliding()
                 || !a.reflows.is_empty()
                 || !a.rollup_anims.is_empty()
+                || !a.avoid.is_empty()
         })
         .unwrap_or(false);
     if busy {
@@ -338,22 +338,54 @@ pub(crate) fn on_desk_changed() {
         // 跨进程预检在后台线程执行，主线程不阻塞，也不受「鼠标 250ms 内活跃跳过」限制
         crate::platform::desk_io_poll_tick();
     } else if !mouse_recently_active(250) {
-        let need = app::app()
-            .try_borrow_mut()
-            .map(|mut a| a.poll_sync_needed())
-            .unwrap_or(false);
+        // 后台线程不可用：退回主线程同步预检。桌面事件可能不改变图标数量（改名结束），
+        // poll_sync_needed 看不出来，必须消费一次性全量标记；App 正被借用时不消费标记。
+        let need = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
+            Some(mut a) => {
+                let force = take_desk_full_once();
+                let need = force || a.poll_sync_needed();
+                if need {
+                    a.detect_external_sort = true;
+                    a.animate_rearrange = desk_change_watch_active();
+                }
+                need
+            }
+            None => false,
+        };
         if need {
-            let mut a = app::app().borrow_mut();
-            a.detect_external_sort = true;
-            a.animate_rearrange = desk_change_watch_active();
-            drop(a);
             unsafe { sync_and_redraw(false, None) };
-            let mut a = app::app().borrow_mut();
-            a.animate_rearrange = false;
-            a.detect_external_sort = false;
-            a.external_sort_handled = false;
+            let handled = {
+                let mut a = app::app().borrow_mut();
+                a.animate_rearrange = false;
+                a.detect_external_sort = false;
+                let h = a.external_sort_handled;
+                a.external_sort_handled = false;
+                h
+            };
+            if handled {
+                settle_sort_watch();
+            }
         }
     }
+}
+
+/// 内联重命名（新建文件夹 / F2）还在进行：续期增删快速同步窗口。
+/// 编辑期间维持 60ms 预检节拍，用户按回车 / 点空白结束编辑后下一拍就能发现变化并开始重排，
+/// 不会因为编辑超过 900ms 窗口过期而回落到 1500ms 兜底轮询。
+pub(crate) fn hold_desk_change_watch() {
+    DESK_CHANGE_WATCH_AT.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+    unsafe { apply_sync_timer_interval() };
+}
+
+pub(crate) fn desk_change_watch_active() -> bool {
+    let at = DESK_CHANGE_WATCH_AT.load(Ordering::Relaxed);
+    at != 0 && unsafe { GetTickCount64() }.saturating_sub(at) < DESK_CHANGE_WATCH_MS
+}
+
+pub(crate) fn sort_watch_active() -> bool {
+    let at = SORT_WATCH_AT.load(Ordering::Relaxed);
+    (at != 0 && unsafe { GetTickCount64() }.saturating_sub(at) < SORT_WATCH_MS)
+        || desk_change_watch_active()
 }
 
 /// 最近 `ms` 毫秒内是否收到过真实鼠标事件（低层钩子心跳）。
