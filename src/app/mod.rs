@@ -15,6 +15,7 @@ mod avoid;    // 自由图标避让围栏的平滑让位补间
 mod create;   // 新建围栏 / 拖框创建
 mod drop;     // 图标拖放归属判定与桌面网格吸附
 pub(crate) use drop::free_icon_cmp;
+pub(crate) use drop::is_recycle_bin_name;
 mod geometry; // 命中测试与拖动/缩放几何
 mod layout;   // 纯几何：吸附、防重叠、找空位（可单测）
 pub use geometry::{clamp_scroll_row, icon_park_pos, scroll_for_wheel, scroll_metrics};
@@ -49,6 +50,22 @@ pub fn ease_out_cubic(t: f64) -> f64 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// 三次缓入缓出（ease-in-out-cubic）：起止速度为 0，先缓起、中段滑行、柔和落定；
+/// 用于桌面自由图标的自动补位（多颗错峰起步时整列像波浪一样顺滑滑过去，不会「甩出去再蹭」）
+pub fn ease_in_out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
+}
+
+/// 补间缓动曲线选择
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ease {
+    /// 起步快、收尾柔，拖动跟手用
+    Cubic,
+    /// 起止都柔和（先缓起、中段滑行、柔和落定），自动补位用
+    InOutCubic,
+}
+
 /// 二维点按缓动系数 `e` 从 `from` 线性插值到 `to`（四舍五入到整数像素）
 fn lerp_pt(from: (i32, i32), to: (i32, i32), e: f64) -> (i32, i32) {
     let x = from.0 as f64 + (to.0 - from.0) as f64 * e;
@@ -56,48 +73,94 @@ fn lerp_pt(from: (i32, i32), to: (i32, i32), e: f64) -> (i32, i32) {
     (x.round() as i32, y.round() as i32)
 }
 
+/// 自动补位（桌面自由图标 / 围栏内图标压缩）共用补间参数：
+/// - 基础时长 + 按位移线性加时（上限）：单格补位约 250ms，长距离稍慢，整列滑行速度观感一致；
+/// - 错峰步长必须大于 16ms 动画定时器节拍，否则相邻两颗落进同一帧一起起步，「逐颗跟上」变两两成堆；
+/// - 普通补位最多错峰 10 步（200ms），跨列长跳最多 2 步（40ms），避免长跳排到队尾姗姗来迟。
+pub const AUTO_SORT_BASE_MS: u64 = 235;
+pub const AUTO_SORT_DIST_MS_PER_PX: f64 = 0.17;
+pub const AUTO_SORT_MAX_MS: u64 = 520;
+pub const AUTO_SORT_STAGGER_MS: u64 = 20;
+pub const AUTO_SORT_STAGGER_MAX_STEPS: usize = 10;
+pub const AUTO_SORT_LONG_JUMP_STEPS: usize = 2;
+
+/// 自动补位补间时长（毫秒）：按位移距离线性加时并封顶
+pub fn auto_sort_ms(dist: f64) -> u64 {
+    (AUTO_SORT_BASE_MS + (dist.max(0.0) * AUTO_SORT_DIST_MS_PER_PX) as u64).min(AUTO_SORT_MAX_MS)
+}
+
+/// 自动补位错峰步数：`wave` 为队列里排第几颗移动项；长跳过 `long_jump_px` 只错峰很少几步
+pub fn auto_sort_steps(wave: usize, dist: f64, long_jump_px: f64) -> usize {
+    if dist > long_jump_px {
+        wave.min(AUTO_SORT_LONG_JUMP_STEPS)
+    } else {
+        wave.min(AUTO_SORT_STAGGER_MAX_STEPS)
+    }
+}
+
 /// 拖放结束后图标从旧位置平滑滑到目标格子的补间（屏幕坐标）。
 /// 拖动/缩放围栏的换行补间只覆盖围栏内部局部坐标；拖入/拖出/跨围栏移动涉及
 /// 桌面任意位置的自由图标与围栏归属变化，用屏幕坐标统一补间，由 pins 逐帧画出来。
+/// 拖放落位用 180ms ease-out-cubic 即时起步；桌面增删事件引起的围栏内压缩则复用自动补位
+/// 的错峰 + ease-in-out + 按位移加时，和自由图标补位保持同一套观感。
 #[derive(Clone, Debug)]
 pub struct SlideItem {
     pub idx: i32,
     pub from: (i32, i32),
     pub to: (i32, i32),
+    /// 补间起始时刻（错峰压缩时可能略晚于当前时刻，之前保持起点位置不动）
     pub start: Instant,
+    pub ms: u64,
+    pub ease: Ease,
 }
-/// 拖放落位滑动时长（毫秒，ease-out-cubic）
+/// 拖放落位滑动默认时长（毫秒，ease-out-cubic）
 pub const SLIDE_MS: u64 = 180;
 impl SlideItem {
     pub fn current(&self, now: Instant) -> (i32, i32) {
-        let t = now.saturating_duration_since(self.start).as_millis() as f64 / SLIDE_MS as f64;
-        lerp_pt(self.from, self.to, ease_out_cubic(t))
+        if now < self.start {
+            return self.from;
+        }
+        let t = now.saturating_duration_since(self.start).as_millis() as f64 / self.ms.max(1) as f64;
+        let e = match self.ease {
+            Ease::Cubic => ease_out_cubic(t),
+            Ease::InOutCubic => ease_in_out_cubic(t),
+        };
+        lerp_pt(self.from, self.to, e)
     }
     pub fn done(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start).as_millis() >= SLIDE_MS as u128
+        now >= self.start && now.saturating_duration_since(self.start).as_millis() >= self.ms as u128
     }
 }
 
-/// 自由图标避让围栏的平滑补间（屏幕坐标，ease-out-cubic）：
+/// 自由图标避让围栏的平滑补间（屏幕坐标）：
 /// 拖动/缩放围栏时目标格随围栏位置变化，目标没变就继续原补间，目标变了从当前插值位置重新补间，
-/// 避免「从旧位置重新计时」造成的走走停停。拖动跟随用 `REFLOW_MS` 求跟手；
-/// 桌面图标增删后的自动重排用 `AUTO_SORT_MS`，稍长一档让整列图标的位移看得出缓动、不发飘。
+/// 避免「从旧位置重新计时」造成的走走停停。拖动跟随用 180ms ease-out-cubic 求跟手；
+/// 桌面图标增删后的自动重排用 ease-in-out-cubic、按位移微调时长并错峰起步，整列滑行更顺。
 #[derive(Clone, Debug)]
 pub struct AvoidItem {
     pub name: String,
     pub idx: i32,
     pub from: (i32, i32),
     pub to: (i32, i32),
+    /// 补间起始时刻（自动补位错峰时可能略晚于当前时刻，之前保持起点位置不动）
     pub start: Instant,
     pub ms: u64,
+    pub ease: Ease,
 }
 impl AvoidItem {
     pub fn current(&self, now: Instant) -> (i32, i32) {
+        if now < self.start {
+            return self.from;
+        }
         let t = now.saturating_duration_since(self.start).as_millis() as f64 / self.ms.max(1) as f64;
-        lerp_pt(self.from, self.to, ease_out_cubic(t))
+        let e = match self.ease {
+            Ease::Cubic => ease_out_cubic(t),
+            Ease::InOutCubic => ease_in_out_cubic(t),
+        };
+        lerp_pt(self.from, self.to, e)
     }
     pub fn done(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start).as_millis() >= self.ms as u128
+        now >= self.start && now.saturating_duration_since(self.start).as_millis() >= self.ms as u128
     }
 }
 
@@ -187,6 +250,9 @@ pub struct IconDrop {
     pub names: Vec<String>,
     pub point: (i32, i32),
     pub over_desktop: bool,
+    /// 松手点压在回收站图标上：图标正在被删除，不参与落位吸附 / 归属改判 / 补位目标，
+    /// 等桌面项真正消失后由同步收走归属并重排其余图标
+    pub to_recycle_bin: bool,
     /// 目标围栏的解析方式：钩子松手瞬间用 `Snapshot` 锁定，避免松手后卷帘收起 /
     /// 指针移开使实时可见高度变化而漏判；内部调用与单测用 `Live` 按 `point` 实时解析。
     pub target: DropTarget,
@@ -282,6 +348,13 @@ pub struct App {
     /// 刚出现新自由图标后还允许做几次全量复核（捕捉新建后的改名；按时间节流，
     /// 不会在右键菜单后的 120ms 快速警戒窗口里每拍都跨进程读整桌图标）
     pub free_watch_ticks: u8,
+    /// 新出现的自由图标等待归位的截止时刻：桌面「新建文件夹」插入项后会紧接着进入
+    /// 内联重命名，命名框按 Explorer 原始位置放置，先观察一小段时间确认不在编辑再归位
+    pub free_sort_pending: Option<Instant>,
+    /// 桌面图标当前是否处于内联重命名编辑（由预检结果更新）：编辑期间不执行延迟归位
+    pub desk_editing: bool,
+    /// 下一拍同步不延迟新自由图标归位（编辑刚结束那拍用：图标已从重命名里出来，直接排）
+    pub free_settle_skip_once: bool,
     /// 桌面图标是否被快速隐藏（速隐）
     pub icons_hidden: bool,
     /// Peek 浮空预览是否正在显示（速隐期间把光标移到屏幕顶边感应条临时浮出；
@@ -362,6 +435,17 @@ pub struct App {
     /// 松手瞬间已乐观写入归属、但还没被完整同步确认的图标名：
     /// 期间钩子按真实位置把它们留在面板之上，write_shared 也不拿旧格子校验位置
     pub preclaimed: HashSet<String>,
+    /// 已拖到回收站、正在等待 Explorer 删除的图标名 → 等待截止时刻。
+    /// 等待期间不把它们吸附 / 搬回围栏 / 纳入补位，删除完成后随缺失清理一起消失；
+    /// 超过截止时刻仍存在的视为删除被取消，恢复成普通图标处理。
+    pub recycling: HashMap<String, Instant>,
+    /// 本拍同步确认「回收站等待已全部收尾」（等待名单清空且缺失归属的两拍确认已完成），
+    /// 平台层据此结束拖放快速观察窗；只在成功应用的同步里置位，读回失败 / 早退保持 false
+    pub drop_watch_settled: bool,
+    /// 回收站等待收尾流程尚未结束：从拖入回收站那拍开始置位，直到等待名单清空且缺失归属
+    /// 两拍确认完成才清零。跨同步保持，避免「第一拍缺失只登记 pending、第二拍回收站名单已空」
+    /// 把收尾误判成没事可做
+    pub recycle_watch_pending: bool,
     /// 拖动吸附 / 防重叠计算用的「其他围栏矩形」复用缓冲
     pub others_scratch: Vec<(i32, i32, i32, i32)>,
 }
@@ -409,6 +493,9 @@ impl App {
             known: HashSet::new(),
             free_seen: HashSet::new(),
             free_watch_ticks: 0,
+            free_sort_pending: None,
+            desk_editing: false,
+            free_settle_skip_once: false,
             icons_hidden: false,
             peek_showing: false,
             icon_screen: Vec::new(),
@@ -444,6 +531,9 @@ impl App {
             avoid_pins_scratch: Vec::new(),
             others_scratch: Vec::new(),
             preclaimed: HashSet::new(),
+            recycling: HashMap::new(),
+            drop_watch_settled: false,
+            recycle_watch_pending: false,
         };
         app.apply_desktop(desk, env);
         app

@@ -10,6 +10,7 @@ use crate::app;
 use crate::desktop::DeskReply;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// 桌面连接代次：explorer 重启 / 重建连接时递增，旧代次的回执全部丢弃
 static SYNC_EPOCH: AtomicU32 = AtomicU32::new(0);
@@ -191,7 +192,7 @@ fn request_sync(initial: bool, drop: Option<app::IconDrop>, detect_sort: bool) -
     }
     let Ok(mut q) = SYNC_QUEUE.lock() else { return false };
     // 桌面项增删事件刚发生：本轮读回后允许补位滑行，而不是瞬间落位
-    let animate = !initial && drop.is_none() && super::desk_change_watch_active();
+    let animate = !initial && drop.is_none() && super::any_desk_watch_active();
     if drop.is_none()
         && let Some(last) = q.back_mut()
         && last.drop.is_none()
@@ -264,7 +265,13 @@ fn fallback_sync(p: PendingSync) {
     a.detect_external_sort = false;
     let handled_sort = a.external_sort_handled;
     a.external_sort_handled = false;
+    let watch_settled = a.take_drop_watch_settled();
     drop(a);
+    if watch_settled {
+        // 回收站等待已全部收尾（删除完成或取消，且缺失归属两拍确认完毕）：立刻结束拖放观察窗，
+        // 别让剩余时间空转 60ms 预检；读回失败 / 早退时标记不会置位，观察窗保持原样
+        super::clear_drop_watch();
+    }
     unsafe {
         for id in dirty {
             refresh_by_id(id);
@@ -394,7 +401,11 @@ fn apply_read_locked(
     a.detect_external_sort = false;
     let handled_sort = a.external_sort_handled;
     a.external_sort_handled = false;
+    let watch_settled = a.take_drop_watch_settled();
     APPLYING_SYNC.store(false, Ordering::Release);
+    if watch_settled {
+        super::clear_drop_watch();
+    }
     (dirty, handled_sort)
 }
 
@@ -430,6 +441,12 @@ pub(crate) fn handle_desk_io() {
                 }
                 PROBE_INFLIGHT.store(false, Ordering::Release);
                 let event_full = PROBE_EVENT_FULL.swap(false, Ordering::AcqRel);
+                // 编辑态同步给 App：新自由图标的延迟归位依据它决定这一拍能不能排
+                if let Some(c) = app::try_app()
+                    && let Ok(mut a) = c.try_borrow_mut()
+                {
+                    a.desk_editing = editing;
+                }
                 if editing {
                     // 桌面图标正在内联重命名（新建文件夹 / F2）：编辑期间不搬图标，
                     // 但必须保持 60ms 快速预检窗口活跃——编辑可能持续几秒，窗口一旦过期
@@ -440,8 +457,14 @@ pub(crate) fn handle_desk_io() {
                     let was_editing = DESK_WAS_EDITING.swap(false, Ordering::AcqRel);
                     if was_editing {
                         // 重命名刚结束：立刻全量读一次按新名字重排（名字变了数量没变，
-                        // 不能等兜底轮询，也不必等改名观察窗口的时间间隔）
+                        // 不能等兜底轮询，也不必等改名观察窗口的时间间隔）；
+                        // 刚出编辑的新图标直接归位，不再走新图标的观察延迟
                         super::hold_desk_change_watch();
+                        if let Some(c) = app::try_app()
+                            && let Ok(mut a) = c.try_borrow_mut()
+                        {
+                            a.free_settle_skip_once = true;
+                        }
                     }
                     if was_editing || event_full {
                         // was_editing：这一拍可能赶上 Explorer 还没把新名字提交到列表；
@@ -453,7 +476,17 @@ pub(crate) fn handle_desk_io() {
                             a.free_watch_ticks = a.free_watch_ticks.max(1);
                         }
                     }
-                    if need || was_editing {
+                    // 新自由图标延迟归位（见 apply_sync_icons）：等待期间保持 60ms 预检拍，
+                    // 确认不在编辑且到观察窗口后再触发全量同步归位
+                    let pending_free = app::try_app()
+                        .and_then(|c| c.try_borrow().ok())
+                        .map(|a| a.free_sort_pending)
+                        .unwrap_or(None);
+                    let pending_due = pending_free.is_some_and(|at| Instant::now() >= at);
+                    if pending_free.is_some() && !pending_due {
+                        super::hold_desk_change_watch();
+                    }
+                    if need || was_editing || pending_due {
                         let _ = request_sync(false, None, true);
                     }
                 }

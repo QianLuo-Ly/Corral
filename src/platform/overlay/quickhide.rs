@@ -244,7 +244,7 @@ unsafe fn render_hint(hwnd: HWND, alpha: f32, dy: f32) {
         }
         if let Some(f) = regular {
             text::draw_text_stride(buf, s.w, wu, hu, bx, by, "图标只是被快速隐藏了，并未删除。", 13.5 * l.s as f32, [92, 102, 120], 1.0, f);
-            text::draw_text_stride(buf, s.w, wu, hu, l.body2.0, l.body2.1, "再次双击桌面空白处（或双击托盘图标），即可恢复。", 13.5 * l.s as f32, [92, 102, 120], 1.0, f);
+            text::draw_text_stride(buf, s.w, wu, hu, l.body2.0, l.body2.1, "双击桌面空白处，或单击托盘图标即可恢复。", 13.5 * l.s as f32, [92, 102, 120], 1.0, f);
         }
 
         // 自定义复选框：圆角方框 + 勾选勾 + 文案

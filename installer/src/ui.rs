@@ -82,7 +82,6 @@ struct UiState {
     edit_font: isize,
     hits: Vec<(RECT, u32)>,
     hover: Option<u32>,
-    status: String,
     error: Option<String>,
     /// 后台任务（安装/卸载要复制文件、跑系统脚本，不能阻塞 UI 线程）进行中
     busy: bool,
@@ -415,8 +414,7 @@ fn paint_ui(st: &mut UiState, hdc: HDC, cw: i32, ch: i32) {
     st.hits.clear();
     fill_rect(hdc, RECT { left: 0, top: 0, right: cw, bottom: ch }, BG);
     match (st.mode, st.phase) {
-        (Mode::Install, Phase::Ready) => paint_install_ready(st, hdc),
-        (Mode::Install, Phase::Done) => paint_install_done(st, hdc),
+        (Mode::Install, _) => paint_install_ready(st, hdc),
         (Mode::Uninstall, Phase::Ready) => paint_uninstall_ready(st, hdc),
         (Mode::Uninstall, Phase::Done) => paint_uninstall_done(st, hdc),
     }
@@ -483,16 +481,6 @@ fn paint_install_ready(st: &mut UiState, hdc: HDC) {
             DANGER,
             flags(DT_LEFT, DT_WORDBREAK, DT_NOPREFIX),
         );
-    } else if !st.status.is_empty() {
-        text(
-            hdc,
-            &st.status,
-            status_rect,
-            st.s(12),
-            false,
-            TEXT_DIM,
-            flags(DT_LEFT, DT_WORDBREAK, DT_NOPREFIX),
-        );
     } else {
         text(
             hdc,
@@ -509,83 +497,6 @@ fn paint_install_ready(st: &mut UiState, hdc: HDC) {
     let label = if st.busy { "安装中…" } else { "立即安装" };
     button(st, hdc, 436, 408, 132, 38, label, kind, HIT_PRIMARY);
     button(st, hdc, 332, 408, 92, 38, "取消", BtnKind::Secondary, HIT_CANCEL);
-}
-
-fn paint_install_done(st: &mut UiState, hdc: HDC) {
-    header(st, hdc, "安装完成", "Corral 已经准备好接管桌面图标分区。");
-    success_badge(st, hdc, 44, 128, 56);
-    text(
-        hdc,
-        "安装成功",
-        st.srect(118, 132, 400, 32),
-        st.s(20),
-        true,
-        TEXT,
-        flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER),
-    );
-    text(
-        hdc,
-        "程序文件、卸载程序和开始菜单快捷方式已就绪。",
-        st.srect(118, 162, 430, 22),
-        st.s(13),
-        false,
-        TEXT_DIM,
-        flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER),
-    );
-
-    let card = st.srect(32, 204, 536, 172);
-    fill_round(hdc, card, st.s(10), CARD, Some(CARD_BORDER));
-    let rows: [(&str, String); 5] = [
-        ("安装位置", st.opts.dir.display().to_string()),
-        (
-            "桌面快捷方式",
-            if st.opts.desktop { "已创建".to_string() } else { "未创建".to_string() },
-        ),
-        (
-            "开机自启",
-            if st.opts.autostart { "已启用".to_string() } else { "未启用".to_string() },
-        ),
-        (
-            "开始菜单",
-            "已创建 Corral / Corral 设置".to_string(),
-        ),
-        ("运行状态", "已自动启动 Corral".to_string()),
-    ];
-    for (i, (k, v)) in rows.iter().enumerate() {
-        let y = 218 + i as i32 * 31;
-        text(
-            hdc,
-            k,
-            st.srect(54, y, 110, 26),
-            st.s(13),
-            false,
-            TEXT_MUTED,
-            flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER),
-        );
-        text(
-            hdc,
-            v,
-            st.srect(170, y, 376, 26),
-            st.s(13),
-            true,
-            if i == 0 { TEXT } else if i == 4 { GREEN } else { [206, 216, 230] },
-            flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER | DT_END_ELLIPSIS),
-        );
-    }
-
-    if let Some(err) = &st.error {
-        text(
-            hdc,
-            err,
-            st.srect(32, 384, 536, 20),
-            st.s(12),
-            false,
-            DANGER,
-            flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER),
-        );
-    }
-
-    button(st, hdc, 436, 408, 132, 38, "完成", BtnKind::Primary, HIT_PRIMARY);
 }
 
 fn paint_uninstall_ready(st: &mut UiState, hdc: HDC) {
@@ -655,16 +566,6 @@ fn paint_uninstall_ready(st: &mut UiState, hdc: HDC) {
             false,
             DANGER,
             flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER | DT_END_ELLIPSIS),
-        );
-    } else if !st.status.is_empty() {
-        text(
-            hdc,
-            &st.status,
-            st.srect(32, 294, 536, 20),
-            st.s(12),
-            false,
-            TEXT_DIM,
-            flags(DT_LEFT, DT_SINGLELINE, DT_VCENTER),
         );
     }
 
@@ -783,7 +684,6 @@ unsafe extern "system" fn proc_win(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     edit_font: 0,
                     hits: Vec::new(),
                     hover: None,
-                    status: String::new(),
                     error: None,
                     busy: false,
                     task: None,
@@ -958,7 +858,6 @@ unsafe extern "system" fn proc_win(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             s.opts.dir = PathBuf::from(text);
                         }
                         s.error = None;
-                        s.status.clear();
                         let opts = s.opts.clone();
                         spawn_task(hwnd, s, "正在准备安装…", move |report| {
                             ops::perform_install(&opts, Some(report))
@@ -968,12 +867,8 @@ unsafe extern "system" fn proc_win(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = UpdateWindow(hwnd);
                         let _ = SetTimer(Some(hwnd), TIMER_PROGRESS, 60, None);
                     }
-                    (Mode::Install, Phase::Done, HIT_PRIMARY) => {
-                        let _ = DestroyWindow(hwnd);
-                    }
                     (Mode::Uninstall, Phase::Ready, HIT_PRIMARY) => {
                         s.error = None;
-                        s.status.clear();
                         spawn_task(hwnd, s, "正在准备卸载…", |report| {
                             ops::perform_uninstall(Some(report))
                         });
@@ -1033,22 +928,22 @@ unsafe extern "system" fn proc_win(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 s.busy = false;
                 match res {
                     Ok(()) => {
-                        s.phase = Phase::Done;
+                        // 安装成功：不再展示「安装完成」提示页，拉起 Corral 后直接关闭安装器窗口
                         if s.mode == Mode::Install {
-                            s.status = "安装完成".to_string();
                             if s.path_edit != 0 {
-                                // 禁用的 EDIT 会被 Windows 用系统白底重绘，糊在「安装完成」界面上；直接销毁
                                 let _ = DestroyWindow(HWND(s.path_edit as *mut core::ffi::c_void));
                                 s.path_edit = 0;
                             }
-                            // 装完立即启用，不等用户点「完成」；顺带打开欢迎/设置面板
-                            ops::launch_corral(&s.opts.dir, true);
-                        } else {
-                            s.status.clear();
+                            // 装完立即启用并打开欢迎/设置面板（--no-launch 时不启动，与 README / 静默模式一致）
+                            if s.opts.run {
+                                ops::launch_corral(&s.opts.dir, true);
+                            }
+                            let _ = DestroyWindow(hwnd);
+                            return LRESULT(0);
                         }
+                        s.phase = Phase::Done;
                     }
                     Err(e) => {
-                        s.status.clear();
                         let prefix = if s.mode == Mode::Install { "安装失败" } else { "卸载失败" };
                         s.error = Some(format!("{prefix}：{e}"));
                     }

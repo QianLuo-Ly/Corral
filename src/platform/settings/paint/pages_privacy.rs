@@ -16,7 +16,7 @@ type PrivacyFence = (u32, String, bool);
 /// 隐私页渲染状态：(速隐开关, Peek 开关, 首次提示已读, 图标当前速隐中, 围栏列表)
 type PrivacyState = (bool, bool, bool, bool, Vec<PrivacyFence>);
 
-/// 隐私页：速隐（双击桌面空白隐藏 / 显示图标）+ Peek 浮空 + 首次速隐提示重置 +
+/// 隐私页：双击桌面空白恢复显示 + Peek 浮空 + 首次速隐提示重置 +
 /// 逐围栏「从速隐排除」开关列表。
 pub(super) fn draw_privacy(st: &mut SettingsState, hdc: HDC) {
     let th = st.theme;
@@ -61,8 +61,8 @@ pub(super) fn draw_privacy(st: &mut SettingsState, hdc: HDC) {
         st,
         hdc,
         158,
-        "双击桌面空白隐藏 / 显示图标与围栏",
-        "关闭后双击桌面空白不再触发速隐，仍可通过托盘菜单或「欢迎」页按钮切换。",
+        "双击桌面空白恢复显示图标与围栏",
+        "仅在速隐中生效：双击桌面空白恢复显示，不会触发隐藏；隐藏请在托盘或围栏右键菜单选择「快速隐藏桌面」。",
         dbl,
         Act::Toggle(ToggleId::DblclickHide),
     );

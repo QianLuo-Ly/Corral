@@ -58,11 +58,11 @@ pub(super) fn draw_welcome(st: &mut SettingsState, hdc: HDC) {
     let status = if quick_hidden {
         "当前桌面处于速隐状态：图标与未排除的围栏已隐藏。"
     } else if dblclick && peek {
-        "速隐已开启 · Peek 浮空预览已开启"
+        "双击空白恢复显示已开启 · Peek 浮空预览已开启"
     } else if dblclick {
-        "速隐已开启 · Peek 浮空预览未开启"
+        "双击空白恢复显示已开启 · Peek 浮空预览未开启"
     } else {
-        "速隐已关闭（可在「隐私」页开启）"
+        "双击空白恢复显示已关闭（可在「隐私」页开启）"
     };
     text(
         hdc,
@@ -186,7 +186,7 @@ pub(super) fn draw_welcome(st: &mut SettingsState, hdc: HDC) {
     text(
         hdc,
         &format!(
-            "双击桌面空白可快速隐藏 / 显示图标与围栏（{}）；双击托盘图标可打开设置。",
+            "双击桌面空白或单击托盘图标可恢复被隐藏的图标与围栏（{}）；隐藏请用托盘右键菜单。",
             if dblclick { "已开启" } else { "未开启" }
         ),
         st.srect(284, 610, 640, 18),

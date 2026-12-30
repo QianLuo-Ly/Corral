@@ -14,6 +14,11 @@ fn is_system_icon_name(name: &str) -> bool {
     )
 }
 
+/// 桌面回收站图标名（中英系统语言）：松手压在它上面视为拖入回收站。
+pub(crate) fn is_recycle_bin_name(name: &str) -> bool {
+    matches!(name, "回收站" | "Recycle Bin")
+}
+
 /// 自由图标排序比较器：系统虚拟图标在最前，组内同样按名称排（`StrCmpLogicalW`，
 /// 中文拼音序 此电脑 < 回收站）；其余与 Explorer「按名称」一致（数字自然序、中文按拼音、英文在前）。
 /// **绝不能按 ListView 项索引排**：桌面是「系统项 + 公共桌面 + 用户桌面」合并视图，
@@ -29,6 +34,24 @@ pub(crate) fn free_icon_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 impl App {
+    /// 松手点是否压在回收站图标上（拖入回收站）。`pressed` 是按下时锁定的被拖图标名（可缺省）：
+    /// - 拖的就是回收站自己不算删除；
+    /// - 松手点在某个围栏内时，只有该围栏确实拥有回收站（回收站被收编成围栏图标）才算命中；
+    ///   面板盖住了桌面上的回收站（未归属该围栏）时用户看到的是围栏，按放进围栏处理，不能误删。
+    pub fn drop_on_recycle_bin(&self, pt: (i32, i32), pressed: Option<&str>) -> bool {
+        if pressed.is_some_and(is_recycle_bin_name) {
+            return false;
+        }
+        let Some(hit) = self.icon_cached_at(pt.0, pt.1) else { return false };
+        if !is_recycle_bin_name(hit) {
+            return false;
+        }
+        match self.drop_target_at(pt.0, pt.1) {
+            Some(i) => self.cfg.fences[i].icons.iter().any(|n| n == hit),
+            None => true,
+        }
+    }
+
     /// 图标拖放归属判定。纯状态变更，不碰桌面。
     ///
     /// 规则：
@@ -44,6 +67,10 @@ impl App {
         drop: &IconDrop,
         actual: &[(i32, String, i32, i32)],
     ) -> bool {
+        // 拖向回收站：图标马上被 Explorer 删除，不按松手点改归属（删除确认后由缺失清理收走）
+        if drop.to_recycle_bin {
+            return false;
+        }
         let target = self.drop_target_index(drop);
         let vw = super::appearance::icon_visual_w(self.cell_w);
         let mut changed = false;
@@ -97,7 +124,7 @@ impl App {
     /// 只做与 `apply_drop_ownership` 相同的归属变更（追加到目标围栏末尾），不调整顺序、不落盘；
     /// 完整同步到达后照常做归属判定与排位。返回是否有图标被预认领。
     pub fn preclaim_drop(&mut self, drop: &IconDrop) -> bool {
-        if drop.names.is_empty() || !drop.over_desktop {
+        if drop.names.is_empty() || !drop.over_desktop || drop.to_recycle_bin {
             return false;
         }
         let Some(t) = self.drop_target_index(drop) else { return false };
@@ -142,7 +169,7 @@ impl App {
     /// 平台层据此缩短落位等待：自家的排序动画要尽快接上，不能停在 Explorer 把图标
     /// 压在目标格上的过渡画面里反复闪。
     pub fn is_internal_reorder(&self, drop: &IconDrop) -> bool {
-        if drop.names.is_empty() {
+        if drop.names.is_empty() || drop.to_recycle_bin {
             return false;
         }
         let Some(t) = self.drop_target_index(drop) else {
@@ -157,7 +184,7 @@ impl App {
     /// 返回配置是否变化。跨围栏 / 拖出围栏的归属由 `apply_drop_ownership` 处理，
     /// 这里只对已经归属目标围栏的图标排序；松手点在自己原来的格子上时顺序不变。
     pub(super) fn apply_internal_reorder(&mut self, drop: &IconDrop) -> bool {
-        if drop.names.is_empty() {
+        if drop.names.is_empty() || drop.to_recycle_bin {
             return false;
         }
         let Some(t) = self.drop_target_index(drop) else {
@@ -309,14 +336,19 @@ impl App {
         let ch = self.cell_h.max(1);
         let mut free: Vec<(i32, String, i32, i32)> = actual
             .iter()
-            .filter(|(_, n, _, _)| !owned_expected.contains_key(n.as_str()))
+            .filter(|(_, n, _, _)| !owned_expected.contains_key(n.as_str()) && !self.recycling.contains_key(n.as_str()))
             .cloned()
             .collect();
         if free.is_empty() {
             return;
         }
         free.sort_by(|a, b| free_icon_cmp(&a.1, &b.1));
-        let Some(anchor) = self.grid_anchor(actual, |n| owned_expected.contains_key(n), cw, ch) else {
+        let Some(anchor) = self.grid_anchor(
+            actual,
+            |n| owned_expected.contains_key(n) || self.recycling.contains_key(n),
+            cw,
+            ch,
+        ) else {
             return;
         };
         self.free_anchor = Some(anchor);
@@ -388,6 +420,9 @@ impl App {
         moves: &mut Vec<(i32, i32, i32)>,
         overrides: &mut HashMap<String, (i32, i32)>,
     ) {
+        if drop.to_recycle_bin {
+            return;
+        }
         let cw = self.cell_w.max(1);
         let ch = self.cell_h.max(1);
         let is_owned = |name: &str| {
@@ -412,6 +447,10 @@ impl App {
         for name in &drop.names {
             // 落进围栏的图标归围栏格子管，不需要桌面网格
             if is_owned(name) {
+                continue;
+            }
+            // 正等待删除的回收站图标（例如取消删除前）不参与吸附
+            if self.recycling.contains_key(name) {
                 continue;
             }
             let Some(&(idx, _, sx, sy)) = actual.iter().find(|(_, n, _, _)| n == name) else {
@@ -463,6 +502,7 @@ mod tests {
             names: names.iter().map(|s| s.to_string()).collect(),
             point,
             over_desktop,
+            to_recycle_bin: false,
             target: DropTarget::Live,
         }
     }
@@ -826,6 +866,53 @@ mod tests {
     }
 
     #[test]
+    fn recycle_bin_drop_skips_ownership_snap_and_reorder() {
+        let mut a = app_with(vec![fence(1, 100, 100, 300, 300, &["a.txt", "b.txt"])]);
+        let f = a.fence(1).unwrap().clone();
+        let cells = a.icon_cell_positions(&f);
+        let cw = a.fence_cell_w;
+        let ch = a.fence_cell_h;
+        let mut d = drop_of(&["a.txt"], (cells[1].0 + cw / 2, cells[1].1 + ch / 2), true);
+        d.to_recycle_bin = true;
+        let actual = vec![(0, "a.txt".to_string(), 160, 150), (1, "b.txt".to_string(), 220, 150)];
+        assert!(!a.apply_drop_ownership(&d, &actual), "拖入回收站不改归属（删除后由缺失清理收走）");
+        assert_eq!(a.cfg.fences[0].icons, vec!["a.txt".to_string(), "b.txt".to_string()]);
+        assert!(!a.preclaim_drop(&d));
+        assert!(!a.is_internal_reorder(&d));
+        assert!(!a.apply_internal_reorder(&d));
+        // 自由图标拖到回收站也不吸附回桌面网格
+        let actual2 = vec![(0, "x".to_string(), 14, 110)];
+        let mut d2 = drop_of(&["x"], (30, 140), true);
+        d2.to_recycle_bin = true;
+        let mut moves = Vec::new();
+        let mut ov = HashMap::new();
+        a.snap_dropped_free_icons(&d2, &actual2, &mut moves, &mut ov);
+        assert!(moves.is_empty());
+        assert!(ov.is_empty());
+    }
+
+    #[test]
+    fn reflow_free_icons_excludes_icons_pending_recycle() {
+        let mut a = app_with(vec![]);
+        a.cell_w = 76;
+        a.cell_h = 100;
+        a.screen = (228, 300);
+        a.work_area = (0, 0, 228, 300);
+        a.recycling.insert("b".to_string(), Instant::now() + std::time::Duration::from_secs(4));
+        let actual = vec![
+            (0, "a".to_string(), 14, 0),
+            (1, "b".to_string(), 14, 100),
+            (2, "c".to_string(), 14, 200),
+        ];
+        let mut moves = Vec::new();
+        let mut ov = HashMap::new();
+        a.reflow_free_icons(&actual, &HashMap::new(), &mut moves, &mut ov);
+        assert_eq!(ov.get("a"), Some(&(14, 0)));
+        assert_eq!(ov.get("c"), Some(&(14, 100)), "等待删除的图标不占槽位，后面的照常顺次补位");
+        assert!(!ov.contains_key("b"), "等待删除的图标不参与补位");
+    }
+
+    #[test]
     fn snapshot_target_is_ignored_when_released_off_desktop_context() {
         // 松手在别的程序窗口上（over_desktop=false）：即使快照有目标也不能改归属
         let mut a = app_with(vec![fence(1, 100, 100, 300, 300, &["a.txt"])]);
@@ -834,5 +921,31 @@ mod tests {
         let actual = vec![(0, "a.txt".to_string(), 160, 120)];
         assert!(!a.apply_drop_ownership(&d, &actual));
         assert_eq!(a.cfg.fences[0].icons, vec!["a.txt".to_string()]);
+    }
+
+    #[test]
+    fn recycle_bin_drop_detection_requires_visible_recycle_target() {
+        let mut a = app_with(vec![fence(1, 900, 900, 300, 300, &[])]);
+        a.cell_w = 76;
+        a.cell_h = 100;
+        a.icon_screen = vec![
+            ("回收站".to_string(), 14, 102),
+            ("a.txt".to_string(), 14, 2),
+        ];
+        a.rebuild_icon_screen_index();
+        // 桌面自由区域的回收站：命中
+        assert!(a.drop_on_recycle_bin((24, 132), Some("a.txt")));
+        // 拖的是回收站自己：不算删除
+        assert!(!a.drop_on_recycle_bin((24, 132), Some("回收站")));
+        // 普通空白处：不命中
+        assert!(!a.drop_on_recycle_bin((500, 500), Some("a.txt")));
+
+        // 围栏面板盖住回收站位置但没拥有它：掉进围栏不算回收站
+        a.cfg.fences[0].x = 0;
+        a.cfg.fences[0].y = 100;
+        assert!(!a.drop_on_recycle_bin((24, 132), Some("a.txt")));
+        // 回收站被该围栏收编：同一点才是拖入回收站
+        a.cfg.fences[0].icons.push("回收站".to_string());
+        assert!(a.drop_on_recycle_bin((24, 132), Some("a.txt")));
     }
 }

@@ -99,6 +99,8 @@ pub(crate) const WM_APP_SELECTION_PREVIEW: u32 = WM_APP + 22;
 pub(crate) const WM_APP_DESK_IO: u32 = WM_APP + 23;
 /// 落点高亮贴图（钩子只入队，主线程收到本消息才渲染 / UpdateLayeredWindow）
 pub(crate) const WM_APP_DROP_HL: u32 = WM_APP + 24;
+/// 展示面板：桌面空白双击等入口只恢复显示（速隐中则退出速隐），绝不触发隐藏
+pub(crate) const WM_APP_SHOW_PANELS: u32 = WM_APP + 25;
 
 // ---- 定时器 id（线程级 / 托盘窗口级） ----
 pub(crate) const TIMER_SYNC: usize = 1;
@@ -196,6 +198,8 @@ pub(crate) struct DropInfo {
     pub(crate) tick: u64,
     /// 松手时光标是否仍在桌面上下文（false = 丢给别的程序窗口，不能按坐标改归属）
     pub(crate) over_desktop: bool,
+    /// 松手点是否压在回收站图标上（拖入回收站，图标马上被删除，不参与落位 / 归属改判）
+    pub(crate) recycle: bool,
     /// 松手瞬间按当时显示几何解析出的目标围栏 id（`None` = 未落在任何围栏上）。
     /// 之后围栏卷起/移开不影响本次归属判定。
     pub(crate) target: Option<u32>,

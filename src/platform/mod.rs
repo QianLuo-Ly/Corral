@@ -53,8 +53,8 @@ pub(crate) use overlay::rename::{rename_host_class, rename_host_proc, show_renam
 pub(crate) use render::{
     apply_fence_scroll, apply_quick_hide_display, bump_wall_epoch, clear_icon_clipping,
     create_fence_window, ensure_mounted_zorder, forget_fence, finish_fence_drag, refresh_by_id,
-    republish_panels, reset_caches as reset_render_caches, sync_and_redraw, take_pending_refreshes,
-    toggle_icons, update_icon_clipping,
+    republish_panels, reset_caches as reset_render_caches, show_panels, sync_and_redraw,
+    take_pending_refreshes, toggle_icons, update_icon_clipping,
 };
 pub(crate) use rollup::{
     apply_rollup_hover, set_edge_cursor, set_move_cursor, tick_rollup_anims, update_rollup, ROLLUP_PIN,
@@ -299,9 +299,16 @@ pub(crate) fn settle_sort_watch() {
 /// 桌面图标增删后的短高频同步窗口：覆盖「删除/新建后两拍确认 + 重排」，
 /// 过期自动回落 1500ms 低频，不增加常驻 CPU 开销。
 const DESK_CHANGE_WATCH_MS: u64 = 900;
+/// 图标拖放松手后的快速观察窗（毫秒）：拖入回收站的删除由 Explorer 异步完成（可能 1s 以上），
+/// 松手即切到 60ms 预检节拍并持续数秒，即使 DLL 的桌面增删通知漏发 / 被落位复核窗口挡住，
+/// 定时预检也能按图标数变化立刻触发同步重排，不必掉回 1500ms 兜底轮询。
+/// 必须比 `app::sync` 的 `RECYCLE_HOLD_MS`（4000ms）长：删除被取消 / 失败时，等待名单到期
+/// 要在观察窗内被预检发现并完成收尾，否则会掉回 1500ms 节拍白等一两秒才归位。
+const DROP_WATCH_MS: u64 = 4500;
 /// 增删事件窗口内的同步节拍：两拍确认 + 补位起身要快，过期回落 120ms
 const DESK_CHANGE_FAST_INTERVAL_MS: u32 = 60;
 static DESK_CHANGE_WATCH_AT: AtomicU64 = AtomicU64::new(0);
+static DROP_WATCH_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// 下一次轻量预检无条件升级为全量读取：桌面事件不改变图标数量时（如重命名结束）用，
 /// 数量没变但名字变了，只有读回图标列表才能按新名字重排
 static DESK_FULL_ONCE: AtomicBool = AtomicBool::new(false);
@@ -346,7 +353,7 @@ pub(crate) fn on_desk_changed() {
                 let need = force || a.poll_sync_needed();
                 if need {
                     a.detect_external_sort = true;
-                    a.animate_rearrange = desk_change_watch_active();
+                    a.animate_rearrange = any_desk_watch_active();
                 }
                 need
             }
@@ -377,9 +384,38 @@ pub(crate) fn hold_desk_change_watch() {
     unsafe { apply_sync_timer_interval() };
 }
 
+/// 桌面增删事件触发的快速窗口（不含回收站拖放的观察窗）
 pub(crate) fn desk_change_watch_active() -> bool {
+    let now = unsafe { GetTickCount64() };
     let at = DESK_CHANGE_WATCH_AT.load(Ordering::Relaxed);
-    at != 0 && unsafe { GetTickCount64() }.saturating_sub(at) < DESK_CHANGE_WATCH_MS
+    at != 0 && now.saturating_sub(at) < DESK_CHANGE_WATCH_MS
+}
+
+/// 回收站拖放的快速观察窗是否仍有效（与桌面增删窗口分开：拖放后不应让其他
+/// 排序 / 同步逻辑误以为自己处在「桌面增删事件」窗口里）
+pub(crate) fn drop_watch_active() -> bool {
+    let now = unsafe { GetTickCount64() };
+    now < DROP_WATCH_UNTIL.load(Ordering::Relaxed)
+}
+
+/// 任意桌面变化快速观察窗（增删事件 / 回收站拖放）：决定快速预检节拍与补位动画
+pub(crate) fn any_desk_watch_active() -> bool {
+    desk_change_watch_active() || drop_watch_active()
+}
+
+/// 图标拖放松手后开启快速观察窗：短时维持 60ms 预检节拍，覆盖 Explorer 异步删除 / 移动收尾。
+pub(crate) fn begin_drop_watch() {
+    let until = unsafe { GetTickCount64() } + DROP_WATCH_MS;
+    DROP_WATCH_UNTIL.fetch_max(until, Ordering::Relaxed);
+    unsafe { apply_sync_timer_interval() };
+}
+
+/// 回收站图标已从桌面消失（或等待期结束被放回普通流程）：立刻结束拖放快速观察窗，
+/// 不让剩余时间继续以 60ms 节拍空转预检。返回是否真的结束了观察窗。
+pub(crate) fn clear_drop_watch() {
+    if DROP_WATCH_UNTIL.swap(0, Ordering::Relaxed) != 0 {
+        unsafe { apply_sync_timer_interval() };
+    }
 }
 
 pub(crate) fn sort_watch_active() -> bool {
@@ -401,7 +437,7 @@ pub(crate) unsafe fn apply_sync_timer_interval() {
     unsafe {
         // 增删事件后需要两拍确认缺失图标（防止残缺读清归属），60ms 让确认 + 补位补间
         // 在约 0.3s 内一气呵成；窗口过期自动回落 120ms / 1500ms，不增加常驻开销。
-        let ms = if desk_change_watch_active() {
+        let ms = if any_desk_watch_active() {
             DESK_CHANGE_FAST_INTERVAL_MS
         } else if sort_watch_active() {
             SORT_FAST_INTERVAL_MS
@@ -500,6 +536,7 @@ pub(crate) unsafe fn uninstall_desk_runtime() {
         if kb != 0 {
             let _ = UnhookWindowsHookEx(HHOOK(kb as *mut c_void));
         }
+        DROP_WATCH_UNTIL.store(0, Ordering::Relaxed);
     }
 }
 

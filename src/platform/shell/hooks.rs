@@ -244,7 +244,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
             }
             // 这里绝不投递跨进程快照：普通单击 / 双击打开快捷方式完全不走本程序的跨进程查询，
             // 权威快照等鼠标真的拖过阈值后（WM_MOUSEMOVE 的 drag_icon 分支）再抓一次。
-            // 桌面空白双击：进入/退出「快速隐藏（速隐）」，设置里可关闭
+            // 桌面空白双击：只「展示面板」（速隐中则恢复显示），不再触发隐藏；设置里可关闭
             let dbl_ok = app::app()
                 .try_borrow()
                 .map(|a| a.cfg.settings.dblclick_hide_icons)
@@ -263,7 +263,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                     }
                 }
                 if is_dbl {
-                    post_any(WM_APP_TOGGLE_ICONS);
+                    post_any(WM_APP_SHOW_PANELS);
                     return true;
                 }
             }
@@ -515,9 +515,18 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                         let over_desktop = unsafe { over_desktop_context(pt) };
                         // 松手瞬间按当前显示几何锁定目标围栏：松手后指针移开、贴顶围栏卷起
                         // 会立刻改变实时可见高度，等到 130ms 后的落位判定再解析会漏判下方格子。
-                        let target_id = app::try_app()
+                        // 同时记下是否压在回收站图标上：拖入回收站马上要删除，不做落位 / 归属改判。
+                        let (target_id, recycle) = app::try_app()
                             .and_then(|c| c.try_borrow().ok())
-                            .and_then(|a| a.drop_target_at(pt.0, pt.1).map(|i| a.cfg.fences[i].id));
+                            .map(|a| {
+                                (
+                                    a.drop_target_at(pt.0, pt.1).map(|i| a.cfg.fences[i].id),
+                                    // 压在被围栏面板盖住（未收编）的回收站上不算删：用户看到的是围栏
+                                    over_desktop
+                                        && a.drop_on_recycle_bin(pt, p.name.as_deref()),
+                                )
+                            })
+                            .unwrap_or((None, false));
                         if let Ok(mut g) = PENDING_DESKTOP_DROP.lock() {
                             *g = Some(DropInfo {
                                 press: (p.x, p.y),
@@ -525,6 +534,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                                 hint: p.name,
                                 tick: p.tick,
                                 over_desktop,
+                                recycle,
                                 target: target_id,
                             });
                         }

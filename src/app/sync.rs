@@ -16,10 +16,20 @@ const FULL_POLL_INTERVAL_MS: u64 = 6000;
 const FREE_WATCH_INTERVAL_MS: u64 = 300;
 /// 新自由图标出现后最多再做几次全量复核（捕捉改名 / 再次变化）
 const FREE_WATCH_TICKS: u8 = 2;
+/// 新自由图标插入后的观察窗口（毫秒）：桌面「新建文件夹」插入项后会紧接着进入内联重命名，
+/// 命名框按 Explorer 里的原始位置放置——这一小段时间内先不归位，确认不在编辑（或超时）再排
+const FREE_NEW_SETTLE_MS: u64 = 200;
+/// 拖到回收站后等待 Explorer 完成删除的最长时间（毫秒）：期间该图标不吸附、不被拉回围栏、
+/// 不参与补位；删除完成后随缺失清理消失，超时仍存在则视为删除被取消，恢复成普通图标处理
+const RECYCLE_HOLD_MS: u64 = 4000;
 
 /// 把一次拖放要提交的图标移动拆成两组：
-/// - `slides`：需要 180ms 滑行补间的（从桌面当前位置滑到目标格）；
+/// - `slides`：需要滑行补间的（从桌面当前位置滑到目标格）；
 /// - `direct`：直接落位提交的（溢出隐藏行的停放点不做滑行，以及实际位置缺失/已到位的保守项）。
+///
+/// `stagger=true` 用于桌面增删事件引起的围栏内压缩（无拖放）：按目标行从上到下错峰起步、
+/// 用 ease-in-out-cubic 并按位移微调时长，和自由图标的自动补位波浪保持同一套观感；
+/// 拖放落位仍用 180ms ease-out-cubic 即时起步，保持原有跟手节奏。
 ///
 /// 关键：即使有图标在滑行，直接落位的那部分也必须立刻提交，不能跟着补间一起丢到下一拍轮询。
 fn split_slide_moves(
@@ -27,6 +37,7 @@ fn split_slide_moves(
     actual: &[(i32, String, i32, i32)],
     is_park: impl Fn(i32, i32) -> bool,
     now: Instant,
+    stagger: bool,
 ) -> (Vec<SlideItem>, Vec<(i32, i32, i32)>) {
     let mut slides: Vec<SlideItem> = Vec::new();
     let mut direct: Vec<(i32, i32, i32)> = Vec::new();
@@ -38,9 +49,27 @@ fn split_slide_moves(
         }
         match actual.iter().find(|(i, _, _, _)| *i == idx) {
             Some(&(_, _, ax, ay)) if (ax - hx).abs() > 2 || (ay - hy).abs() > 2 => {
-                slides.push(SlideItem { idx, from: (ax, ay), to: (hx, hy), start: now });
+                slides.push(SlideItem {
+                    idx,
+                    from: (ax, ay),
+                    to: (hx, hy),
+                    start: now,
+                    ms: SLIDE_MS,
+                    ease: Ease::Cubic,
+                });
             }
             _ => direct.push((idx, hx, hy)),
+        }
+    }
+    if stagger && !slides.is_empty() {
+        // 目标行越靠上越先动，形成自上而下依次滑动的波浪；跨格大跳只错峰两步并略加时长
+        slides.sort_by_key(|s| (s.to.1, s.to.0));
+        for (k, s) in slides.iter_mut().enumerate() {
+            let dist = (((s.to.0 - s.from.0) as f64).powi(2) + ((s.to.1 - s.from.1) as f64).powi(2)).sqrt();
+            let steps = auto_sort_steps(k, dist, 240.0);
+            s.start = now + std::time::Duration::from_millis(steps as u64 * AUTO_SORT_STAGGER_MS);
+            s.ms = auto_sort_ms(dist);
+            s.ease = Ease::InOutCubic;
         }
     }
     (slides, direct)
@@ -81,6 +110,38 @@ fn prune_missing_icons(
     }
     *pending = still_pending;
     changed
+}
+
+/// 按最新桌面快照更新「拖向回收站等待删除」名单。返回是否应当触发自由图标补位
+/// （等待超时但图标仍在桌面 = 删除被取消 / 失败，需要把它放回普通流程重排）。
+/// - 名字已不在桌面：删除完成（或已改名），直接移除；
+/// - 超时仍在桌面：移除并返回 true；
+/// - `actual` 为空快照（Explorer 刷新 / 重建视图瞬间偶发读到 0 项）：不能据此认定删除完成或取消，
+///   但已到期的等待项必须清掉，否则 `recycling_due` 永远为真、预检会每拍强制全量同步。
+fn update_recycling(
+    recycling: &mut HashMap<String, Instant>,
+    actual: &[(i32, String, i32, i32)],
+    now: Instant,
+) -> bool {
+    if recycling.is_empty() {
+        return false;
+    }
+    if actual.is_empty() {
+        recycling.retain(|_, until| now < *until);
+        return false;
+    }
+    let mut cancelled = false;
+    recycling.retain(|name, until| {
+        if !actual.iter().any(|(_, n, _, _)| n == name) {
+            return false;
+        }
+        if now >= *until {
+            cancelled = true;
+            return false;
+        }
+        true
+    });
+    cancelled
 }
 
 /// 识别「围栏内图标被 Explorer 原地改名」：某个归属图标名从桌面消失，同时出现一个
@@ -204,6 +265,7 @@ impl App {
         icons: Option<Vec<crate::desktop::IconInfo>>,
         flags: Option<(u32, bool)>,
     ) -> (Vec<u32>, bool) {
+        self.drop_watch_settled = false;
         let mut changed = initial;
         // 松手瞬间乐观预认领的图标（见 preclaim_drop）：归属已经在内存里，本次同步视为已改变并保存
         let preclaimed = std::mem::take(&mut self.preclaimed);
@@ -213,6 +275,25 @@ impl App {
         // 消费「桌面增删事件触发的补位动画」标记：只作用于这一次同步，不污染后续轮询
         let animate = self.animate_rearrange;
         self.animate_rearrange = false;
+        // 回收站等待：在读取桌面结果之前就登记等待名单并置位收尾标记——即使这一拍读回失败 /
+        // 桌面暂时断开，也不能把「拖入回收站」这件事丢掉，下一次成功同步再按真实名单清理。
+        // 观察窗只能由成功应用的同步收尾；围栏内被删图标第一拍缺失只是登记 pending，
+        // 要等第二拍移除归属后才算收尾（见 settle_recycle_watch）
+        let recycle_relevant = drop.as_ref().is_some_and(|d| d.to_recycle_bin)
+            || !self.recycling.is_empty()
+            || self.recycle_watch_pending;
+        if let Some(d) = drop.as_ref()
+            && d.to_recycle_bin
+        {
+            let until = Instant::now() + std::time::Duration::from_millis(RECYCLE_HOLD_MS);
+            for n in &d.names {
+                // 重复投递同一次拖放不延长等待期限
+                self.recycling.entry(n.clone()).or_insert(until);
+            }
+        }
+        if recycle_relevant {
+            self.recycle_watch_pending = true;
+        }
         // 留一份上一拍的图标位置：归属状态变化时旧格也要一起标脏，避免残影
         self.last_icon_screen = self.icon_screen.clone();
         // 拖放后的图标滑动补间还在跑（极快的连续拖放 / 其他同步触发）：先落定上一段动画，
@@ -265,6 +346,11 @@ impl App {
             .into_iter()
             .map(|i| (i.index, i.name, i.x + lv_o.0, i.y + lv_o.1))
             .collect();
+        // 拖向回收站等待删除的名单：删除完成（名字已不在桌面）即移除；超时仍在桌面视为删除被取消 /
+        // 失败，放回普通图标流程并触发自由图标补位；空快照不误判取消但会清掉已到期的项
+        if update_recycling(&mut self.recycling, &actual, Instant::now()) {
+            self.reflow_free_on_sync = true;
+        }
         let external_sort = self.external_sort_detected(&actual);
         self.external_sort_handled = external_sort;
         // 归属是否与上一拍不同（图标消失 / 拖放改归属 / 围栏内调整顺序 / 围栏内图标改名）：
@@ -312,6 +398,11 @@ impl App {
         if prune_missing_icons(&mut self.cfg.fences, &actual, &mut self.ownership_missing) {
             changed = true;
             ownership_changed = true;
+            // 归属图标确认被删除（含拖入回收站 / 资源管理器删除）：和拖出围栏改归属一样，
+            // 剩下的自由图标自动补位填回空出来的格子，不能只压缩围栏内部
+            if !initial {
+                self.reflow_free_on_sync = true;
+            }
         }
 
         // 2. 首次接管：备份原始布局
@@ -332,6 +423,13 @@ impl App {
             // 一次拖放可能带着整组选中图标（多选拖动），逐个按同一个松手点判定归属。
             // 松手后连续几拍复核都会走到这里，逻辑必须幂等（已转移的图标重复判定不会再动）。
             if let Some(drop) = drop.as_ref() {
+                // 回收站等待期内的图标又被拖走（删除被取消 / 失败，或用户中途把它拖进围栏）：
+                // 新的拖放立即接管，不能再按等待名单跳过它的落位与补位
+                if !drop.to_recycle_bin {
+                    for name in &drop.names {
+                        self.recycling.remove(name);
+                    }
+                }
                 // 落在同一围栏内的拖动 = 调整图标排列顺序（拖到第几格就插到第几格）；
                 // 必须先在原归属上判断，外部图标拖进来仍然按原逻辑收编到末尾
                 // 预认领已经把它们写进目标围栏，这时再当「围栏内排序」会把外部图标插到落点格，
@@ -426,9 +524,20 @@ impl App {
             // 可见行映射到滚动后的行、滚出可见区的行停在围栏左上角停放点），滚动/拖动时随之更新。
             let cells = self.icon_cell_positions(&f);
             for (name, (hx, hy)) in f.icons.iter().zip(cells) {
-                new_expected.insert(name.clone(), (hx, hy));
                 // 真实图标落位后，换行补间的绘制锚点也回到格子本身
                 self.drawn_local.insert(name.clone(), (hx - f.x, hy - f.y));
+                if self.recycling.contains_key(name.as_str()) {
+                    // 正被拖向回收站、等待 Explorer 删除：不把真实图标拉回围栏格；
+                    // 期望位置也不能写成格子——否则这 4 秒内 expected / icon_screen 缓存
+                    // 仍指向围栏格（与真实位置不符），拖放命中回收站 / 右键图标会判到错的图标上
+                    let real = pos_by_name
+                        .get(name.as_str())
+                        .map(|&(_, ax, ay)| (ax, ay))
+                        .unwrap_or((hx, hy));
+                    new_expected.insert(name.clone(), real);
+                    continue;
+                }
+                new_expected.insert(name.clone(), (hx, hy));
                 if let Some(&(idx, ax, ay)) = pos_by_name.get(name.as_str()) {
                     // 已经对齐就别再写：1500ms 轮询反复 SelectAndPositionItems 会触发
                     // Explorer 的图标移动补间，也会抹掉用户在围栏里的手动微调。
@@ -466,7 +575,7 @@ impl App {
         // 注意 grid_anchor 的谓词是「是否归属围栏」：此刻 new_expected 里只有归属图标
         self.free_anchor = self.grid_anchor(
             &actual,
-            |n| new_expected.contains_key(n),
+            |n| new_expected.contains_key(n) || self.recycling.contains_key(n),
             self.cell_w.max(1),
             self.cell_h.max(1),
         );
@@ -483,19 +592,40 @@ impl App {
         let free_added = drop.is_none()
             && free_changed
             && free_names.iter().any(|n| !self.free_seen.contains(n));
+        // 自由图标名单变大（桌面新建 / 粘贴 / 拖入新图标）：这一拍先不归位。
+        // Explorer 的「新建文件夹」插入项后紧接着进入内联重命名，命名框按图标在 ListView
+        // 里的原始位置放置；若同拍就把新图标 pins / 搬进自由队列，图标会跑掉、命名框留在原地。
+        // 先观察一小段（FREE_NEW_SETTLE_MS）：进了编辑就一直等到编辑结束再排；
+        // 普通粘贴到期后照常归位（只晚一两拍）。
+        let pending_before = self.free_sort_pending;
+        let free_grew =
+            drop.is_none() && free_changed && free_names.len() > self.free_seen.len();
+        let skip_settle = std::mem::take(&mut self.free_settle_skip_once);
+        let defer_new_free =
+            free_grew && pending_before.is_none() && !self.desk_editing && !skip_settle;
+        if defer_new_free {
+            self.free_sort_pending =
+                Some(Instant::now() + std::time::Duration::from_millis(FREE_NEW_SETTLE_MS));
+        }
         self.free_seen = free_names;
         if free_added {
             // 新建 / 拖入的图标往往还要改名（如「新建文件夹」）：短时内继续做全量复核，
             // 改名后能按新名字把它排到正确的位置（次数有限且按时间节流，避免连续全量读）
             self.free_watch_ticks = self.free_watch_ticks.max(FREE_WATCH_TICKS);
         }
+        let pending_ready = !self.desk_editing
+            && self.free_sort_pending.is_some_and(|at| Instant::now() >= at);
         // 接管 / 拖放改归属 / 拖动围栏松手 / 桌面自由图标增删改名后，剩下的快捷方式自动纵向排好；
         // 纯桌面内拖动自由图标（名单未变）仍走最近空格吸附，不强制重排全桌面
         let auto_sort = initial
             || (ownership_changed && drop.is_some())
             || self.reflow_free_on_sync
-            || free_changed;
+            || (free_changed && !defer_new_free && !self.desk_editing)
+            || pending_ready;
         self.reflow_free_on_sync = false;
+        if auto_sort && !self.desk_editing {
+            self.free_sort_pending = None;
+        }
         // 非首次接管且绘制钩子可用：自由图标的重排走避让补间平滑滑过去，不在这里直接瞬移提交
         let can_avoid = !initial
             && !external_sort
@@ -505,7 +635,9 @@ impl App {
         let avoid_mode = auto_sort && can_avoid;
         if !initial && !auto_sort
             && let Some(drop) = drop.as_ref()
-                && drop.over_desktop {
+                && drop.over_desktop
+                && !drop.to_recycle_bin
+                {
                     self.snap_dropped_free_icons(drop, &actual, &mut moves, &mut snap_override);
                 }
         if external_sort || (auto_sort && !avoid_mode) {
@@ -537,7 +669,7 @@ impl App {
                 let now = Instant::now();
                 let (slides, direct) = split_slide_moves(&moves, &actual, |x, y| {
                     self.cfg.fences.iter().any(|ff| (x, y) == icon_park_pos(ff))
-                }, now);
+                }, now, animate);
                 if !slides.is_empty() {
                     self.slides = slides;
                     self.slides_hold = None;
@@ -589,10 +721,31 @@ impl App {
                 self.cancel_free_avoidance();
             }
         }
+        // 回收站等待已全部收尾（等待项清空且缺失归属的两拍确认也完成）：允许平台提前结束拖放观察窗。
+        // 只等 recycling 清空还不够——围栏内被删图标的第一拍缺失只是登记 pending，
+        // 第二拍才会真正移除归属，期间必须保持快速预检节拍，否则会掉回 1.5s 兜底轮询
+        self.settle_recycle_watch();
         if changed {
             self.save();
         }
         (dirty, changed)
+    }
+
+    /// 回收站等待收尾判定：等待名单清空且缺失归属的两拍确认完成 → 置位 `drop_watch_settled`
+    fn settle_recycle_watch(&mut self) {
+        if self.recycle_watch_pending
+            && self.recycling.is_empty()
+            && self.ownership_missing.is_empty()
+        {
+            self.recycle_watch_pending = false;
+            self.drop_watch_settled = true;
+        }
+    }
+
+    /// 消费「回收站等待已全部收尾」标记（见 `drop_watch_settled`）。每拍同步开头清零，
+    /// 平台层在应用完同步后调用；返回 true 时结束拖放快速观察窗
+    pub fn take_drop_watch_settled(&mut self) -> bool {
+        std::mem::take(&mut self.drop_watch_settled)
     }
 
     /// 轻量落位复核：只看归属图标的实时位置是否偏离期望（且不在 Explorer 补间宽限期内），
@@ -605,6 +758,10 @@ impl App {
         let now = Instant::now();
         for f in &self.cfg.fences {
             for name in &f.icons {
+                // 拖向回收站等待删除中的图标：位置本来就不在格子上，不算异常
+                if self.recycling.contains_key(name) {
+                    continue;
+                }
                 let Some(&idx) = self.icon_indices.get(name) else { return true };
                 let Some(&(ex, ey)) = self.expected.get(name) else { continue };
                 let Some((px, py)) = d.icon_position(idx) else { return true };
@@ -626,6 +783,12 @@ impl App {
         false
     }
 
+    /// 拖到回收站等待删除的图标是否已超过等待期限（删除被取消 / 失败）：
+    /// 预检要立刻触发一次全量同步把它放回普通流程重排，不能干等 6s 兜底轮询
+    fn recycling_due(&self, now: Instant) -> bool {
+        self.recycling.values().any(|&until| now >= until)
+    }
+
     /// 距上次成功应用全量同步过去了多少毫秒（从未同步过时视为很久以前）
     fn full_poll_age_ms(&self, now: Instant) -> u64 {
         match self.last_full_sync {
@@ -639,9 +802,11 @@ impl App {
     pub fn poll_sync_needed(&mut self) -> bool {
         let Some(d) = self.desk.as_ref() else { return false };
         let Some(count) = d.icon_count() else { return false };
+        let now = Instant::now();
         count != self.known.len()
-            || self.full_poll_age_ms(Instant::now()) >= FULL_POLL_INTERVAL_MS
+            || self.full_poll_age_ms(now) >= FULL_POLL_INTERVAL_MS
             || self.owned_sync_needed()
+            || self.recycling_due(now)
     }
 
     /// 异步轮询预检的输入收集（纯内存）：节拍计数 + 需要复核位置的归属图标清单。
@@ -677,7 +842,9 @@ impl App {
 
     /// 拖放收尾复核拍的轻量预检输入：只查归属图标是否偏离期望位置（不做每 4 拍全量复核）
     pub fn prepare_owned_probe(&self) -> Option<PollSpec> {
-        if self.desk.is_none() || self.sliding() {
+        // 滑动 / 自由图标补位动画进行中不做落位复核：与定时轮询的 busy 判定一致，
+        // 避免复核拍请求的同步把动画半途打断或重排
+        if self.desk.is_none() || self.sliding() || !self.avoid.is_empty() {
             return None;
         }
         let (immediate, owned) = self.owned_probe_inputs();
@@ -692,10 +859,14 @@ impl App {
 
     fn owned_probe_inputs(&self) -> (bool, Vec<(i32, i32, i32)>) {
         let now = Instant::now();
-        let mut immediate = false;
+        // 回收站等待到期（删除被取消 / 失败）：立即全量同步一次放回归位流程
+        let mut immediate = self.recycling_due(now);
         let mut owned: Vec<(i32, i32, i32)> = Vec::new();
         for f in &self.cfg.fences {
             for name in &f.icons {
+                if self.recycling.contains_key(name) {
+                    continue;
+                }
                 let Some(&idx) = self.icon_indices.get(name) else {
                     immediate = true;
                     continue;
@@ -1023,19 +1194,47 @@ mod tests {
         ];
         // a 滑到格子里；b 是溢出隐藏行 → 应直接提交到停放点 (fx+2, fy+2)
         let moves = vec![(0, 140, 120), (1, 502, 302)];
-        let (slides, direct) = split_slide_moves(&moves, &actual, |x, y| (x, y) == (502, 302), Instant::now());
+        let (slides, direct) =
+            split_slide_moves(&moves, &actual, |x, y| (x, y) == (502, 302), Instant::now(), false);
         assert_eq!(slides.len(), 1);
         assert_eq!((slides[0].idx, slides[0].to), (0, (140, 120)));
+        assert_eq!(slides[0].ms, SLIDE_MS, "拖放落位仍是 180ms 即时起步");
+        assert_eq!(slides[0].ease, Ease::Cubic);
         assert_eq!(direct, vec![(1, 502, 302)]);
         // 没有可滑行的项（只有停放点）→ 全部直接提交
         let (slides, direct) =
-            split_slide_moves(&[(1, 502, 302)], &actual, |x, y| (x, y) == (502, 302), Instant::now());
+            split_slide_moves(&[(1, 502, 302)], &actual, |x, y| (x, y) == (502, 302), Instant::now(), false);
         assert!(slides.is_empty());
         assert_eq!(direct, vec![(1, 502, 302)]);
         // 已到位的项（delta <= 2）不启动滑行，直接提交
-        let (slides, direct) = split_slide_moves(&[(0, 101, 101)], &actual, |_, _| false, Instant::now());
+        let (slides, direct) =
+            split_slide_moves(&[(0, 101, 101)], &actual, |_, _| false, Instant::now(), false);
         assert!(slides.is_empty());
         assert_eq!(direct, vec![(0, 101, 101)]);
+    }
+
+    #[test]
+    fn desk_change_slides_stagger_top_to_bottom_with_ease_in_out() {
+        let actual = vec![
+            (0, "a".to_string(), 100, 300),
+            (1, "b".to_string(), 100, 400),
+            (2, "c".to_string(), 100, 500),
+        ];
+        // 同一列三颗各上移一格：目标 y 越靠上越先起步，形成自上而下的波浪
+        let moves = vec![(0, 100, 200), (1, 100, 300), (2, 100, 400)];
+        let t0 = Instant::now();
+        let (slides, direct) = split_slide_moves(&moves, &actual, |_, _| false, t0, true);
+        assert!(direct.is_empty());
+        assert_eq!(slides.len(), 3);
+        let by_to = |y: i32| slides.iter().find(|s| s.to.1 == y).unwrap();
+        assert_eq!(by_to(200).start, t0);
+        assert_eq!(by_to(300).start, t0 + std::time::Duration::from_millis(20));
+        assert_eq!(by_to(400).start, t0 + std::time::Duration::from_millis(40));
+        for s in &slides {
+            assert_eq!(s.ease, Ease::InOutCubic);
+            assert_eq!(s.ms, auto_sort_ms(100.0));
+            assert_eq!(s.current(t0), s.from, "错峰未起步时不应提前移动");
+        }
     }
 
     #[test]
@@ -1089,5 +1288,101 @@ mod tests {
         assert!(!prune_missing_icons(&mut fences, &actual(&["a", "b"]), &mut pending));
         assert_eq!(fences[0].icons, vec!["a", "b"]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn expired_recycle_wait_triggers_immediate_sync() {
+        let mut a = App::new(
+            Config::default(),
+            std::path::PathBuf::new(),
+            None,
+            None,
+            crate::app::test_util::test_env(),
+        );
+        let now = Instant::now();
+        a.recycling.insert("b".to_string(), now + std::time::Duration::from_secs(4));
+        assert!(!a.recycling_due(now), "等待期内不触发起始同步");
+        assert!(!a.owned_probe_inputs().0, "等待期内预检不应强制全量");
+        // 超时仍在：视为删除被取消，预检必须立即升级为全量同步把它放回归位
+        let later = now + std::time::Duration::from_secs(5);
+        assert!(a.recycling_due(later));
+        a.recycling.insert("b".to_string(), now); // 已到期
+        assert!(a.owned_probe_inputs().0, "等待到期后预检应带 immediate 强制全量");
+    }
+
+    #[test]
+    fn recycle_watch_waits_for_two_beat_missing_confirmation() {
+        let mut a = App::new(
+            Config::default(),
+            std::path::PathBuf::new(),
+            None,
+            None,
+            crate::app::test_util::test_env(),
+        );
+        // 模拟回收站等待收尾中：第一拍缺失只登记 pending（等待名单已先清空）
+        a.recycle_watch_pending = true;
+        a.ownership_missing.insert("b".to_string());
+        a.settle_recycle_watch();
+        assert!(!a.take_drop_watch_settled(), "归属还没确认移除时不能提前关观察窗");
+        // 第二拍确认移除归属后才算收尾
+        a.ownership_missing.clear();
+        a.settle_recycle_watch();
+        assert!(a.take_drop_watch_settled());
+        // 消费后不重复置位
+        a.settle_recycle_watch();
+        assert!(!a.take_drop_watch_settled());
+    }
+
+    #[test]
+    fn failed_or_early_sync_does_not_end_recycle_watch() {
+        let mut a = App::new(
+            Config::default(),
+            std::path::PathBuf::new(),
+            None,
+            None,
+            crate::app::test_util::test_env(),
+        );
+        a.recycle_watch_pending = true;
+        let drop = IconDrop {
+            names: vec!["x".to_string()],
+            point: (0, 0),
+            over_desktop: true,
+            to_recycle_bin: true,
+            target: DropTarget::Live,
+        };
+        // 没有桌面 / 读回失败（icons=None）的同步不能把观察窗当成已收尾
+        a.apply_sync_icons(false, Some(drop), None, None);
+        assert!(!a.take_drop_watch_settled());
+        assert!(a.recycle_watch_pending, "待收尾标记必须保留，后续成功同步才能收窗");
+    }
+
+    #[test]
+    fn update_recycling_handles_deleted_cancelled_and_empty_snapshots() {
+        let now = Instant::now();
+        let until = now + std::time::Duration::from_secs(4);
+        let actual = |names: &[&str]| -> Vec<(i32, String, i32, i32)> {
+            names.iter().enumerate().map(|(i, n)| (i as i32, n.to_string(), 0, 0)).collect()
+        };
+        // 仍在桌面上且未到期：保留等待
+        let mut r: HashMap<String, Instant> = [("x".to_string(), until)].into_iter().collect();
+        assert!(!update_recycling(&mut r, &actual(&["x", "y"]), now));
+        assert!(r.contains_key("x"));
+        // 删除完成（名字已不在桌面）：移除且不需要补位（由自由名单变化触发）
+        assert!(!update_recycling(&mut r, &actual(&["y"]), now));
+        assert!(r.is_empty());
+        // 超时仍在桌面：移除并要求触发补位
+        let mut r: HashMap<String, Instant> = [("x".to_string(), now)].into_iter().collect();
+        assert!(update_recycling(&mut r, &actual(&["x"]), now));
+        assert!(r.is_empty(), "取消失败的等待项不能残留，否则预检会永远强制全量");
+        // 空快照（刷新瞬间残缺读）：未到期的保留，已到期的清掉但不当作取消
+        let mut r: HashMap<String, Instant> = [
+            ("live".to_string(), until),
+            ("expired".to_string(), now),
+        ]
+        .into_iter()
+        .collect();
+        assert!(!update_recycling(&mut r, &[], now));
+        assert!(r.contains_key("live"));
+        assert!(!r.contains_key("expired"), "空快照下已到期项也要清掉，避免预检永久强制全量");
     }
 }

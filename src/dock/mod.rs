@@ -318,6 +318,10 @@ unsafe fn write_shared(d: &mut Dock) {
                 if !a.preclaimed.is_empty() && a.preclaimed.contains(n) {
                     continue;
                 }
+                // 正拖向回收站等待删除的图标：真实位置在回收站上，不能按围栏格判成错位隐藏
+                if !a.recycling.is_empty() && a.recycling.contains_key(n) {
+                    continue;
+                }
                 if let Some(&idx) = a.icon_indices.get(n) {
                     expect.insert(idx, [x - ox, y - oy]);
                 }

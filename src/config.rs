@@ -208,7 +208,7 @@ pub struct Settings {
     pub rollup_hover_pad: i32,
     /// 移动/缩放围栏时吸附到其他围栏与图标网格
     pub snap_enabled: bool,
-    /// 双击桌面空白处隐藏/显示桌面图标（Peek）
+    /// 双击桌面空白处展示面板（仅在速隐中恢复显示，不触发隐藏；字段名保留兼容旧配置）
     pub dblclick_hide_icons: bool,
     /// 新建围栏的默认背景色（PALETTE 下标）
     pub default_color: usize,

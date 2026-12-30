@@ -73,7 +73,7 @@ pub(super) fn draw_about(st: &mut SettingsState, hdc: HDC) {
     }
     text(
         hdc,
-        "桌面速隐（双击桌面空白）与 Peek 浮空预览可在「隐私」页配置，软件更新在「更新」页检查。",
+        "快速隐藏（托盘右键菜单）、双击恢复、Peek 浮空预览可在「隐私」页配置，软件更新在「更新」页检查。",
         st.srect(284, 448, 640, 20),
         st.s(11),
         false,

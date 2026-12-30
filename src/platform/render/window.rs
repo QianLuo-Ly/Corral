@@ -201,6 +201,25 @@ pub(crate) unsafe fn apply_quick_hide_display() {
     }
 }
 
+/// 只「展示面板」：托盘左键单击 / 双击与桌面空白双击统一走这里——处于快速隐藏（或 Peek 预览）
+/// 时恢复桌面图标层与全部围栏面板；正常态保持现状。绝不反向进入隐藏（进入隐藏只走托盘 / 围栏
+/// 右键菜单的「快速隐藏桌面」或设置页按钮），避免点一下就把桌面图标藏没了。
+pub(crate) unsafe fn show_panels() {
+    unsafe {
+        if !app::app().borrow().icons_hidden {
+            return;
+        }
+        close_quick_hide_hint();
+        {
+            let mut a = app::app().borrow_mut();
+            a.icons_hidden = false;
+            // 预览态一并归零：回到普通显示
+            a.peek_showing = false;
+        }
+        apply_quick_hide_display();
+    }
+}
+
 /// 快速隐藏 / 恢复：
 /// 进入时隐藏桌面图标层（DefView）+ 除排除项（`exclude_quick_hide`）外的全部围栏面板与窗口；
 /// 再次触发立即恢复原状（图标真实位置与归属完全不变）。处于 Peek 浮空预览时再次触发

@@ -261,39 +261,132 @@ pub(crate) unsafe extern "system" fn defview_subclass(
                 if let Ok(mut ft) = FRAME_TARGETS.lock() {
                     ft.clear();
                 }
-                // Explorer 默认绘制不走 ITEMPREPAINT：把被原生排序挪出围栏格的归属图标
-                // 从这一帧的 DC 裁剪里扣掉，避免全体图标在桌面网格上短暂暴露；
-                // POSTPAINT 开头按 CLIP_ACTIVE / SAVED_DC 恢复。
-                let displaced = (0..snap.keep_count).any(|ki| snap.keep_displaced[ki]);
-                if displaced {
-                    let sd = SaveDC(cd.nmcd.hdc);
+                let hdc = cd.nmcd.hdc;
+                // 先把面板像素画到这一帧的窗口 DC 上（POSTPAINT 还会按最终裁剪再盖一遍兜底）。
+                // 这一步必须在默认绘制之前：默认绘制会整屏重画背景与全部图标，若不先把面板画好
+                // 并把面板区域从 DC 裁剪里扣掉，面板像素会被擦成壁纸、等 POSTPAINT 才补回，
+                // 中间那一帧曝光出来就是「放进去/松手后围栏闪一下」。
+                draw_panels(lv, hdc, &snap);
+                // Explorer 默认绘制不走 ITEMPREPAINT，无法逐项裁剪，只能把「默认绘制不得触碰的
+                // 区域」整块从 DC 裁剪里排除（与 ITEMPREPAINT 的逐项规则一一对应）：
+                //   excl = cover                        面板可见区（连同它盖住的非归属桌面图标）
+                //   excl -= keep_holes                  可见归属图标整项保留为洞，由默认绘制画出
+                //   excl |= keep ∩ hidden               归属图标落进隐藏区/折叠区的部分照旧不画
+                //   excl |= blocked                     带隐藏标志 / 被原生排序挪位的归属项整项不画
+                // 洞里的长标签按所属格子裁剪（与 ITEMPREPAINT 的 cell_clip 同算法），
+                // 避免这一帧把 5 行以上的长标签铺到邻居格子上。
+                // POSTPAINT 开头按 CLIP_ACTIVE / SAVED_DC 恢复 DC 后再补画面板。
+                let covered = snap.panel_count > 0 && snap.cover_count > 0;
+                let has_keeps = snap.keep_count > 0;
+                if covered || has_keeps {
+                    let sd = SaveDC(hdc);
                     if sd != 0 {
                         let mut wo = POINT::default();
-                        let _ = windows::Win32::Graphics::Gdi::GetWindowOrgEx(cd.nmcd.hdc, &mut wo);
-                        let hide = CreateRectRgn(0, 0, 0, 0);
+                        let _ = windows::Win32::Graphics::Gdi::GetWindowOrgEx(hdc, &mut wo);
+                        let excl = if covered {
+                            cover_region(&snap, wo)
+                        } else {
+                            CreateRectRgn(0, 0, 0, 0)
+                        };
+                        let keep_rgn = CreateRectRgn(0, 0, 0, 0);
+                        let blocked = CreateRectRgn(0, 0, 0, 0);
                         let tmp = CreateRectRgn(0, 0, 0, 0);
-                        for ki in 0..snap.keep_count {
-                            if !snap.keep_displaced[ki] {
-                                continue;
+                        let mut any_keep = false;
+                        let mut any_blocked = false;
+                        if !excl.0.is_null() && !keep_rgn.0.is_null() && !blocked.0.is_null() {
+                            for ki in 0..snap.keep_count {
+                                let spec = snap.keep[ki] as usize;
+                                let flag_hidden = snap.keep_hidden_at(ki);
+                                let rect = keep_rect(lv, &snap, ki);
+                                if flag_hidden || rect.is_none() {
+                                    // 整项不该画：非当前页归属图标 / 被原生排序挪走的错位项
+                                    let a = match rect {
+                                        Some(t) => [t.left, t.top, t.right, t.bottom],
+                                        None => snap.keep_rects[ki],
+                                    };
+                                    if a[2] > a[0] && a[3] > a[1] {
+                                        add_rect_rgn_reuse(
+                                            blocked,
+                                            tmp,
+                                            RECT {
+                                                left: a[0] - wo.x,
+                                                top: a[1] - wo.y,
+                                                right: a[2] - wo.x,
+                                                bottom: a[3] - wo.y,
+                                            },
+                                        );
+                                        any_blocked = true;
+                                    }
+                                    continue;
+                                }
+                                let Some(mut t) = rect else { continue };
+                                let cw = snap.keep_cells[ki][0];
+                                let ch = snap.keep_cells[ki][1];
+                                if cw > 0 && ch > 0 && t.bottom > t.top + ch {
+                                    let cell_bottom = t.top + ch;
+                                    let line_h = icon_title_line_h().max(1);
+                                    let label_top = item_label_top(lv, spec)
+                                        .filter(|&lt| lt > t.top && lt < cell_bottom)
+                                        .unwrap_or(cell_bottom - 2 * line_h);
+                                    let lines = ((cell_bottom - label_top) / line_h).max(0);
+                                    let bottom = (label_top + lines * line_h).min(cell_bottom).max(t.top);
+                                    let cx = (t.left + t.right) / 2;
+                                    t = RECT {
+                                        left: cx - cw / 2,
+                                        top: t.top,
+                                        right: cx + cw - cw / 2,
+                                        bottom,
+                                    };
+                                }
+                                if t.right > t.left && t.bottom > t.top {
+                                    add_rect_rgn_reuse(
+                                        keep_rgn,
+                                        tmp,
+                                        RECT {
+                                            left: t.left - wo.x,
+                                            top: t.top - wo.y,
+                                            right: t.right - wo.x,
+                                            bottom: t.bottom - wo.y,
+                                        },
+                                    );
+                                    any_keep = true;
+                                }
                             }
-                            let a = snap.keep_rects[ki];
-                            if a[2] <= a[0] || a[3] <= a[1] {
-                                continue;
+                            if any_keep {
+                                // cover 给可见归属项开洞
+                                let _ = CombineRgn(Some(excl), Some(excl), Some(keep_rgn), RGN_DIFF);
+                                // 洞与隐藏区相交的部分加回排除区（折叠 / 卷帘中间态 / 溢出停放行）
+                                if snap.hidden_count > 0 {
+                                    let hidden = hidden_region(&snap, wo);
+                                    if !hidden.0.is_null() {
+                                        let hr = CreateRectRgn(0, 0, 0, 0);
+                                        if !hr.0.is_null() {
+                                            let _ = CombineRgn(
+                                                Some(hr),
+                                                Some(keep_rgn),
+                                                Some(hidden),
+                                                windows::Win32::Graphics::Gdi::RGN_AND,
+                                            );
+                                            let _ = CombineRgn(Some(excl), Some(excl), Some(hr), RGN_OR);
+                                            let _ = DeleteObject(HGDIOBJ(hr.0));
+                                        }
+                                        let _ = DeleteObject(HGDIOBJ(hidden.0));
+                                    }
+                                }
                             }
-                            add_rect_rgn_reuse(
-                                hide,
-                                tmp,
-                                RECT {
-                                    left: a[0] - wo.x,
-                                    top: a[1] - wo.y,
-                                    right: a[2] - wo.x,
-                                    bottom: a[3] - wo.y,
-                                },
-                            );
+                            if any_blocked {
+                                let _ = CombineRgn(Some(excl), Some(excl), Some(blocked), RGN_OR);
+                            }
                         }
-                        if !hide.0.is_null() {
-                            let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(cd.nmcd.hdc, Some(hide), RGN_DIFF);
-                            let _ = DeleteObject(HGDIOBJ(hide.0));
+                        if !excl.0.is_null() {
+                            let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(hdc, Some(excl), RGN_DIFF);
+                            let _ = DeleteObject(HGDIOBJ(excl.0));
+                        }
+                        if !keep_rgn.0.is_null() {
+                            let _ = DeleteObject(HGDIOBJ(keep_rgn.0));
+                        }
+                        if !blocked.0.is_null() {
+                            let _ = DeleteObject(HGDIOBJ(blocked.0));
                         }
                         if !tmp.0.is_null() {
                             let _ = DeleteObject(HGDIOBJ(tmp.0));

@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 mod clip;
 mod window;
 pub(crate) use clip::{apply_fence_scroll, clear_icon_clipping, republish_panels, reset_caches, update_icon_clipping};
-pub(crate) use window::{apply_quick_hide_display, create_fence_window, ensure_mounted_zorder, toggle_icons};
+pub(crate) use window::{apply_quick_hide_display, create_fence_window, ensure_mounted_zorder, show_panels, toggle_icons};
 
 /// 因面板双缓冲占满（钩子还没画完已发布的两帧）而推迟的围栏刷新。
 /// 等回执到达或重试定时器触发时重新投递，避免覆盖正在绘制的图像缓冲。
@@ -879,10 +879,16 @@ pub(crate) unsafe fn sync_and_redraw(initial: bool, drop: Option<app::IconDrop>)
         return;
     }
     // 后台线程未启用（启动早期 / 测试 / 发送失败兜底）：退回同步实现
-    let dirty = {
+    let (dirty, watch_settled) = {
         let mut a = app::app().borrow_mut();
-        a.sync_icons(initial, drop).0
+        let d = a.sync_icons(initial, drop).0;
+        let settled = a.take_drop_watch_settled();
+        (d, settled)
     };
+    if watch_settled {
+        // 回收站等待已全部收尾（删除完成或取消）：结束拖放快速观察窗
+        crate::platform::clear_drop_watch();
+    }
     for id in dirty {
         unsafe { refresh_by_id(id) };
     }

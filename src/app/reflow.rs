@@ -109,6 +109,10 @@ impl App {
         pins.clear();
         pins.reserve(self.slides.len());
         for s in &self.slides {
+            // 错峰还没起步的图标保持真实位置不动，不必每帧重复下发同一个坐标
+            if now < s.start {
+                continue;
+            }
             let p = s.current(now);
             pins.push((s.idx, p.0 - lv_o.0, p.1 - lv_o.1));
         }

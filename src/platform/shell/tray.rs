@@ -209,9 +209,19 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 let ev = (lparam.0 as u32) & 0xFFFF;
                 match ev {
                     WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
-                    WM_LBUTTONDBLCLK => toggle_icons(),
+                    // 左键单击 / 双击都打开设置面板（若处于速隐先恢复图标与围栏）；
+                    // 绝不在这里切换隐藏状态，避免点一下托盘把桌面图标藏没了
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        show_panels();
+                        open_settings();
+                    }
                     _ => {}
                 }
+                return LRESULT(0);
+            }
+            WM_APP_SHOW_PANELS => {
+                // 桌面空白双击等入口：只「展示面板」，速隐中恢复显示、正常态不动
+                show_panels();
                 return LRESULT(0);
             }
             WM_APP_DESKTOP_MENU => {
@@ -316,7 +326,18 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     }
                     Err(_) => None,
                 };
+                let recycle_drop = pending.as_ref().is_some_and(|d| d.recycle);
                 let drop = pending.and_then(resolve_desktop_drop);
+                // 拖入回收站：删除由 Explorer 异步完成，松手瞬间就打开快速观察窗（60ms 预检数秒），
+                // 即使 DLL 的桌面增删通知漏发 / 被落位复核窗口挡住，也能按图标数变化立刻触发重排。
+                // 已解析出具体拖动图标名时以它的判定为准（拖回收站自己 / 松手在别的窗口都不算）
+                let recycle_watch = match drop.as_ref() {
+                    Some(d) => d.to_recycle_bin,
+                    None => recycle_drop,
+                };
+                if recycle_watch {
+                    crate::platform::begin_drop_watch();
+                }
                 let fast = drop
                     .as_ref()
                     .map(|d| {
@@ -377,10 +398,15 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     // 首拍可能只等了 30ms（围栏内重排），后续复核拍恢复 130ms 节奏
                     let _ = SetTimer(Some(hwnd), TIMER_SETTLE, 130, None);
                     sync_and_redraw(false, icon_drop);
-                } else if left == 5 || left <= 1 {
+                } else if left == 5
+                    || left <= 1
+                    || (left < SETTLE_TICKS && crate::platform::drop_watch_active())
+                {
                     // 复核拍：只在归属图标实时位置确实偏离期望（且不在 Explorer 补间宽限内）
                     // 时才重新同步。每拍全量跨进程读图标既卡主线程，又会在 Explorer 补间未结束
                     // 时重复提交位置，造成图标反复摆位的闪烁。
+                    // 拖入回收站的观察窗期间每拍都做一次轻量预检：Explorer 异步删除完成后
+                    // 最迟 130ms 就能按图标数变化触发重排，不必等 SETTLE 结束后的定时轮询
                     if desk_io_active() {
                         // 后台轻量预检：主线程不等 explorer，偏离才会在回执后触发同步
                         desk_io_owned_check();
@@ -581,10 +607,15 @@ fn resolve_desktop_drop(d: DropInfo) -> Option<app::IconDrop> {
         selected.clear();
         vec![press_name]
     };
+    // 回收站判定在钩子层已要求桌面上下文且不是拖回收站自己；这里再兜底一层，防止异常路径误判
+    let to_recycle_bin = d.recycle
+        && d.over_desktop
+        && names.iter().any(|n| !app::is_recycle_bin_name(n));
     Some(app::IconDrop {
         names,
         point: d.release,
         over_desktop: d.over_desktop,
+        to_recycle_bin,
         // 松手瞬间已锁定的目标围栏（钩子按当时显示几何解析），后续卷起/移动不再改变结果
         target: app::DropTarget::Snapshot(d.target),
     })

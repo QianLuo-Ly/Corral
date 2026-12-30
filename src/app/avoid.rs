@@ -3,14 +3,14 @@
 //! 目标格算法与松手后的列优先整理完全一致（`free_icon_slots`）：从上到下填满一列再换下一列，
 //! 跳过围栏覆盖区与任务栏。拖动/缩放围栏期间真实图标位置不动，只按 180ms ease-out-cubic 补间
 //! 把当前绘制位置写进避让 pins 分组，让图标「滑开」而不是「瞬移」；
+//! 桌面图标增删后的自动补位则错峰起步（紧跟空位的图标先动、后面的按帧依次跟上）、
+//! 用 ease-in-out-cubic 缓动并按位移微调时长（跨列长跳不排到队尾），整列呈波浪式柔和滑到新格；
 //! 松手（或非拖动状态）且所有补间到终点、并等 explorer 画完最终帧后，才一次性提交真实位置并撤本组 pins。
 
 use super::*;
 
 /// 等待 explorer 按最终钉子位置画完一帧的最长时间（毫秒）
 const AVOID_HOLD_MAX_MS: u64 = 140;
-/// 桌面图标增删 / 自动重排引起的自由图标整理时长（毫秒）：比拖动跟随略长，整列滑动更像「滑过去」
-const AUTO_SORT_MS: u64 = 240;
 
 impl App {
     /// 计算自由图标目标格并更新避让补间：目标未变的进行中补间不打断，目标变了从当前插值位置重新补间。
@@ -25,7 +25,7 @@ impl App {
             .collect();
         let mut free: Vec<(String, i32, i32, i32)> = Vec::new();
         for (name, x, y) in &self.icon_screen {
-            if owned.contains(name.as_str()) {
+            if owned.contains(name.as_str()) || self.recycling.contains_key(name.as_str()) {
                 continue;
             }
             if let Some(&idx) = self.icon_indices.get(name) {
@@ -88,38 +88,71 @@ impl App {
             self.avoid_hold = None;
         }
 
-        // 拖动围栏时的让位要跟手（180ms）；非拖动状态的自动整理稍长一档（240ms）
-        let ms = if self.drag.is_some() { REFLOW_MS } else { AUTO_SORT_MS };
+        // 拖动围栏时的让位要跟手（180ms ease-out）；自动补位先缓起、中段滑行、柔和落定（ease-in-out），
+        // 时长按位移微调并按帧错峰——多颗图标依次滑动，整列看起来是一道顺滑的波浪
+        let drag_mode = self.drag.is_some();
+        let ease = if drag_mode { Ease::Cubic } else { Ease::InOutCubic };
+        let long_jump_px = (ch.max(1) * 2) as f64;
+        let mut wave: usize = 0;
         for ((name, idx, rx, ry), &(gx, gy)) in free.iter().zip(slots.iter()) {
             let at_target_real = (rx - gx).abs() <= 2 && (ry - gy).abs() <= 2;
-            match self.avoid.iter_mut().find(|a| &a.name == name) {
-                Some(item) => {
-                    item.idx = *idx;
-                    if (item.to.0 - gx).abs() > 2 || (item.to.1 - gy).abs() > 2 {
-                        // 目标格变了：真实位置已到目标格就直接撤 pin（不跳），否则从当前插值位置重开补间
-                        if at_target_real {
-                            self.avoid.retain(|a| &a.name != name);
-                        } else {
-                            let cur = item.current(now);
-                            item.from = cur;
-                            item.to = (gx, gy);
+            let dist_now = (((gx - *rx) as f64).powi(2) + ((gy - *ry) as f64).powi(2)).sqrt();
+            match self.avoid.iter().position(|a| &a.name == name) {
+                Some(pos) => {
+                    let target_changed = {
+                        let item = &self.avoid[pos];
+                        (item.to.0 - gx).abs() > 2 || (item.to.1 - gy).abs() > 2
+                    };
+                    if !target_changed {
+                        let item = &mut self.avoid[pos];
+                        item.idx = *idx;
+                        // 拖动开始时把自动补位遗留的错峰等待 / 长时长 / 缓动切成拖动时序，
+                        // 否则还没起步或中途的图标会按旧节奏走，前几帧拖不动
+                        if drag_mode
+                            && (item.ease != Ease::Cubic || item.ms != REFLOW_MS || item.start > now)
+                        {
+                            item.from = item.current(now);
                             item.start = now;
-                            item.ms = ms;
+                            item.ms = REFLOW_MS;
+                            item.ease = Ease::Cubic;
                         }
+                    } else if at_target_real {
+                        // 真实位置已到目标格就直接撤 pin（不跳）
+                        self.avoid.remove(pos);
+                    } else {
+                        // 目标格变了：从当前插值位置立即重开补间（不再错峰，响应要快）
+                        let cur = self.avoid[pos].current(now);
+                        let dist = (((gx - cur.0) as f64).powi(2) + ((gy - cur.1) as f64).powi(2)).sqrt();
+                        let item = &mut self.avoid[pos];
+                        item.idx = *idx;
+                        item.from = cur;
+                        item.to = (gx, gy);
+                        item.start = now;
+                        item.ms = if drag_mode { REFLOW_MS } else { auto_sort_ms(dist) };
+                        item.ease = ease;
                     }
                 }
                 None => {
                     if !at_target_real {
+                        let dist = dist_now;
+                        // 自动补位错峰：越靠队列前面的图标越早起步（步长大于帧节拍，保证逐帧依次起步）；
+                        // 跨列长跳不排到队尾，避免整列都落定了它才姗姗来迟
+                        let steps = if drag_mode { 0 } else { auto_sort_steps(wave, dist, long_jump_px) };
                         self.avoid.push(AvoidItem {
                             name: name.clone(),
                             idx: *idx,
                             from: (*rx, *ry),
                             to: (gx, gy),
-                            start: now,
-                            ms,
+                            start: now
+                                + std::time::Duration::from_millis(steps as u64 * AUTO_SORT_STAGGER_MS),
+                            ms: if drag_mode { REFLOW_MS } else { auto_sort_ms(dist) },
+                            ease,
                         });
                     }
                 }
+            }
+            if !at_target_real {
+                wave += 1;
             }
         }
         self.publish_avoid_pins(now);
@@ -135,6 +168,10 @@ impl App {
         pins.clear();
         pins.reserve(self.avoid.len());
         for a in &self.avoid {
+            // 错峰还没起步的图标保持真实位置不动，不必每帧重复下发
+            if now < a.start {
+                continue;
+            }
             // 按名字取最新 ListView 索引：动画期间桌面上别的图标被删除 / 新增会改变索引
             let Some(&idx) = self.icon_indices.get(a.name.as_str()) else { continue };
             let p = a.current(now);
@@ -354,5 +391,115 @@ mod tests {
         a.plan_free_avoidance(now + std::time::Duration::from_millis(20));
         assert!(a.avoid.is_empty(), "目标格已回到真实位置时应撤掉避让");
         assert_eq!(a.avoid_hold, None);
+    }
+
+    /// 4 颗自由图标（a 留在首格，b/c 各前移一格，d 跨列左上）：screen 高 400 → 每列 3 行。
+    fn wave_app() -> App {
+        let mut a = App::new(Config::default(), PathBuf::new(), None, None, crate::app::test_util::test_env());
+        a.monitors.clear();
+        a.cell_w = 76;
+        a.cell_h = 100;
+        a.screen = (228, 400);
+        a.work_area = (0, 0, 228, 400);
+        a.icon_screen = vec![
+            ("a".to_string(), 14, 2),
+            ("b".to_string(), 14, 202),
+            ("c".to_string(), 14, 302),
+            ("d".to_string(), 90, 202),
+        ];
+        a.rebuild_icon_screen_index();
+        a.icon_indices = [("a".to_string(), 0), ("b".to_string(), 1), ("c".to_string(), 2), ("d".to_string(), 3)]
+            .into_iter()
+            .collect();
+        a.free_anchor = Some((14, 2));
+        a
+    }
+
+    #[test]
+    fn auto_sort_staggers_icons_and_scales_duration_by_distance() {
+        let mut a = wave_app();
+        let t0 = Instant::now();
+        a.plan_free_avoidance(t0);
+        assert_eq!(a.avoid.len(), 3, "a 已在首格不动，b/c/d 需要补位");
+        let item = |a: &App, n: &str| a.avoid.iter().find(|i| i.name == n).unwrap().clone();
+        let (b, c, d) = (item(&a, "b"), item(&a, "c"), item(&a, "d"));
+        assert_eq!(b.to, (14, 102));
+        assert_eq!(c.to, (14, 202));
+        assert_eq!(d.to, (90, 2), "d 从第二列底部补到第二列顶部");
+        // 错峰：队列里越靠前越早起步（b=0 / c=20ms / d=40ms，步长大于 16ms 帧节拍，逐帧依次起步）
+        assert_eq!(b.start, t0);
+        assert_eq!(c.start, t0 + std::time::Duration::from_millis(20));
+        assert_eq!(d.start, t0 + std::time::Duration::from_millis(40));
+        // 缓动与时长：自动补位用 ease-in-out-cubic，位移越大时长越长
+        assert_eq!((b.ease, c.ease, d.ease), (Ease::InOutCubic, Ease::InOutCubic, Ease::InOutCubic));
+        assert!(d.ms > b.ms, "跨列长距离位移时长应长于单格补位: b={} d={}", b.ms, d.ms);
+        // 缓入缓出：起步很轻（10ms 时位移不到 1px），中段才是主要滑行
+        assert!(b.ms >= 245 && b.ms <= 265, "单格补位约 250ms: {}", b.ms);
+        // 还没轮到起步的图标保持原位不动，先起步的已经在滑
+        let t_early = t0 + std::time::Duration::from_millis(10);
+        assert_eq!(c.current(t_early), c.from, "错峰延迟期间 c 不应提前移动");
+        assert_eq!(d.current(t_early), d.from, "错峰延迟期间 d 不应提前移动");
+        let t_b = t0 + std::time::Duration::from_millis(50);
+        assert_ne!(b.current(t_b), b.from, "先起步的 b 应该已经在滑");
+        let t_cd = t0 + std::time::Duration::from_millis(70);
+        assert_ne!(c.current(t_cd), c.from, "c 在错峰起步后应已开始滑动");
+        assert_ne!(d.current(t_cd), d.from, "d 在错峰起步后应已开始滑动");
+    }
+
+    #[test]
+    fn drag_takeover_resets_pending_auto_sort_items_to_drag_timing() {
+        let mut a = wave_app();
+        let t0 = Instant::now();
+        a.plan_free_avoidance(t0);
+        assert!(a.avoid.iter().any(|i| i.start > t0), "自动补位应存在错峰待起步项");
+        // 错峰还没走完就按下拖动围栏：遗留的未来起步 / 长时长 / 缓动必须立刻切成拖动时序
+        let t1 = t0 + std::time::Duration::from_millis(10);
+        a.drag = Some(DragState {
+            fence_id: 1,
+            kind: DragKind::Move,
+            start_cursor: (0, 0),
+            start_x: 0,
+            start_y: 0,
+            start_w: 76,
+            start_h: 100,
+            start_collapsed: false,
+            snap_w: None,
+            snap_h: None,
+            last_w: None,
+            last_h: None,
+        });
+        a.plan_free_avoidance(t1);
+        for it in &a.avoid {
+            assert_eq!(it.start, t1, "{} 应立刻起步", it.name);
+            assert_eq!(it.ms, REFLOW_MS, "{} 应切回拖动时长", it.name);
+            assert_eq!(it.ease, Ease::Cubic, "{} 应切回拖动缓动", it.name);
+        }
+    }
+
+    #[test]
+    fn drag_follow_avoidance_stays_immediate_without_stagger() {
+        let mut a = wave_app();
+        a.drag = Some(DragState {
+            fence_id: 1,
+            kind: DragKind::Move,
+            start_cursor: (0, 0),
+            start_x: 0,
+            start_y: 0,
+            start_w: 76,
+            start_h: 100,
+            start_collapsed: false,
+            snap_w: None,
+            snap_h: None,
+            last_w: None,
+            last_h: None,
+        });
+        let t0 = Instant::now();
+        a.plan_free_avoidance(t0);
+        assert_eq!(a.avoid.len(), 3);
+        for it in &a.avoid {
+            assert_eq!(it.start, t0, "拖动跟随不错的错峰：当拍立即起步跟手");
+            assert_eq!(it.ms, REFLOW_MS);
+            assert_eq!(it.ease, Ease::Cubic);
+        }
     }
 }

@@ -163,6 +163,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 toggle_icons();
                 return LRESULT(0);
             }
+            WM_APP_SHOW_PANELS => {
+                show_panels();
+                return LRESULT(0);
+            }
             WM_APP_PEEK_SYNC => {
                 // Peek 浮空预览：低层鼠标钩子只投递，主线程按当前光标判定并应用显示切换
                 peek::sync_from_cursor();
@@ -291,7 +295,7 @@ pub fn run() -> Result<()> {
                     continue;
                 }
                 if msg.message == WM_TIMER && msg.wParam.0 == SYNC_TIMER_ID.load(Ordering::Relaxed) {
-                    let fast = sort_watch_active();
+                    let fast = crate::platform::any_desk_watch_active();
                     // 告诉 explorer 里的绘制钩子 Corral 还活着（它据此判断钉住的图标是否还有效）
                     crate::dock::heartbeat();
                     // Explorer 重启 / 登录早期 Shell 视图接口可能晚于桌面窗口就绪：每拍补拿一次
@@ -336,7 +340,8 @@ pub fn run() -> Result<()> {
                                     {
                                         let mut a = app::app().borrow_mut();
                                         a.detect_external_sort = true;
-                                        a.animate_rearrange = crate::platform::desk_change_watch_active();
+                                        a.animate_rearrange =
+                                            crate::platform::any_desk_watch_active();
                                     }
                                     sync_and_redraw(false, None);
                                     let handled = {
