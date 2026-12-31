@@ -42,7 +42,7 @@ pub(crate) unsafe fn unload_from_explorer() -> ! {
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).version), nv);
         }
         // 摘掉 DefView / ListView 的子类化，再用原生方式整面重绘一次：
-        // 擦掉上一帧画在 ListView 表面上的面板像素、恢复快捷方式箭头
+        // 按正常桌面方式重画图标、恢复快捷方式箭头
         let lv_raw = LV.load(Ordering::Acquire);
         if lv_raw != 0 {
             let lv = HWND(lv_raw as *mut c_void);

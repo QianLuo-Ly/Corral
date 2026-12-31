@@ -1,4 +1,4 @@
-//! 绘制钩子辅助：覆盖 / 隐藏区域、标题行高与项位置、DIB 块位图。
+//! 绘制钩子辅助：覆盖 / 隐藏区域、标题行高与项位置。
 
 use crate::*;
 
@@ -145,45 +145,5 @@ pub(crate) unsafe fn item_label_top(lv: HWND, spec: usize) -> Option<i32> {
         )
         .0 != 0;
         (ok && rc.bottom > rc.top).then_some(rc.top)
-    }
-}
-
-/// 把共享内存里的一张 0xFFRRGGBB 图像按裁剪框 blit 到 hdc（只画 clip 内那部分）
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn draw_dib_rect(hdc: HDC, base: *const u8, off: u32, img_w: i32, img_h: i32, dx: i32, dy: i32, clip: &RECT) {
-    unsafe {
-        if off == 0 || img_w <= 0 || img_h <= 0 || img_w > 4096 || img_h > 4096 {
-            return;
-        }
-        let l = dx.max(clip.left);
-        let t = dy.max(clip.top);
-        let r = (dx + img_w).min(clip.right);
-        let b = (dy + img_h).min(clip.bottom);
-        if l >= r || t >= b {
-            return;
-        }
-        let sx = (l - dx) as usize;
-        let sy = (t - dy) as usize;
-        let sw = r - l;
-        let sh = b - t;
-        let bmi = bmi_32bpp(img_w, img_h);
-        let pixels = base
-            .add(off as usize)
-            .add(sy * img_w as usize * 4 + sx * 4);
-        let _ = StretchDIBits(
-            hdc,
-            l,
-            t,
-            sw,
-            sh,
-            0,
-            0,
-            sw,
-            sh,
-            Some(pixels as *const c_void),
-            &bmi,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
     }
 }

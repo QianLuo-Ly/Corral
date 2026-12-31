@@ -196,6 +196,463 @@ pub(crate) unsafe fn notify_desk_changed() {
     }
 }
 
+/// NM_CUSTOMDRAW 阶段：整帧开始（分配快照 / 窗口 DC 特判 / 画 ghost）
+unsafe fn cd_prepaint(lv: HWND, cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> LRESULT {
+    unsafe {
+
+        // Explorer 在 WM_SETREDRAW 恢复后的焦点切换里会直接向桌面列表的窗口 DC 做整屏
+        // 刷新（不经过子类化、每次都不发 ITEMPREPAINT）。这种帧若照常返回
+        // NOTIFYITEMDRAW，ListView 一颗图标都不画 —— 围栏里的快捷方式整片消失。
+        // 改为让 Explorer 走默认绘制（图标照常画），同时把面板可见区域与隐藏行从默认绘制
+        // 的 DC 裁剪里排除，保证非归属图标不会画到面板上、隐藏行也不会漏出来。
+        let special =
+            std::ptr::eq(windows::Win32::Graphics::Gdi::WindowFromDC(cd.nmcd.hdc).0, lv.0);
+        SPECIAL_WINDOW_DC_FRAME.store(special, Ordering::Release);
+        if special {
+            let snap = load_snap_ui(lv);
+            if let Ok(mut ft) = FRAME_TARGETS.lock() {
+                ft.clear();
+            }
+            let hdc = cd.nmcd.hdc;
+            // Explorer 默认绘制不走 ITEMPREPAINT，无法逐项裁剪，只能把「默认绘制不得触碰的
+            // 区域」整块从 DC 裁剪里排除（与 ITEMPREPAINT 的逐项规则一一对应）：
+            //   excl = cover                        面板可见区（连同它盖住的非归属桌面图标）
+            //   excl -= keep_holes                  可见归属图标整项保留为洞，由默认绘制画出
+            //   excl |= keep ∩ hidden               归属图标落进隐藏区/折叠区的部分照旧不画
+            //   excl |= blocked                     带隐藏标志 / 被原生排序挪位的归属项整项不画
+            // 洞里的长标签按所属格子裁剪（与 ITEMPREPAINT 的 cell_clip 同算法），
+            // 避免这一帧把 5 行以上的长标签铺到邻居格子上。
+            // POSTPAINT 开头按 CLIP_ACTIVE / SAVED_DC 恢复 DC 裁剪。
+            let covered = snap.panel_count > 0 && snap.cover_count > 0;
+            let has_keeps = snap.keep_count > 0;
+            if covered || has_keeps {
+                let sd = SaveDC(hdc);
+                if sd != 0 {
+                    let mut wo = POINT::default();
+                    let _ = windows::Win32::Graphics::Gdi::GetWindowOrgEx(hdc, &mut wo);
+                    let excl = if covered {
+                        cover_region(&snap, wo)
+                    } else {
+                        CreateRectRgn(0, 0, 0, 0)
+                    };
+                    let keep_rgn = CreateRectRgn(0, 0, 0, 0);
+                    let blocked = CreateRectRgn(0, 0, 0, 0);
+                    let tmp = CreateRectRgn(0, 0, 0, 0);
+                    let mut any_keep = false;
+                    let mut any_blocked = false;
+                    if !excl.0.is_null() && !keep_rgn.0.is_null() && !blocked.0.is_null() {
+                        for ki in 0..snap.keep_count {
+                            let spec = snap.keep[ki] as usize;
+                            let flag_hidden = snap.keep_hidden_at(ki);
+                            let rect = keep_rect(lv, &snap, ki);
+                            if flag_hidden || rect.is_none() {
+                                // 整项不该画：非当前页归属图标 / 被原生排序挪走的错位项
+                                let a = match rect {
+                                    Some(t) => [t.left, t.top, t.right, t.bottom],
+                                    None => snap.keep_rects[ki],
+                                };
+                                if a[2] > a[0] && a[3] > a[1] {
+                                    add_rect_rgn_reuse(
+                                        blocked,
+                                        tmp,
+                                        RECT {
+                                            left: a[0] - wo.x,
+                                            top: a[1] - wo.y,
+                                            right: a[2] - wo.x,
+                                            bottom: a[3] - wo.y,
+                                        },
+                                    );
+                                    any_blocked = true;
+                                }
+                                continue;
+                            }
+                            let Some(mut t) = rect else { continue };
+                            let cw = snap.keep_cells[ki][0];
+                            let ch = snap.keep_cells[ki][1];
+                            if cw > 0 && ch > 0 && t.bottom > t.top + ch {
+                                let cell_bottom = t.top + ch;
+                                let line_h = icon_title_line_h().max(1);
+                                let label_top = item_label_top(lv, spec)
+                                    .filter(|&lt| lt > t.top && lt < cell_bottom)
+                                    .unwrap_or(cell_bottom - 2 * line_h);
+                                let lines = ((cell_bottom - label_top) / line_h).max(0);
+                                let bottom = (label_top + lines * line_h).min(cell_bottom).max(t.top);
+                                let cx = (t.left + t.right) / 2;
+                                t = RECT {
+                                    left: cx - cw / 2,
+                                    top: t.top,
+                                    right: cx + cw - cw / 2,
+                                    bottom,
+                                };
+                            }
+                            if t.right > t.left && t.bottom > t.top {
+                                add_rect_rgn_reuse(
+                                    keep_rgn,
+                                    tmp,
+                                    RECT {
+                                        left: t.left - wo.x,
+                                        top: t.top - wo.y,
+                                        right: t.right - wo.x,
+                                        bottom: t.bottom - wo.y,
+                                    },
+                                );
+                                any_keep = true;
+                            }
+                        }
+                        if any_keep {
+                            // cover 给可见归属项开洞
+                            let _ = CombineRgn(Some(excl), Some(excl), Some(keep_rgn), RGN_DIFF);
+                            // 洞与隐藏区相交的部分加回排除区（折叠 / 卷帘中间态 / 溢出停放行）
+                            if snap.hidden_count > 0 {
+                                let hidden = hidden_region(&snap, wo);
+                                if !hidden.0.is_null() {
+                                    let hr = CreateRectRgn(0, 0, 0, 0);
+                                    if !hr.0.is_null() {
+                                        let _ = CombineRgn(
+                                            Some(hr),
+                                            Some(keep_rgn),
+                                            Some(hidden),
+                                            windows::Win32::Graphics::Gdi::RGN_AND,
+                                        );
+                                        let _ = CombineRgn(Some(excl), Some(excl), Some(hr), RGN_OR);
+                                        let _ = DeleteObject(HGDIOBJ(hr.0));
+                                    }
+                                    let _ = DeleteObject(HGDIOBJ(hidden.0));
+                                }
+                            }
+                        }
+                        if any_blocked {
+                            let _ = CombineRgn(Some(excl), Some(excl), Some(blocked), RGN_OR);
+                        }
+                    }
+                    if !excl.0.is_null() {
+                        let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(hdc, Some(excl), RGN_DIFF);
+                        let _ = DeleteObject(HGDIOBJ(excl.0));
+                    }
+                    if !keep_rgn.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(keep_rgn.0));
+                    }
+                    if !blocked.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(blocked.0));
+                    }
+                    if !tmp.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(tmp.0));
+                    }
+                    SAVED_DC.store(sd, Ordering::Relaxed);
+                    CLIP_ACTIVE.store(true, Ordering::Relaxed);
+                } else {
+                    CLIP_ACTIVE.store(false, Ordering::Relaxed);
+                }
+            } else {
+                CLIP_ACTIVE.store(false, Ordering::Relaxed);
+            }
+            if let Ok(mut g) = SNAP.lock() {
+                *g = Some(snap);
+            }
+            return LRESULT(ret.0 | CDRF_NOTIFYPOSTPAINT as isize);
+        }
+        // 一帧开始：抓一份一致的隐藏矩形 / 钉子 / 面板可见区域快照，整帧绘制都按它来。
+        // 面板像素由 Corral 自己的围栏窗口绘制（位于本列表视图下方），这里只管图标这一侧：
+        // 落在面板可见区域里的非归属图标会被跳过或裁剪，折叠隐藏行 / 跨页图标整项跳过
+        let snap = load_snap_ui(lv);
+        let hdc = cd.nmcd.hdc;
+        if !drive_active()
+            && snap.pin_count == 0
+            && snap.panel_count > 0
+            && GHOST_ANY.load(Ordering::Relaxed)
+        {
+            let expired = GetTickCount64().saturating_sub(GHOST_TICK.load(Ordering::Relaxed)) > GHOST_GRACE_MS;
+            if let Ok(mut gs) = GHOSTS.lock() {
+                if expired {
+                    gs.clear();
+                    GHOST_ANY.store(false, Ordering::Relaxed);
+                } else {
+                    for g in gs.iter() {
+                        if !snap.fully_hidden(&g.rect) && !item_selected(lv, g.spec) {
+                            draw_ghost_rect(hdc, g);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut ft) = FRAME_TARGETS.lock() {
+            ft.clear();
+        }
+        if let Ok(mut g) = SNAP.lock() {
+            *g = Some(snap);
+        }
+        CLIP_ACTIVE.store(false, Ordering::Relaxed);
+        // 需要逐项回调（钉子平移 / 整项跳过）和整帧结束回调（恢复 DC / 定格像素）
+        return LRESULT(ret.0 | CDRF_NOTIFYITEMDRAW as isize | CDRF_NOTIFYPOSTPAINT as isize);
+    }
+}
+
+/// NM_CUSTOMDRAW 阶段：整帧结束（恢复 DC 裁剪 / 定格钉子像素 / 补一次长标签重绘）
+unsafe fn cd_postpaint(lv: HWND, cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> LRESULT {
+    unsafe {
+
+        let hdc = cd.nmcd.hdc;
+        // Explorer 直接用窗口 DC 做整屏默认绘制（WM_SETREDRAW 恢复后的焦点切换 / 拖放收尾）：
+        // 这一帧不走 ITEMPREPAINT，ListView 会把长文件名按全文换成 5 行以上、越出格子盖住下一行图标。
+        // 这里检测到有归属图标溢出格子时，等这帧结束补一次常规重绘（常规帧由 Explorer 自己把
+        // 标签收成 2 行省略号）——否则长名字会一直压在邻居图标上，直到下次无关刷新。
+        let special_frame = SPECIAL_WINDOW_DC_FRAME.swap(false, Ordering::AcqRel);
+        if CLIP_ACTIVE.swap(false, Ordering::Relaxed) {
+            let s = SAVED_DC.load(Ordering::Relaxed);
+            if s != 0 {
+                let _ = RestoreDC(hdc, s);
+            }
+        }
+        let Some(snap) = snap_shared() else { return ret };
+        if !drive_active() && snap.pin_count > 0 {
+            // 取走而非 clone（拖动每帧 POSTPAINT 都走这里），结束时清空把容量还回去复用
+            let mut targets = match FRAME_TARGETS.lock() {
+                Ok(mut g) => std::mem::take(&mut *g),
+                Err(_) => Vec::new(),
+            };
+            if !targets.is_empty() {
+                let mut fresh: Vec<Ghost> = Vec::with_capacity(targets.len());
+                let mut captured_specs: Vec<usize> = Vec::with_capacity(targets.len());
+                for &(spec, rc) in &targets {
+                    if captured_specs.contains(&spec) {
+                        continue;
+                    }
+                    captured_specs.push(spec);
+                    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+                    if w <= 0 || h <= 0 {
+                        continue;
+                    }
+                    let mut px = Vec::with_capacity((w * h) as usize);
+                    if capture_hdc_rect(hdc, rc, &mut px) && has_icon_content(&px) {
+                        fresh.push(Ghost { spec, rect: rc, w, h, px: Arc::new(px) });
+                    }
+                }
+                if let Ok(mut gs) = GHOSTS.lock() {
+                    let old_all_hidden = !gs.is_empty() && gs.iter().all(|g| snap.fully_hidden(&g.rect));
+                    // 按项合并：本帧没重画到但仍被钉住的项保留上一帧像素，撤 pins 时才不会漏项闪一下；
+                    // 已经不再钉住的项（如避让结束撤销）立刻从 GHOSTS 移除，不残留旧像素。
+                    gs.retain(|g| !captured_specs.contains(&g.spec) && snap.pin_target(g.spec).is_some());
+                    gs.extend(fresh.into_iter());
+                    if !gs.is_empty() {
+                        GHOST_TICK.store(GetTickCount64(), Ordering::Relaxed);
+                        GHOST_ANY.store(true, Ordering::Relaxed);
+                    } else if old_all_hidden {
+                        GHOST_ANY.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+            targets.clear();
+            if let Ok(mut g) = FRAME_TARGETS.lock() {
+                *g = targets;
+            }
+        }
+        if special_frame {
+            // 窗口 DC 帧的标签排版不可控（长文件名会铺成 5 行以上），钉子绘制也不生效：
+            // 只针对「溢出格子的归属项」「当前钉住项」补一次常规自绘，不做整面重绘
+            let rects = special_frame_fix_rects(lv, &snap);
+            if !rects.is_empty() {
+                schedule_label_fix(rects);
+            }
+        }
+        return ret;
+    }
+}
+
+/// NM_CUSTOMDRAW 阶段：逐项绘制前（隐藏/错位跳过、钉子平移、按格子裁剪标签）
+unsafe fn cd_item_prepaint(lv: HWND, cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> LRESULT {
+    unsafe {
+
+        // Explorer 自己决定跳过这一项（例如完全不在无效区里）
+        if ret.0 as u32 & CDRF_SKIPDEFAULT != 0 {
+            return ret;
+        }
+        let Some(snap) = snap_shared() else { return ret };
+        let item = cd.nmcd.rc;
+        if item.right <= item.left || item.bottom <= item.top {
+            return ret;
+        }
+        let spec = cd.nmcd.dwItemSpec;
+        // CDIS_SELECTED：选中高亮由 Explorer 独立图层按项的真实位置绘制，不跟随
+        // 钉住绘制时的 DC 原点平移；选中项不截定格像素（否则浮窗会盖掉高亮/漏出边缘竖条）
+        let selected = cd.nmcd.uItemState.0 & 0x0000_0001 != 0;
+        // 非当前桌面页围栏的归属图标：整项不画（靠逐项标志位隐藏，不再依赖几何隐藏矩形，
+        // 这样跨页围栏位置重叠时不会把当前页围栏的图标一并裁掉）
+        if snap.is_keep_hidden(spec) || snap.is_keep_displaced(spec) {
+            return LRESULT(ret.0 | CDRF_SKIPDEFAULT as isize);
+        }
+        // 这一项马上会被重画（无论是否钉住）：先撤掉它的旧定格像素，避免拖拽期间
+        // 某一帧该图标被裁掉（完全藏进折叠条 / 面板下）后，旧像素还被 WM_PAINT 补回屏幕上。
+        // 若钉住且可见，下面的 FRAME_TARGETS 会在 POSTPAINT 用这一帧的新像素重新登记。
+        if GHOST_ANY.load(Ordering::Relaxed)
+            && let Ok(mut gs) = GHOSTS.lock() {
+                gs.retain(|g| g.spec != spec);
+                if gs.is_empty() {
+                    GHOST_ANY.store(false, Ordering::Relaxed);
+                }
+            }
+        // 拖动 / 缩放围栏期间：把这一项画在「钉住的目标位置」上（关闭图标移动补间）。
+        // 进程内位置驱动模式下真实位置已由驱动逐帧推进，pins 不再生效，整套定格像素退役。
+        let (mut dx, mut dy) = (0i32, 0i32);
+        let mut pinned = false;
+        if !drive_active()
+            && let Some((tx, ty)) = snap.pin_target(spec)
+        {
+            pinned = true;
+            let mut pt = POINT::default();
+            let r = SendMessageW(
+                lv,
+                LVM_GETITEMPOSITION,
+                Some(WPARAM(spec)),
+                Some(LPARAM(&mut pt as *mut POINT as isize)),
+            )
+            .0;
+            if r != 0 {
+                dx = tx - pt.x;
+                dy = ty - pt.y;
+            }
+        }
+        // 只给「真正被钉子平移、且目标位置未被面板遮掉」的项截取定格像素：
+        // 目标区与面板相交的非归属项会被面板盖住一部分，截下来的混合像素贴在桌面最上层
+        // 就会变成一块没有标签的色块（蓝方块残影的来源）。
+        let target_rect = shift_rect(item, dx, dy);
+        if pinned
+            && !selected
+            && (dx != 0 || dy != 0)
+            && !snap.fully_hidden(&target_rect)
+            && (snap.is_kept(spec) || !snap.intersects_cover(&target_rect))
+            && let Ok(mut ft) = FRAME_TARGETS.lock()
+        {
+            ft.push((spec, target_rect));
+        }
+        if snap.is_kept(spec) && snap.fully_hidden(&shift_rect(item, dx, dy)) {
+            // 归属图标整块落在围栏的隐藏区里（折叠态 / 卷帘未盖到的部分）：整项跳过。
+            // 非归属的普通桌面图标不受隐藏区约束 —— 折叠态围栏只有一条标题栏，
+            // 主体区域是开放桌面，其它快捷方式必须照常显示。
+            return LRESULT(ret.0 | CDRF_SKIPDEFAULT as isize);
+        }
+        let rect = shift_rect(item, dx, dy);
+        if !snap.is_kept(spec) && snap.fully_covered(&rect) {
+            // 不属于任何围栏的桌面图标整块落在面板下面：不画（面板是容器，盖住身后的桌面图标）
+            return LRESULT(ret.0 | CDRF_SKIPDEFAULT as isize);
+        }
+        if !snap.is_kept(spec) && snap.intersects_cover(&rect) {
+            // 非归属图标只有一部分压在面板上：绝不能整项照画 —— Explorer 会把标签文字重置裁剪后
+            // 画到面板上，又被 POSTPAINT 的「归属图标保留洞」挡在覆盖之外，结果面板里透出半截
+            // 别的图标文字。这里把面板区域从 DC 裁剪里扣掉，只画露在面板外面的部分。
+            let hdc = cd.nmcd.hdc;
+            let saved = SaveDC(hdc);
+            if saved != 0 {
+                let mut wo = POINT::default();
+                let _ = windows::Win32::Graphics::Gdi::GetWindowOrgEx(hdc, &mut wo);
+                let cov = cover_region(&snap, wo);
+                if !cov.0.is_null() {
+                    let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(hdc, Some(cov), RGN_DIFF);
+                    let _ = DeleteObject(HGDIOBJ(cov.0));
+                    SAVED_DC.store(saved, Ordering::Relaxed);
+                    CLIP_ACTIVE.store(true, Ordering::Relaxed);
+                    return LRESULT(ret.0 | CDRF_NOTIFYPOSTPAINT as isize);
+                }
+                let _ = RestoreDC(hdc, saved);
+            }
+        }
+        // 归属图标只有一部分落在隐藏区（卷帘展开 / 收起中途跨过裁剪线的行、以及拖拽中被
+        // 钉住平移的图标）：整项照画会把标签画到标题条外、图标叠在面板上，整项跳过又会让
+        // 还该露出的半截突然消失。按 hidden 把 DC 裁剪扣掉，只画标题条上方的可见部分。
+        let partial_hidden = snap.is_kept(spec) && snap.intersects_hidden(&rect);
+        let pinned_shift = dx != 0 || dy != 0;
+        // 归属图标的长文件名标签：Explorer 按全文换很多行（5 行以上），超出 91px 格子高度
+        // 直接盖住下一行图标（标签矩形随文字变高，LVM_GETITEMRECT 的整项矩形也跟着超出）。
+        // 把该项绘制裁剪到自己的格子里，标签只保留能完整放下的行数（逐项裁剪
+        // rcIconClipped），避免长名字压住邻居。
+        let mut cell_clip: Option<RECT> = None;
+        if let Some((cw, ch)) = snap.keep_cell(spec)
+            && cw > 0
+            && ch > 0
+        {
+            let cell_bottom = item.top + ch;
+            if item.bottom > cell_bottom {
+                let line_h = icon_title_line_h().max(1);
+                let label_top = item_label_top(lv, spec)
+                    .filter(|&t| t > item.top && t < cell_bottom)
+                    .unwrap_or(cell_bottom - 2 * line_h);
+                let lines = ((cell_bottom - label_top) / line_h).max(0);
+                let bottom = (label_top + lines * line_h).min(cell_bottom).max(item.top);
+                // 水平以项矩形中心（= 图标本体水平中心）对称裁到格子宽度：
+                // item.left 是 Explorer 项矩形左边，不等于围栏格子左边，直接用
+                // item.left + cell_w 会随 spacing_scale 左右偏移
+                let cx = (item.left + item.right) / 2;
+                cell_clip = Some(RECT {
+                    left: cx - cw / 2,
+                    top: item.top,
+                    right: cx + cw - cw / 2,
+                    bottom,
+                });
+            }
+        }
+        if !partial_hidden && !pinned_shift && cell_clip.is_none() {
+            // 不需要裁剪也不需要平移：完全不干预 Explorer 的绘制
+            return ret;
+        }
+        let hdc = cd.nmcd.hdc;
+        let saved = SaveDC(hdc);
+        if saved == 0 {
+            return ret;
+        }
+        if pinned_shift {
+            // 平移 DC 原点：图标和文字整体画到目标位置。Explorer 内部的补间仍在进行，
+            // 但每一帧都按「目标 - 当前实际位置」重新算偏移，所以看起来纹丝不动地跟着面板。
+            let mut vo = POINT::default();
+            let _ = GetViewportOrgEx(hdc, &mut vo);
+            let _ = SetViewportOrgEx(hdc, vo.x + dx, vo.y + dy, None);
+        }
+        // 设备坐标偏移 = 视口原点 - 窗口原点（钉子平移后视口原点已包含 dx/dy）
+        let mut vo_now = POINT::default();
+        let mut wo_now = POINT::default();
+        let _ = GetViewportOrgEx(hdc, &mut vo_now);
+        let _ = windows::Win32::Graphics::Gdi::GetWindowOrgEx(hdc, &mut wo_now);
+        let dev_x = vo_now.x - wo_now.x;
+        let dev_y = vo_now.y - wo_now.y;
+        if partial_hidden {
+            let hr = hidden_region(&snap, POINT { x: -dev_x, y: -dev_y });
+            if !hr.0.is_null() {
+                let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(hdc, Some(hr), RGN_DIFF);
+                let _ = DeleteObject(HGDIOBJ(hr.0));
+            }
+        }
+        if let Some(cell) = cell_clip {
+            let rgn = CreateRectRgn(
+                cell.left + dev_x,
+                cell.top + dev_y,
+                cell.right + dev_x,
+                cell.bottom + dev_y,
+            );
+            if !rgn.0.is_null() {
+                let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(
+                    hdc,
+                    Some(rgn),
+                    windows::Win32::Graphics::Gdi::RGN_AND,
+                );
+                let _ = DeleteObject(HGDIOBJ(rgn.0));
+            }
+        }
+        SAVED_DC.store(saved, Ordering::Relaxed);
+        CLIP_ACTIVE.store(true, Ordering::Relaxed);
+        return LRESULT(ret.0 | CDRF_NOTIFYPOSTPAINT as isize);
+    }
+}
+
+/// NM_CUSTOMDRAW 阶段：逐项绘制后（恢复 DC 原点）
+unsafe fn cd_item_postpaint(cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> LRESULT {
+    unsafe {
+
+        // 这一项画完：恢复 DC 原点，避免影响下一项和选择框等后续绘制
+        if CLIP_ACTIVE.swap(false, Ordering::Relaxed) {
+            let _ = RestoreDC(cd.nmcd.hdc, SAVED_DC.load(Ordering::Relaxed));
+        }
+        return ret;
+    }
+}
+
 /// 子类化 SHELLDLL_DefView：先让 Explorer 自己处理 NM_CUSTOMDRAW，再在同一个绘制 DC 上追加面板与裁剪。
 pub(crate) unsafe extern "system" fn defview_subclass(
     hwnd: HWND,
@@ -206,6 +663,11 @@ pub(crate) unsafe extern "system" fn defview_subclass(
     _data: usize,
 ) -> LRESULT {
     unsafe {
+        // 面板上的缩放 / 移动光标由主程序低层鼠标钩子判定后发布到共享状态；光标此时归本窗口
+        // （explorer UI 线程）所有，必须在这个线程的 WM_SETCURSOR 里 SetCursor 才会真正生效
+        if msg == WM_SETCURSOR && apply_shared_hover_cursor() {
+            return LRESULT(1);
+        }
         let ret = DefSubclassProc(hwnd, msg, wparam, lparam);
         if msg != WM_NOTIFY {
             return ret;
@@ -247,499 +709,12 @@ pub(crate) unsafe extern "system" fn defview_subclass(
         }
         let lv = HWND(lv_raw as *mut c_void);
         let stage = cd.nmcd.dwDrawStage.0;
-        if stage == CDDS_PREPAINT.0 {
-            // Explorer 在 WM_SETREDRAW 恢复后的焦点切换里会直接向桌面列表的窗口 DC 做整屏
-            // 刷新（不经过子类化、每次都不发 ITEMPREPAINT）。这种帧若照常返回
-            // NOTIFYITEMDRAW，ListView 一颗图标都不画 —— 围栏里的快捷方式整片消失。
-            // 改为让 Explorer 走默认绘制（图标照常画），只在 POSTPAINT 把面板盖回
-            // 「归属图标以外的可见区」。
-            let special =
-                std::ptr::eq(windows::Win32::Graphics::Gdi::WindowFromDC(cd.nmcd.hdc).0, lv.0);
-            SPECIAL_WINDOW_DC_FRAME.store(special, Ordering::Release);
-            if special {
-                let snap = load_snap_ui(lv);
-                if let Ok(mut ft) = FRAME_TARGETS.lock() {
-                    ft.clear();
-                }
-                let hdc = cd.nmcd.hdc;
-                // 先把面板像素画到这一帧的窗口 DC 上（POSTPAINT 还会按最终裁剪再盖一遍兜底）。
-                // 这一步必须在默认绘制之前：默认绘制会整屏重画背景与全部图标，若不先把面板画好
-                // 并把面板区域从 DC 裁剪里扣掉，面板像素会被擦成壁纸、等 POSTPAINT 才补回，
-                // 中间那一帧曝光出来就是「放进去/松手后围栏闪一下」。
-                draw_panels(lv, hdc, &snap);
-                // Explorer 默认绘制不走 ITEMPREPAINT，无法逐项裁剪，只能把「默认绘制不得触碰的
-                // 区域」整块从 DC 裁剪里排除（与 ITEMPREPAINT 的逐项规则一一对应）：
-                //   excl = cover                        面板可见区（连同它盖住的非归属桌面图标）
-                //   excl -= keep_holes                  可见归属图标整项保留为洞，由默认绘制画出
-                //   excl |= keep ∩ hidden               归属图标落进隐藏区/折叠区的部分照旧不画
-                //   excl |= blocked                     带隐藏标志 / 被原生排序挪位的归属项整项不画
-                // 洞里的长标签按所属格子裁剪（与 ITEMPREPAINT 的 cell_clip 同算法），
-                // 避免这一帧把 5 行以上的长标签铺到邻居格子上。
-                // POSTPAINT 开头按 CLIP_ACTIVE / SAVED_DC 恢复 DC 后再补画面板。
-                let covered = snap.panel_count > 0 && snap.cover_count > 0;
-                let has_keeps = snap.keep_count > 0;
-                if covered || has_keeps {
-                    let sd = SaveDC(hdc);
-                    if sd != 0 {
-                        let mut wo = POINT::default();
-                        let _ = windows::Win32::Graphics::Gdi::GetWindowOrgEx(hdc, &mut wo);
-                        let excl = if covered {
-                            cover_region(&snap, wo)
-                        } else {
-                            CreateRectRgn(0, 0, 0, 0)
-                        };
-                        let keep_rgn = CreateRectRgn(0, 0, 0, 0);
-                        let blocked = CreateRectRgn(0, 0, 0, 0);
-                        let tmp = CreateRectRgn(0, 0, 0, 0);
-                        let mut any_keep = false;
-                        let mut any_blocked = false;
-                        if !excl.0.is_null() && !keep_rgn.0.is_null() && !blocked.0.is_null() {
-                            for ki in 0..snap.keep_count {
-                                let spec = snap.keep[ki] as usize;
-                                let flag_hidden = snap.keep_hidden_at(ki);
-                                let rect = keep_rect(lv, &snap, ki);
-                                if flag_hidden || rect.is_none() {
-                                    // 整项不该画：非当前页归属图标 / 被原生排序挪走的错位项
-                                    let a = match rect {
-                                        Some(t) => [t.left, t.top, t.right, t.bottom],
-                                        None => snap.keep_rects[ki],
-                                    };
-                                    if a[2] > a[0] && a[3] > a[1] {
-                                        add_rect_rgn_reuse(
-                                            blocked,
-                                            tmp,
-                                            RECT {
-                                                left: a[0] - wo.x,
-                                                top: a[1] - wo.y,
-                                                right: a[2] - wo.x,
-                                                bottom: a[3] - wo.y,
-                                            },
-                                        );
-                                        any_blocked = true;
-                                    }
-                                    continue;
-                                }
-                                let Some(mut t) = rect else { continue };
-                                let cw = snap.keep_cells[ki][0];
-                                let ch = snap.keep_cells[ki][1];
-                                if cw > 0 && ch > 0 && t.bottom > t.top + ch {
-                                    let cell_bottom = t.top + ch;
-                                    let line_h = icon_title_line_h().max(1);
-                                    let label_top = item_label_top(lv, spec)
-                                        .filter(|&lt| lt > t.top && lt < cell_bottom)
-                                        .unwrap_or(cell_bottom - 2 * line_h);
-                                    let lines = ((cell_bottom - label_top) / line_h).max(0);
-                                    let bottom = (label_top + lines * line_h).min(cell_bottom).max(t.top);
-                                    let cx = (t.left + t.right) / 2;
-                                    t = RECT {
-                                        left: cx - cw / 2,
-                                        top: t.top,
-                                        right: cx + cw - cw / 2,
-                                        bottom,
-                                    };
-                                }
-                                if t.right > t.left && t.bottom > t.top {
-                                    add_rect_rgn_reuse(
-                                        keep_rgn,
-                                        tmp,
-                                        RECT {
-                                            left: t.left - wo.x,
-                                            top: t.top - wo.y,
-                                            right: t.right - wo.x,
-                                            bottom: t.bottom - wo.y,
-                                        },
-                                    );
-                                    any_keep = true;
-                                }
-                            }
-                            if any_keep {
-                                // cover 给可见归属项开洞
-                                let _ = CombineRgn(Some(excl), Some(excl), Some(keep_rgn), RGN_DIFF);
-                                // 洞与隐藏区相交的部分加回排除区（折叠 / 卷帘中间态 / 溢出停放行）
-                                if snap.hidden_count > 0 {
-                                    let hidden = hidden_region(&snap, wo);
-                                    if !hidden.0.is_null() {
-                                        let hr = CreateRectRgn(0, 0, 0, 0);
-                                        if !hr.0.is_null() {
-                                            let _ = CombineRgn(
-                                                Some(hr),
-                                                Some(keep_rgn),
-                                                Some(hidden),
-                                                windows::Win32::Graphics::Gdi::RGN_AND,
-                                            );
-                                            let _ = CombineRgn(Some(excl), Some(excl), Some(hr), RGN_OR);
-                                            let _ = DeleteObject(HGDIOBJ(hr.0));
-                                        }
-                                        let _ = DeleteObject(HGDIOBJ(hidden.0));
-                                    }
-                                }
-                            }
-                            if any_blocked {
-                                let _ = CombineRgn(Some(excl), Some(excl), Some(blocked), RGN_OR);
-                            }
-                        }
-                        if !excl.0.is_null() {
-                            let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(hdc, Some(excl), RGN_DIFF);
-                            let _ = DeleteObject(HGDIOBJ(excl.0));
-                        }
-                        if !keep_rgn.0.is_null() {
-                            let _ = DeleteObject(HGDIOBJ(keep_rgn.0));
-                        }
-                        if !blocked.0.is_null() {
-                            let _ = DeleteObject(HGDIOBJ(blocked.0));
-                        }
-                        if !tmp.0.is_null() {
-                            let _ = DeleteObject(HGDIOBJ(tmp.0));
-                        }
-                        SAVED_DC.store(sd, Ordering::Relaxed);
-                        CLIP_ACTIVE.store(true, Ordering::Relaxed);
-                    } else {
-                        CLIP_ACTIVE.store(false, Ordering::Relaxed);
-                    }
-                } else {
-                    CLIP_ACTIVE.store(false, Ordering::Relaxed);
-                }
-                if let Ok(mut g) = SNAP.lock() {
-                    *g = Some(snap);
-                }
-                return LRESULT(ret.0 | CDRF_NOTIFYPOSTPAINT as isize);
-            }
-            // 一帧开始：抓一份一致的隐藏矩形 / 钉子 / 面板快照，整帧绘制都按它来；
-            // 先在同一 DC 上画面板，再把「可见区」设成整帧的全局裁剪区：
-            // 之后 Explorer 画的图标、标签文字、光晕等一律只在面板没盖住的地方出现
-            let snap = load_snap_ui(lv);
-            let hdc = cd.nmcd.hdc;
-            draw_panels(lv, hdc, &snap);
-            if !drive_active()
-                && snap.pin_count == 0
-                && snap.panel_count > 0
-                && GHOST_ANY.load(Ordering::Relaxed)
-            {
-                let expired = GetTickCount64().saturating_sub(GHOST_TICK.load(Ordering::Relaxed)) > GHOST_GRACE_MS;
-                if let Ok(mut gs) = GHOSTS.lock() {
-                    if expired {
-                        gs.clear();
-                        GHOST_ANY.store(false, Ordering::Relaxed);
-                    } else {
-                        for g in gs.iter() {
-                            if !snap.fully_hidden(&g.rect) && !item_selected(lv, g.spec) {
-                                draw_ghost_rect(hdc, g);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Ok(mut ft) = FRAME_TARGETS.lock() {
-                ft.clear();
-            }
-            if let Ok(mut g) = SNAP.lock() {
-                *g = Some(snap);
-            }
-            CLIP_ACTIVE.store(false, Ordering::Relaxed);
-            // 需要逐项回调（钉子平移 / 整项跳过）和整帧结束回调（盖掉漏画的图标、恢复 DC）
-            return LRESULT(ret.0 | CDRF_NOTIFYITEMDRAW as isize | CDRF_NOTIFYPOSTPAINT as isize);
-        }
-        if stage == CDDS_POSTPAINT.0 {
-            let hdc = cd.nmcd.hdc;
-            // Explorer 直接用窗口 DC 做整屏默认绘制（WM_SETREDRAW 恢复后的焦点切换 / 拖放收尾）：
-            // 这一帧不走 ITEMPREPAINT，ListView 会把长文件名按全文换成 5 行以上、越出格子盖住下一行图标。
-            // 这里检测到有归属图标溢出格子时，等这帧结束补一次常规重绘（常规帧由 Explorer 自己把
-            // 标签收成 2 行省略号）——否则长名字会一直压在邻居图标上，直到下次无关刷新。
-            let special_frame = SPECIAL_WINDOW_DC_FRAME.swap(false, Ordering::AcqRel);
-            if CLIP_ACTIVE.swap(false, Ordering::Relaxed) {
-                let s = SAVED_DC.load(Ordering::Relaxed);
-                if s != 0 {
-                    let _ = RestoreDC(hdc, s);
-                }
-            }
-            // Explorer 画标签 / 文字时会另建或重置 DC 裁剪，图标标签可能越过裁剪线画进
-            // 标题栏或面板下面。整帧结束前把「应被面板盖住」的区域再用同一帧的面板
-            // 像素盖一遍，保证任何情况下图标都不会漏到预定的可见区之外。
-            let Some(snap) = snap_shared() else { return ret };
-            if snap.panel_count > 0 && snap.cover_count > 0 {
-                let mut wo = POINT::default();
-                let _ = windows::Win32::Graphics::Gdi::GetWindowOrgEx(hdc, &mut wo);
-                // 面板只遮盖它真正画出来的可见区域（cover）。折叠态面板只有一条标题栏，
-                // 围栏主体区域是开放桌面，绝不能把 hidden 全矩形再刷一遍壁纸（那会把
-                // 其它桌面快捷方式整块抹掉）。
-                let cov = cover_region(&snap, wo);
-                if !cov.0.is_null() {
-                    // 面板还要盖住不归属任何围栏的桌面图标（拖到图标网格上时不能透出来），
-                    // 但归属图标本身必须留在面板之上：把所有归属图标的目标矩形合成一个
-                    // region 后一次性从覆盖区里扣掉，避免每颗图标各分配 / 销毁一个 GDI region
-                    let keep_rgn = CreateRectRgn(0, 0, 0, 0);
-                    let tmp_rgn = CreateRectRgn(0, 0, 0, 0);
-                    if !keep_rgn.0.is_null() {
-                        for ki in 0..snap.keep_count {
-                            if snap.keep_hidden_at(ki) {
-                                // 非当前页围栏的归属图标不可见，不能从面板覆盖区里给它们挖洞
-                                continue;
-                            }
-                            let Some(t) = keep_rect(lv, &snap, ki) else { continue };
-                            add_rect_rgn_reuse(
-                                keep_rgn,
-                                tmp_rgn,
-                                RECT {
-                                    left: t.left - wo.x,
-                                    top: t.top - wo.y,
-                                    right: t.right - wo.x,
-                                    bottom: t.bottom - wo.y,
-                                },
-                            );
-                        }
-                        let _ = CombineRgn(Some(cov), Some(cov), Some(keep_rgn), RGN_DIFF);
-                    }
-                    if !keep_rgn.0.is_null() {
-                        let _ = DeleteObject(HGDIOBJ(keep_rgn.0));
-                    }
-                    if !tmp_rgn.0.is_null() {
-                        let _ = DeleteObject(HGDIOBJ(tmp_rgn.0));
-                    }
-                    let sd = SaveDC(hdc);
-                    let _ = SelectClipRgn(hdc, Some(cov));
-                    draw_panels(lv, hdc, &snap);
-                    if sd != 0 {
-                        let _ = RestoreDC(hdc, sd);
-                    }
-                    let _ = DeleteObject(HGDIOBJ(cov.0));
-                }
-            }
-            if !drive_active() && snap.pin_count > 0 {
-                // 取走而非 clone（拖动每帧 POSTPAINT 都走这里），结束时清空把容量还回去复用
-                let mut targets = match FRAME_TARGETS.lock() {
-                    Ok(mut g) => std::mem::take(&mut *g),
-                    Err(_) => Vec::new(),
-                };
-                if !targets.is_empty() {
-                    let mut fresh: Vec<Ghost> = Vec::with_capacity(targets.len());
-                    let mut captured_specs: Vec<usize> = Vec::with_capacity(targets.len());
-                    for &(spec, rc) in &targets {
-                        if captured_specs.contains(&spec) {
-                            continue;
-                        }
-                        captured_specs.push(spec);
-                        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-                        if w <= 0 || h <= 0 {
-                            continue;
-                        }
-                        let mut px = Vec::with_capacity((w * h) as usize);
-                        if capture_hdc_rect(hdc, rc, &mut px) && has_icon_content(&px) {
-                            fresh.push(Ghost { spec, rect: rc, w, h, px: Arc::new(px) });
-                        }
-                    }
-                    if let Ok(mut gs) = GHOSTS.lock() {
-                        let old_all_hidden = !gs.is_empty() && gs.iter().all(|g| snap.fully_hidden(&g.rect));
-                        // 按项合并：本帧没重画到但仍被钉住的项保留上一帧像素，撤 pins 时才不会漏项闪一下；
-                        // 已经不再钉住的项（如避让结束撤销）立刻从 GHOSTS 移除，不残留旧像素。
-                        gs.retain(|g| !captured_specs.contains(&g.spec) && snap.pin_target(g.spec).is_some());
-                        gs.extend(fresh.into_iter());
-                        if !gs.is_empty() {
-                            GHOST_TICK.store(GetTickCount64(), Ordering::Relaxed);
-                            GHOST_ANY.store(true, Ordering::Relaxed);
-                        } else if old_all_hidden {
-                            GHOST_ANY.store(false, Ordering::Relaxed);
-                        }
-                    }
-                }
-                targets.clear();
-                if let Ok(mut g) = FRAME_TARGETS.lock() {
-                    *g = targets;
-                }
-            }
-            if special_frame {
-                // 窗口 DC 帧的标签排版不可控（长文件名会铺成 5 行以上），钉子绘制也不生效：
-                // 只针对「溢出格子的归属项」「当前钉住项」补一次常规自绘，不做整面重绘
-                let rects = special_frame_fix_rects(lv, &snap);
-                if !rects.is_empty() {
-                    schedule_label_fix(rects);
-                }
-            }
-            return ret;
-        }
-        if stage == CDDS_ITEMPREPAINT.0 {
-            // Explorer 自己决定跳过这一项（例如完全不在无效区里）
-            if ret.0 as u32 & CDRF_SKIPDEFAULT != 0 {
-                return ret;
-            }
-            let Some(snap) = snap_shared() else { return ret };
-            let item = cd.nmcd.rc;
-            if item.right <= item.left || item.bottom <= item.top {
-                return ret;
-            }
-            let spec = cd.nmcd.dwItemSpec;
-            // CDIS_SELECTED：选中高亮由 Explorer 独立图层按项的真实位置绘制，不跟随
-            // 钉住绘制时的 DC 原点平移；选中项不截定格像素（否则浮窗会盖掉高亮/漏出边缘竖条）
-            let selected = cd.nmcd.uItemState.0 & 0x0000_0001 != 0;
-            // 非当前桌面页围栏的归属图标：整项不画（靠逐项标志位隐藏，不再依赖几何隐藏矩形，
-            // 这样跨页围栏位置重叠时不会把当前页围栏的图标一并裁掉）
-            if snap.is_keep_hidden(spec) || snap.is_keep_displaced(spec) {
-                return LRESULT(ret.0 | CDRF_SKIPDEFAULT as isize);
-            }
-            // 这一项马上会被重画（无论是否钉住）：先撤掉它的旧定格像素，避免拖拽期间
-            // 某一帧该图标被裁掉（完全藏进折叠条 / 面板下）后，旧像素还被 WM_PAINT 补回屏幕上。
-            // 若钉住且可见，下面的 FRAME_TARGETS 会在 POSTPAINT 用这一帧的新像素重新登记。
-            if GHOST_ANY.load(Ordering::Relaxed)
-                && let Ok(mut gs) = GHOSTS.lock() {
-                    gs.retain(|g| g.spec != spec);
-                    if gs.is_empty() {
-                        GHOST_ANY.store(false, Ordering::Relaxed);
-                    }
-                }
-            // 拖动 / 缩放围栏期间：把这一项画在「钉住的目标位置」上（关闭图标移动补间）。
-            // 进程内位置驱动模式下真实位置已由驱动逐帧推进，pins 不再生效，整套定格像素退役。
-            let (mut dx, mut dy) = (0i32, 0i32);
-            let mut pinned = false;
-            if !drive_active()
-                && let Some((tx, ty)) = snap.pin_target(spec)
-            {
-                pinned = true;
-                let mut pt = POINT::default();
-                let r = SendMessageW(
-                    lv,
-                    LVM_GETITEMPOSITION,
-                    Some(WPARAM(spec)),
-                    Some(LPARAM(&mut pt as *mut POINT as isize)),
-                )
-                .0;
-                if r != 0 {
-                    dx = tx - pt.x;
-                    dy = ty - pt.y;
-                }
-            }
-            // 只给「真正被钉子平移、且目标位置未被面板遮掉」的项截取定格像素：
-            // 目标区与面板相交的非归属项会被面板盖住一部分，截下来的混合像素贴在桌面最上层
-            // 就会变成一块没有标签的色块（蓝方块残影的来源）。
-            let target_rect = shift_rect(item, dx, dy);
-            if pinned
-                && !selected
-                && (dx != 0 || dy != 0)
-                && !snap.fully_hidden(&target_rect)
-                && (snap.is_kept(spec) || !snap.intersects_cover(&target_rect))
-                && let Ok(mut ft) = FRAME_TARGETS.lock()
-            {
-                ft.push((spec, target_rect));
-            }
-            if snap.is_kept(spec) && snap.fully_hidden(&shift_rect(item, dx, dy)) {
-                // 归属图标整块落在围栏的隐藏区里（折叠态 / 卷帘未盖到的部分）：整项跳过。
-                // 非归属的普通桌面图标不受隐藏区约束 —— 折叠态围栏只有一条标题栏，
-                // 主体区域是开放桌面，其它快捷方式必须照常显示。
-                return LRESULT(ret.0 | CDRF_SKIPDEFAULT as isize);
-            }
-            let rect = shift_rect(item, dx, dy);
-            if !snap.is_kept(spec) && snap.fully_covered(&rect) {
-                // 不属于任何围栏的桌面图标整块落在面板下面：不画（面板是容器，盖住身后的桌面图标）
-                return LRESULT(ret.0 | CDRF_SKIPDEFAULT as isize);
-            }
-            if !snap.is_kept(spec) && snap.intersects_cover(&rect) {
-                // 非归属图标只有一部分压在面板上：绝不能整项照画 —— Explorer 会把标签文字重置裁剪后
-                // 画到面板上，又被 POSTPAINT 的「归属图标保留洞」挡在覆盖之外，结果面板里透出半截
-                // 别的图标文字。这里把面板区域从 DC 裁剪里扣掉，只画露在面板外面的部分。
-                let hdc = cd.nmcd.hdc;
-                let saved = SaveDC(hdc);
-                if saved != 0 {
-                    let mut wo = POINT::default();
-                    let _ = windows::Win32::Graphics::Gdi::GetWindowOrgEx(hdc, &mut wo);
-                    let cov = cover_region(&snap, wo);
-                    if !cov.0.is_null() {
-                        let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(hdc, Some(cov), RGN_DIFF);
-                        let _ = DeleteObject(HGDIOBJ(cov.0));
-                        SAVED_DC.store(saved, Ordering::Relaxed);
-                        CLIP_ACTIVE.store(true, Ordering::Relaxed);
-                        return LRESULT(ret.0 | CDRF_NOTIFYPOSTPAINT as isize);
-                    }
-                    let _ = RestoreDC(hdc, saved);
-                }
-            }
-            // 归属图标只有一部分落在隐藏区（卷帘展开 / 收起中途跨过裁剪线的行、以及拖拽中被
-            // 钉住平移的图标）：整项照画会把标签画到标题条外、图标叠在面板上，整项跳过又会让
-            // 还该露出的半截突然消失。按 hidden 把 DC 裁剪扣掉，只画标题条上方的可见部分。
-            let partial_hidden = snap.is_kept(spec) && snap.intersects_hidden(&rect);
-            let pinned_shift = dx != 0 || dy != 0;
-            // 归属图标的长文件名标签：Explorer 按全文换很多行（5 行以上），超出 91px 格子高度
-            // 直接盖住下一行图标（标签矩形随文字变高，LVM_GETITEMRECT 的整项矩形也跟着超出）。
-            // 把该项绘制裁剪到自己的格子里，标签只保留能完整放下的行数（逐项裁剪
-            // rcIconClipped），避免长名字压住邻居。
-            let mut cell_clip: Option<RECT> = None;
-            if let Some((cw, ch)) = snap.keep_cell(spec)
-                && cw > 0
-                && ch > 0
-            {
-                let cell_bottom = item.top + ch;
-                if item.bottom > cell_bottom {
-                    let line_h = icon_title_line_h().max(1);
-                    let label_top = item_label_top(lv, spec)
-                        .filter(|&t| t > item.top && t < cell_bottom)
-                        .unwrap_or(cell_bottom - 2 * line_h);
-                    let lines = ((cell_bottom - label_top) / line_h).max(0);
-                    let bottom = (label_top + lines * line_h).min(cell_bottom).max(item.top);
-                    // 水平以项矩形中心（= 图标本体水平中心）对称裁到格子宽度：
-                    // item.left 是 Explorer 项矩形左边，不等于围栏格子左边，直接用
-                    // item.left + cell_w 会随 spacing_scale 左右偏移
-                    let cx = (item.left + item.right) / 2;
-                    cell_clip = Some(RECT {
-                        left: cx - cw / 2,
-                        top: item.top,
-                        right: cx + cw - cw / 2,
-                        bottom,
-                    });
-                }
-            }
-            if !partial_hidden && !pinned_shift && cell_clip.is_none() {
-                // 不需要裁剪也不需要平移：完全不干预 Explorer 的绘制
-                return ret;
-            }
-            let hdc = cd.nmcd.hdc;
-            let saved = SaveDC(hdc);
-            if saved == 0 {
-                return ret;
-            }
-            if pinned_shift {
-                // 平移 DC 原点：图标和文字整体画到目标位置。Explorer 内部的补间仍在进行，
-                // 但每一帧都按「目标 - 当前实际位置」重新算偏移，所以看起来纹丝不动地跟着面板。
-                let mut vo = POINT::default();
-                let _ = GetViewportOrgEx(hdc, &mut vo);
-                let _ = SetViewportOrgEx(hdc, vo.x + dx, vo.y + dy, None);
-            }
-            // 设备坐标偏移 = 视口原点 - 窗口原点（钉子平移后视口原点已包含 dx/dy）
-            let mut vo_now = POINT::default();
-            let mut wo_now = POINT::default();
-            let _ = GetViewportOrgEx(hdc, &mut vo_now);
-            let _ = windows::Win32::Graphics::Gdi::GetWindowOrgEx(hdc, &mut wo_now);
-            let dev_x = vo_now.x - wo_now.x;
-            let dev_y = vo_now.y - wo_now.y;
-            if partial_hidden {
-                let hr = hidden_region(&snap, POINT { x: -dev_x, y: -dev_y });
-                if !hr.0.is_null() {
-                    let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(hdc, Some(hr), RGN_DIFF);
-                    let _ = DeleteObject(HGDIOBJ(hr.0));
-                }
-            }
-            if let Some(cell) = cell_clip {
-                let rgn = CreateRectRgn(
-                    cell.left + dev_x,
-                    cell.top + dev_y,
-                    cell.right + dev_x,
-                    cell.bottom + dev_y,
-                );
-                if !rgn.0.is_null() {
-                    let _ = windows::Win32::Graphics::Gdi::ExtSelectClipRgn(
-                        hdc,
-                        Some(rgn),
-                        windows::Win32::Graphics::Gdi::RGN_AND,
-                    );
-                    let _ = DeleteObject(HGDIOBJ(rgn.0));
-                }
-            }
-            SAVED_DC.store(saved, Ordering::Relaxed);
-            CLIP_ACTIVE.store(true, Ordering::Relaxed);
-            return LRESULT(ret.0 | CDRF_NOTIFYPOSTPAINT as isize);
-        }
-        if stage == CDDS_ITEMPOSTPAINT.0 {
-            // 这一项画完：恢复 DC 原点，避免影响下一项和选择框等后续绘制
-            if CLIP_ACTIVE.swap(false, Ordering::Relaxed) {
-                let _ = RestoreDC(cd.nmcd.hdc, SAVED_DC.load(Ordering::Relaxed));
-            }
-            return ret;
+        match stage {
+            s if s == CDDS_PREPAINT.0 => return cd_prepaint(lv, cd, ret),
+            s if s == CDDS_POSTPAINT.0 => return cd_postpaint(lv, cd, ret),
+            s if s == CDDS_ITEMPREPAINT.0 => return cd_item_prepaint(lv, cd, ret),
+            s if s == CDDS_ITEMPOSTPAINT.0 => return cd_item_postpaint(cd, ret),
+            _ => {}
         }
         ret
     }
@@ -836,7 +811,8 @@ pub(crate) unsafe fn point_hidden(x: i32, y: i32) -> bool {
 /// 子类化桌面 SysListView32（HitTestedItem）：
 /// - `WM_NCHITTEST`：落在隐藏区域的点击对列表视图「透明」，让给下面的桌面/围栏；
 /// - `LVM_HITTEST`：Explorer 自己做命中测试（悬停提示、OLE 拖放落点等）时，
-///   隐藏区域内的图标一律视为「没点到」，避免把文件拖到看不见的图标上。
+///   隐藏区域内的图标一律视为「没点到」，避免把文件拖到看不见的图标上；
+/// - `WM_SETCURSOR`：按主程序发布的形状（`SharedState.hover_cursor`）设置缩放 / 移动光标。
 pub(crate) unsafe extern "system" fn listview_subclass(
     hwnd: HWND,
     msg: u32,
@@ -851,7 +827,13 @@ pub(crate) unsafe extern "system" fn listview_subclass(
         let drive_kick = DRIVE_KICK_MSG_ID.load(Ordering::Acquire);
         if drive_kick != 0 && msg == drive_kick {
             drive_tick(hwnd);
+            bulk_tick(hwnd);
             return LRESULT(0);
+        }
+        // 面板区域的点击经点穿的桌面列表落到 DefView / 列表自身：悬停缩放边时在这里按主程序
+        // 发布的形状设置光标（光标所有者是本线程，主程序线程 SetCursor 不生效）
+        if msg == WM_SETCURSOR && apply_shared_hover_cursor() {
+            return LRESULT(1);
         }
         let ret = DefSubclassProc(hwnd, msg, wparam, lparam);
         if msg == 0x000B {
@@ -966,7 +948,13 @@ pub(crate) unsafe fn try_subclass() {
         }
         let ok_dv = SetWindowSubclass(dv, Some(defview_subclass), 1, 0).as_bool();
         let ok_lv = SetWindowSubclass(lv, Some(listview_subclass), 2, 0).as_bool();
-        INSTALLED.store(ok_dv && ok_lv, Ordering::Release);
+        let ok = ok_dv && ok_lv;
+        INSTALLED.store(ok, Ordering::Release);
+        if ok {
+            // 子类化挂上后整面无效化一次：虚拟列表可能已缓存了挂载前取到的项状态（含箭头 overlay 位），
+            // 强制重新向 DefView 发 LVN_GETDISPINFO，隐藏箭头立刻对已缓存项生效
+            sync_hide_state(lv);
+        }
     }
 }
 

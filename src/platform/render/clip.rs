@@ -348,7 +348,7 @@ pub(crate) fn push_visual_clip() {
 }
 
 /// 绘制钩子从「不可用（窗口自绘 / region 裁剪降级）」切换到「可用」时，
-/// 把所有围栏的面板帧、裁剪、归属完整重新发布一次，让显示方式无感切换。
+/// 把所有围栏的面板几何、裁剪、归属完整重新发布一次，让显示方式无感切换。
 pub(crate) unsafe fn republish_panels() {
     if let Ok(mut last) = ICON_VISUAL.lock() {
         *last = vec![(i32::MIN, 0, 0, 0)];

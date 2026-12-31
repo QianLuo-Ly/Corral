@@ -10,7 +10,9 @@
 //!
 //! 做法：在 `defview_subclass` 里子类化 DefView，先让 Explorer 自己的 DefView 处理完通知，
 //! 再把返回数据里 `NMLVDISPINFOW.item.state` 的 `0xF00` 位清掉。
-//! 不改任何项的真实状态：关闭开关、Corral 退出或被强杀（心跳过期）后过滤自动失效。
+//! 不改任何项的真实状态：钩子默认隐藏箭头；只有共享状态里记录了用户在设置里明确关闭
+//! （`hide_arrows == 0`）时才放行。过滤不看心跳 / 写入方是否存活 —— Corral 退出、被强杀
+//! 甚至还没启动时都保持最近一次的配置，桌面不会重新冒出小箭头；共享内存尚未建立时按默认隐藏。
 //!
 //! 注意：虚拟列表会把「已经拿到的项数据」缓存在内部，只重绘不会重新向 DefView 要状态。
 //! 所以开关状态一变化（开始隐藏 / 恢复显示）必须整面无效化桌面列表，强制所有项重新
@@ -45,13 +47,18 @@ unsafe fn link_bits() -> u32 {
     }
 }
 
-/// 当前是否应隐藏快捷方式箭头：共享内存要求隐藏且 Corral 仍在工作（心跳新鲜）
+/// 当前是否应隐藏快捷方式箭头：
+/// - 共享状态还没建立（Explorer 刚启动、Corral 还没初始化）→ 默认隐藏；
+/// - 共享状态有效 → 以里面最后一次写入的配置为准（0 = 用户在设置里关闭了隐藏）。
+/// 故意不看心跳 / owner 是否存活：Corral 退出、被强杀乃至尚未启动时都沿用最近一次的设置，
+/// 避免箭头在退出 / 启动空档里冒出来。
 pub(crate) unsafe fn hide_arrows_active() -> bool {
     unsafe {
         let p = shared_ptr();
-        !p.is_null()
-            && shared_fresh()
-            && std::ptr::read_volatile(std::ptr::addr_of!((*p).hide_arrows)) != 0
+        if p.is_null() {
+            return true;
+        }
+        std::ptr::read_volatile(std::ptr::addr_of!((*p).hide_arrows)) != 0
     }
 }
 

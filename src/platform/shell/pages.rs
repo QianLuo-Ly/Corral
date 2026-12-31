@@ -22,7 +22,7 @@ pub(crate) unsafe fn switch_active_page(page_id: u32) -> bool {
         PENDING_DESKTOP.store(false, Ordering::Relaxed);
         HOVER_TITLE.store(0, Ordering::Relaxed);
         ROLLUP_OPEN.store(0, Ordering::Relaxed);
-        HOVER_CURSOR.store(0, Ordering::Relaxed);
+        clear_hover_cursor();
         kill_cursor_timer();
         if let Ok(mut t) = TITLE_CLICK.lock() {
             t.id = 0;

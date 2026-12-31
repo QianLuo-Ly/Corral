@@ -5,7 +5,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
@@ -83,6 +83,8 @@ pub(crate) const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 14;
 pub(crate) const WM_APP_PRESS_SNAPSHOT: u32 = WM_APP + 15;
 /// 调试：`corral.exe --hover <id|0>` 模拟悬停贴顶围栏（录屏验证卷帘动画，不产生真实输入）
 pub(crate) const WM_APP_DEBUG_HOVER: u32 = WM_APP + 16;
+/// 调试：模拟「鼠标悬停在围栏标题栏上」（wparam = 围栏 id，0 = 移开），用于验证悬停控件
+pub(crate) const WM_APP_DEBUG_HOVER_TITLE: u32 = WM_APP + 26;
 /// 调试：`corral.exe --nudge <id> <dx> <dy> <ms>` 模拟一次围栏拖动（录屏验证图标跟随）
 pub(crate) const WM_APP_DEBUG_NUDGE: u32 = WM_APP + 17;
 /// 请围栏窗口弹出标题重命名框（从低层鼠标/键盘钩子投递，避免在钩子回调里直接建窗口）
@@ -114,8 +116,6 @@ pub(crate) const TIMER_CURSOR: usize = 8;
 pub(crate) const TIMER_ROLLUP: usize = 9;
 /// 缩放换行图标补间帧驱动（托盘窗口级，仅补间期间运行）
 pub(crate) const TIMER_REFLOW: usize = 10;
-/// 面板双缓冲占满时推迟的刷新重投（托盘窗口级，仅在推迟期间短暂运行）
-pub(crate) const TIMER_REFRESH_RETRY: usize = 11;
 /// 后台桌面 I/O 回执因 App 正被借用而暂存时的短延时重试（20ms 一次性）
 pub(crate) const TIMER_DESK_IO_RETRY: usize = 12;
 /// 启动时桌面图标层尚未就绪（开机自启早于 explorer / 登出重登）时的延迟接入重试（线程级，1s 一拍，接入后停掉）
@@ -291,3 +291,50 @@ pub(crate) fn refresh_locked_flag(fences: &[crate::config::FenceConfig]) {
         HOVER_TITLE.store(0, Ordering::Relaxed);
     }
 }
+
+// ---- 定时器 / 钩子句柄 / 观察窗状态 ----
+
+/// 15ms 光标维持定时器是否在跑（仅在鼠标悬停缩放边时需要；空闲不唤醒）
+pub(crate) static CURSOR_TIMER_ON: AtomicBool = AtomicBool::new(false);
+/// 卷帘动画帧定时器是否在跑（仅动画期间运行；空闲不唤醒）
+pub(crate) static ROLLUP_TIMER_ON: AtomicBool = AtomicBool::new(false);
+/// 当前安装的低层鼠标钩子句柄（看门狗重装与管理）
+pub(crate) static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// 低层键盘钩子句柄（右键拖框期间截获 ESC；退出时摘掉）
+pub(crate) static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// 线程级定时器 id（SetTimer(NULL, …) 的返回值，消息循环按它分派）：桌面同步 / 看门狗 / 延迟接入
+pub(crate) static SYNC_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static WATCHDOG_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static ATTACH_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
+/// 右键桌面菜单出现后的排序警戒窗口：右键「排序方式」后短时高频预检，
+/// 把 Explorer 原生排序造成的中间乱排从最长 1.5s 压到约 120ms，平时仍保持低频不耗 CPU。
+pub(crate) const SORT_WATCH_MS: u64 = 8000;
+pub(crate) const SORT_FAST_INTERVAL_MS: u32 = 120;
+pub(crate) const SORT_IDLE_INTERVAL_MS: u32 = 1500;
+pub(crate) static SORT_WATCH_AT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SYNC_INTERVAL_MS: AtomicU32 = AtomicU32::new(SORT_IDLE_INTERVAL_MS);
+
+/// 桌面图标增删后的短高频同步窗口：覆盖「删除/新建后两拍确认 + 重排」，
+/// 过期自动回落 1500ms 低频，不增加常驻 CPU 开销。
+pub(crate) const DESK_CHANGE_WATCH_MS: u64 = 900;
+/// 图标拖放松手后的快速观察窗（毫秒）：拖入回收站的删除由 Explorer 异步完成（可能 1s 以上），
+/// 松手即切到 60ms 预检节拍并持续数秒，即使 DLL 的桌面增删通知漏发 / 被落位复核窗口挡住，
+/// 定时预检也能按图标数变化立刻触发同步重排，不必掉回 1500ms 兜底轮询。
+/// 必须比 `app::sync` 的 `RECYCLE_HOLD_MS`（4000ms）长：删除被取消 / 失败时，等待名单到期
+/// 要在观察窗内被预检发现并完成收尾，否则会掉回 1500ms 节拍白等一两秒才归位。
+pub(crate) const DROP_WATCH_MS: u64 = 4500;
+/// 增删事件窗口内的同步节拍：两拍确认 + 补位起身要快，过期回落 120ms
+pub(crate) const DESK_CHANGE_FAST_INTERVAL_MS: u32 = 60;
+pub(crate) static DESK_CHANGE_WATCH_AT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DROP_WATCH_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// 下一次轻量预检无条件升级为全量读取：桌面事件不改变图标数量时（如重命名结束）用，
+/// 数量没变但名字变了，只有读回图标列表才能按新名字重排
+pub(crate) static DESK_FULL_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// 看门狗定时器周期：钩子丢失检测 / 残留按下态清理 / 重连兜底。空闲时也常驻，
+/// 500ms 一拍（原来 200ms）足以在 1.2s 内发现被系统摘掉的钩子，同时空闲唤醒少一半
+pub(crate) const WATCHDOG_INTERVAL_MS: u32 = 500;
+
+/// 看门狗上一次看到的光标位置与变化时刻
+pub(crate) static WATCHDOG_STATE: Mutex<(i32, i32, u64)> = Mutex::new((i32::MIN, i32::MIN, 0));
+

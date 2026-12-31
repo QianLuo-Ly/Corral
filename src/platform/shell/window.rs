@@ -1,26 +1,4 @@
 use crate::platform::*;
-/// 把 a.frames 里的整块画布 blit 到目标 DC（WM_PAINT 与 WM_PRINTCLIENT 共用）
-unsafe fn blit_frame(hdc: HDC, fw: usize, fh: usize, data: &[u32]) {
-    unsafe {
-        let bmi = bmi_32bpp(fw as i32, fh as i32);
-        let _ = StretchDIBits(
-            hdc,
-            0,
-            0,
-            fw as i32,
-            fh as i32,
-            0,
-            0,
-            fw as i32,
-            fh as i32,
-            Some(data.as_ptr() as *const c_void),
-            &bmi,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-    }
-}
-
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -36,38 +14,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                 }
             }
+            // 窗口销毁：释放它名下的交换链（删围栏 / Explorer 重启 / 退出都会走到这里）
+            WM_NCDESTROY => {
+                forget_presenter(hwnd);
+            }
             WM_PAINT => {
-                // 挂载态面板由 explorer 绘制钩子在对面 ListView 同一次绘制里画出（不在本窗口画）；
-                // 只有在钩子不可用 / 围栏超大退回兜底时 a.frames 里才有帧，这里负责画出来。
-                // 注意：跨进程 COM 调用（读图标位置等）会在主线程里泵消息，WM_PAINT 可能在
-                // App 正被可变借用时重入 —— 这里一律用 try_borrow，借不到就只把绘制区验证掉。
+                // 挂载态面板像素由 D3D11 交换链呈现（present.rs），GDI 绘制在这里不参与合成：
+                // 只需把更新区验证掉，避免 DefWindowProc 反复发 WM_PAINT。独立模式走
+                // UpdateLayeredWindow（refresh 里的 present()），同样不需要在这里画画。
+                // 注意：跨进程 COM 调用会在主线程泵消息，WM_PAINT 可能在 App 正被可变借用时重入，
+                // 所以这里一律用 try_borrow 判挂载态。
                 let mounted = app::app().try_borrow().map(|a| a.desk.is_some()).unwrap_or(true);
                 if mounted {
                     let mut ps = PAINTSTRUCT::default();
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    // 直接借帧缓存 blit，不 clone 整块像素
-                    if let Ok(a) = app::app().try_borrow() {
-                        if let Some(id) = a.id_by_hwnd(hwnd.0 as isize) {
-                            if let Some(fr) = a.frames.get(&id) {
-                                blit_frame(hdc, fr.w, fr.h, &fr.data);
-                            }
-                        }
-                    }
+                    let _ = BeginPaint(hwnd, &mut ps);
                     let _ = EndPaint(hwnd, &ps);
                     return LRESULT(0);
                 }
-            }
-            // PrintWindow / 截图工具走 WM_PRINTCLIENT：把兜底画布同样画到给定 DC
-            WM_PRINTCLIENT => {
-                let hdc = HDC(wparam.0 as *mut c_void);
-                if let Ok(a) = app::app().try_borrow() {
-                    if let Some(id) = a.id_by_hwnd(hwnd.0 as isize) {
-                        if let Some(fr) = a.frames.get(&id) {
-                            blit_frame(hdc, fr.w, fr.h, &fr.data);
-                        }
-                    }
-                }
-                return LRESULT(0);
             }
             WM_ERASEBKGND => {
                 let mounted = app::app().try_borrow().map(|a| a.desk.is_some()).unwrap_or(true);
@@ -268,6 +231,10 @@ pub fn run() -> Result<()> {
         // 保持纯窗口模式但开 1s 一拍的延迟接入重试，explorer 就绪后由 reattach_desktop 自动接管
         if has_desk {
             install_desk_runtime();
+            // 首次接管：读桌面图标并摆放归属图标都交给后台 desk-io 线程（异步）。
+            // 主线程启动路径绝不阻塞等 explorer 的 Shell 视图 / 跨进程读；后台读回后
+            // 经 WM_APP_DESK_IO 应用并刷新全部围栏（初始同步会给所有围栏标脏）。
+            sync_and_redraw(true, None);
         } else {
             log_warn!("桌面图标层尚未就绪，暂以纯窗口模式运行，等待 Explorer 就绪后自动接入");
             start_attach_timer();
@@ -286,6 +253,8 @@ pub fn run() -> Result<()> {
                     tick_hover_watchdog();
                     // Explorer 重启后桌面窗口失效：自动重连并重建围栏窗口（内部限频 1s）
                     reattach_desktop();
+                    // 启动早期经 explorer 内 DLL 进程内落位的图标移动队列（200ms 一拍）
+                    crate::platform::pump_bulk_moves();
                     // 绘制钩子刚变为可用（explorer 首次加载新 DLL 可能被杀软扫描拖慢）：
                     // 立刻把面板 / 裁剪 / 归属重新完整发布一次，结束窗口自绘降级，避免带着降级渲染操作
                     crate::dock::check_ready();

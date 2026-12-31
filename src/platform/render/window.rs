@@ -54,37 +54,44 @@ pub(crate) unsafe fn create_fence_window(f: &FenceConfig) -> Result<HWND> {
         };
 
         if mounted {
-            // 挂载态：面板由 explorer 里的绘制钩子在桌面 ListView 的同一次绘制里画出来
-            // 绘制钩子，和图标同一帧原子呈现；
-            // 围栏窗口本身完全透明、不参与绘制，只作为消息宿主（鼠标 / 兜底自绘）。
-            // Win11 24H2+ raised desktop：必须以 WS_CHILD + 父窗口 Progman 直接创建，
-            // Z 序插在 DefView 正下方（壁纸之上）。
+            // 挂载态：围栏窗口自己就是面板。Windows 11 24H2+「抬升桌面」下 Progman 没有重定向
+            // 表面（WS_EX_NOREDIRECTIONBITMAP），GDI 子窗口不会被合成：必须以 WS_EX_LAYERED
+            // 子窗口挂在 Progman 下、Z 序插在 DefView 正下方（壁纸之上），并用 D3D11 交换链
+            // 提交面板像素（见 present.rs）；DefView 是分层透明窗口且位于本窗口之上，Explorer
+            // 绘制的真实桌面图标直接叠在面板上面。窗口高度只覆盖当前可见高度 vis_h，面板未
+            // 展开的部分直接露出桌面本身；钩子只负责让面板身后的非归属图标、折叠隐藏行与跨页
+            // 图标不画，并处理点击穿透。
+            // 注意：不能直接以 WS_CHILD|WS_EX_LAYERED 创建（无重定向表面的父窗口会拒绝），
+            // 先建顶层 popup 再 SetParent 过去。
             let (host, defview, ho) = {
                 let a = app::app().borrow();
                 let d = a.desk.as_ref().unwrap();
                 (d.host, d.defview, a.host_origin)
             };
-            let full_h = f.h + SHADOW_PAD * 2;
-            // 非当前页围栏也要建窗口（作消息宿主），但创建时保持隐藏，等切到它所在页再显示
-            let style = if page_hidden { WS_CHILD } else { WS_CHILD | WS_VISIBLE };
+            // 初始高度取当前折叠态的显示高度（展开态 = h，折叠态 = 标题条），refresh 会按实际可见高度校正
+            let init_h = f.display_h().max(TITLE_H);
+            // 非当前页围栏也要建窗口，但创建时保持隐藏，等切到它所在页再显示
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class_name(),
                 PCWSTR(title.as_ptr()),
-                style,
-                sx - ho.0,
-                sy - ho.1,
+                WS_POPUP,
+                sx,
+                sy,
                 win_w,
-                full_h,
-                Some(host),
+                init_h,
+                None,
                 None,
                 Some(hinst),
                 None,
             )
             .map_err(|e| anyhow!("CreateWindowExW 失败: {e}"))?;
-            // 先登记句柄：WM_PAINT 要靠它反查围栏 id
+            // 分层窗口不调用 SetLayeredWindowAttributes 不会显示；alpha=255 是交换链呈现的前提
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            // 先登记句柄：WM_* 回调要靠它反查围栏 id
             app::app().borrow_mut().hwnds.insert(f.id, hwnd.0 as isize);
-            let _ = SetWindowPos(hwnd, Some(defview), sx - ho.0, sy - ho.1, win_w, full_h, SWP_NOACTIVATE);
+            let _ = SetParent(hwnd, Some(host));
+            let _ = SetWindowPos(hwnd, Some(defview), sx - ho.0, sy - ho.1, win_w, init_h, SWP_NOACTIVATE);
             if !page_hidden {
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
             }
@@ -166,7 +173,6 @@ pub(crate) unsafe fn apply_quick_hide_display() {
                 tab_hidden_ids.contains(&f.id),
             ) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
-                app::app().borrow_mut().frames.remove(&f.id);
                 crate::dock::remove_panel(f.id);
             } else if covering {
                 // 排除项：保持可见（若此前意外隐藏）

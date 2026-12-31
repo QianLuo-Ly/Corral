@@ -23,7 +23,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, EndPaint, FillRect, GetDC, GetStockObject, GetTextMetricsW, HBRUSH, HDC, HFONT,
     HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkColor,
-    SetTextColor, SetWindowRgn, SRCCOPY, StretchDIBits, TEXTMETRICW, UpdateWindow,
+    SetTextColor, SetWindowRgn, StretchDIBits, TEXTMETRICW, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -52,22 +52,24 @@ pub(crate) use overlay::draft::{
 pub(crate) use overlay::rename::{rename_host_class, rename_host_proc, show_rename};
 pub(crate) use render::{
     apply_fence_scroll, apply_quick_hide_display, bump_wall_epoch, clear_icon_clipping,
-    create_fence_window, ensure_mounted_zorder, forget_fence, finish_fence_drag, refresh_by_id,
-    republish_panels, reset_caches as reset_render_caches, show_panels, sync_and_redraw,
-    take_pending_refreshes, toggle_icons, update_icon_clipping,
+    create_fence_window, ensure_mounted_zorder, forget_fence, forget_presenter, forget_presenters,
+    finish_fence_drag, refresh_by_id, republish_panels, reset_caches as reset_render_caches,
+    show_panels, sync_and_redraw, toggle_icons, update_icon_clipping,
 };
 pub(crate) use rollup::{
-    apply_rollup_hover, set_edge_cursor, set_move_cursor, tick_rollup_anims, update_rollup, ROLLUP_PIN,
+    apply_rollup_hover, clear_hover_cursor, set_edge_cursor, set_move_cursor, tick_rollup_anims, update_rollup,
+    ROLLUP_PIN,
 };
 pub(crate) use reflow::{kill_reflow_timer, tick_reflow_anims};
 pub(crate) use shell::hooks::{keyboard_hook, mouse_hook};
 pub(crate) use overlay::highlight::{
     apply_drop_highlight, hide_drop_highlight, update_drop_highlight,
 };
+pub(crate) use overlay::confirm::{confirm_active, confirm_delete_fence};
 pub(crate) use overlay::quickhide::{close_quick_hide_hint, show_quick_hide_hint};
+pub(crate) use shell::attach::{reattach_desktop, retry_desktop_view};
 pub(crate) use shell::tray::{
-    autostart_enabled, create_tray_window, exit_app, reattach_desktop, retry_desktop_view,
-    selection_class, set_autostart,
+    autostart_enabled, create_tray_window, exit_app, selection_class, set_autostart,
 };
 pub(crate) use shell::menu::{
     activate_menu_host, exec_cmd, finish_pending_fence, restore_menu_host, show_create_menu,
@@ -113,6 +115,7 @@ pub(crate) use desk_io::{
     desk_io_owned_check, desk_io_request_press_snapshot, desk_io_request_sync, handle_desk_io,
     press_snapshot_pending,
     reset_desk_io,
+    pump_bulk_moves,
 };
 
 // 子模块路径别名：外部仍按 `platform::portal` / `platform::quickhide` / `platform::peek` / `platform::rename` 访问
@@ -250,26 +253,6 @@ pub(crate) fn snap_disabled() -> bool {
     }
 }
 
-/// 15ms 光标维持定时器是否在跑（仅在鼠标悬停缩放边时需要；空闲不唤醒）
-static CURSOR_TIMER_ON: AtomicBool = AtomicBool::new(false);
-/// 卷帘动画帧定时器是否在跑（仅动画期间运行；空闲不唤醒）
-static ROLLUP_TIMER_ON: AtomicBool = AtomicBool::new(false);
-/// 当前安装的低层鼠标钩子句柄（看门狗重装与管理）
-static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
-/// 低层键盘钩子句柄（右键拖框期间截获 ESC；退出时摘掉）
-static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
-/// 线程级定时器 id（SetTimer(NULL, …) 的返回值，消息循环按它分派）：桌面同步 / 看门狗 / 延迟接入
-static SYNC_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
-static WATCHDOG_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
-static ATTACH_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
-/// 右键桌面菜单出现后的排序警戒窗口：右键「排序方式」后短时高频预检，
-/// 把 Explorer 原生排序造成的中间乱排从最长 1.5s 压到约 120ms，平时仍保持低频不耗 CPU。
-const SORT_WATCH_MS: u64 = 8000;
-const SORT_FAST_INTERVAL_MS: u32 = 120;
-const SORT_IDLE_INTERVAL_MS: u32 = 1500;
-static SORT_WATCH_AT: AtomicU64 = AtomicU64::new(0);
-static SYNC_INTERVAL_MS: AtomicU32 = AtomicU32::new(SORT_IDLE_INTERVAL_MS);
-
 /// 右键抬起时开启排序警戒窗口（低层钩子里只写一个时间戳，零开销）
 pub(crate) fn begin_sort_watch() {
     unsafe {
@@ -295,23 +278,6 @@ pub(crate) fn settle_sort_watch() {
         }
     }
 }
-
-/// 桌面图标增删后的短高频同步窗口：覆盖「删除/新建后两拍确认 + 重排」，
-/// 过期自动回落 1500ms 低频，不增加常驻 CPU 开销。
-const DESK_CHANGE_WATCH_MS: u64 = 900;
-/// 图标拖放松手后的快速观察窗（毫秒）：拖入回收站的删除由 Explorer 异步完成（可能 1s 以上），
-/// 松手即切到 60ms 预检节拍并持续数秒，即使 DLL 的桌面增删通知漏发 / 被落位复核窗口挡住，
-/// 定时预检也能按图标数变化立刻触发同步重排，不必掉回 1500ms 兜底轮询。
-/// 必须比 `app::sync` 的 `RECYCLE_HOLD_MS`（4000ms）长：删除被取消 / 失败时，等待名单到期
-/// 要在观察窗内被预检发现并完成收尾，否则会掉回 1500ms 节拍白等一两秒才归位。
-const DROP_WATCH_MS: u64 = 4500;
-/// 增删事件窗口内的同步节拍：两拍确认 + 补位起身要快，过期回落 120ms
-const DESK_CHANGE_FAST_INTERVAL_MS: u32 = 60;
-static DESK_CHANGE_WATCH_AT: AtomicU64 = AtomicU64::new(0);
-static DROP_WATCH_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// 下一次轻量预检无条件升级为全量读取：桌面事件不改变图标数量时（如重命名结束）用，
-/// 数量没变但名字变了，只有读回图标列表才能按新名字重排
-static DESK_FULL_ONCE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn request_desk_full_once() {
     DESK_FULL_ONCE.store(true, Ordering::Release);
@@ -456,9 +422,6 @@ pub(crate) unsafe fn apply_sync_timer_interval() {
         SYNC_INTERVAL_MS.store(ms, Ordering::Relaxed);
     }
 }
-/// 看门狗上一次看到的光标位置与变化时刻
-static WATCHDOG_STATE: Mutex<(i32, i32, u64)> = Mutex::new((i32::MIN, i32::MIN, 0));
-
 /// 安装桌面接管所需的低层钩子与线程定时器（幂等）。
 /// 启动时已连上桌面、以及纯窗口模式下延迟接入桌面（开机自启早于 explorer / 登出重登）都走这里。
 pub(crate) unsafe fn install_desk_runtime() {
@@ -487,9 +450,9 @@ pub(crate) unsafe fn install_desk_runtime() {
                 SYNC_TIMER_ID.store(id, Ordering::Relaxed);
             }
         }
-        // 看门狗每 200ms 检查一次钩子是否被系统摘掉 / 清理残留按下态
+        // 看门狗检查钩子是否被系统摘掉 / 清理残留按下态（周期见 WATCHDOG_INTERVAL_MS）
         if WATCHDOG_TIMER_ID.load(Ordering::Relaxed) == 0 {
-            let id = SetTimer(None, TIMER_WATCHDOG, 200, None);
+            let id = SetTimer(None, TIMER_WATCHDOG, WATCHDOG_INTERVAL_MS, None);
             if id != 0 {
                 WATCHDOG_TIMER_ID.store(id, Ordering::Relaxed);
             }
@@ -537,6 +500,8 @@ pub(crate) unsafe fn uninstall_desk_runtime() {
             let _ = UnhookWindowsHookEx(HHOOK(kb as *mut c_void));
         }
         DROP_WATCH_UNTIL.store(0, Ordering::Relaxed);
+        // 退出前归还光标形状：否则桌面列表最后停在缩放 / 移动光标上，直到 DLL 心跳过期
+        clear_hover_cursor();
     }
 }
 
@@ -616,7 +581,7 @@ pub(crate) unsafe fn tick_hover_watchdog() {
             let mut stale = false;
             if let Ok(mut d) = DRAG_ICON.lock() {
                 if let Some(p) = d.as_ref()
-                    && now.saturating_sub(p.tick) > 300 {
+                    && now.saturating_sub(p.tick) > 600 {
                         stale = true;
                     }
                 if stale {
@@ -682,8 +647,8 @@ pub(crate) unsafe fn tick_hover_watchdog() {
         };
         // 光标在动、鼠标钩子却 700ms 没收到任何事件 → 系统已把低层钩子静默摘掉
         // （LowLevelHooksTimeout）。立刻重装，保证之后的拖放/交互不变成「没反应」。
-        // 200ms 一拍，用 500ms 的变化窗口保证至少有两拍能观察到移动。
-        if now.saturating_sub(cursor_moved_at) < 500
+        // 看门狗周期 500ms，变化窗口放宽到 1200ms 保证至少有两拍能观察到移动。
+        if now.saturating_sub(cursor_moved_at) < 1200
             && now.saturating_sub(HOOK_LAST_EVENT.load(Ordering::Relaxed)) > 700
         {
             let old = MOUSE_HOOK.swap(0, Ordering::AcqRel);

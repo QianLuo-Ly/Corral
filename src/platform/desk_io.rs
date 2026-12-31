@@ -21,8 +21,23 @@ static PROBE_INFLIGHT: AtomicBool = AtomicBool::new(false);
 /// 在途预检是否来自桌面事件的一次性全量标记（见 `PollSpec::event_full`）
 static PROBE_EVENT_FULL: AtomicBool = AtomicBool::new(false);
 static APPLYING_SYNC: AtomicBool = AtomicBool::new(false);
-/// 已交给后台线程、尚未收到 MovesDone 的图标移动批次数（钉子撤除依赖它）
+/// 已交给后台线程 / explorer 内 DLL、尚未收到 MovesDone 的图标移动批次数（钉子撤除依赖它）
 static MOVES_PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// 启动早期后台 Shell 视图还没就绪时，真实图标移动临时改走 explorer 内 DLL 进程内落位：
+/// 尚未提交的批次（FIFO）与已提交在途的一批
+struct BulkBatch {
+    epoch: u32,
+    tag: u64,
+    moves: Vec<(i32, i32, i32)>,
+}
+static BULK_QUEUE: Mutex<VecDeque<BulkBatch>> = Mutex::new(VecDeque::new());
+static BULK_INFLIGHT: Mutex<Option<BulkBatch>> = Mutex::new(None);
+/// 进程内批量通道不可用（DLL 判定失败 / 迟迟不响应）：后续批次直接走后台线程
+static BULK_DISABLED: AtomicBool = AtomicBool::new(false);
+/// 批次开始等待 dock 就绪的时刻（超过宽限仍不可用就退回后台线程）
+static BULK_WAIT_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+const BULK_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(15000);
 /// 最近一次请求按下快照的 tick 与后台已完成回执的 tick
 static PRESS_SNAP_REQ: AtomicU64 = AtomicU64::new(0);
 static PRESS_SNAP_DONE: AtomicU64 = AtomicU64::new(0);
@@ -75,6 +90,16 @@ pub(crate) unsafe fn reset_desk_io() {
     PROBE_SEQ.store(0, Ordering::Relaxed);
     PROBE_EVENT_FULL.store(false, Ordering::Release);
     APPLYING_SYNC.store(false, Ordering::Release);
+    if let Ok(mut q) = BULK_QUEUE.lock() {
+        q.clear();
+    }
+    if let Ok(mut g) = BULK_INFLIGHT.lock() {
+        *g = None;
+    }
+    BULK_DISABLED.store(false, Ordering::Release);
+    if let Ok(mut w) = BULK_WAIT_SINCE.lock() {
+        *w = None;
+    }
     MOVES_PENDING.store(0, Ordering::Release);
     crate::dock::set_moves_inflight(0);
     PRESS_SNAP_REQ.store(0, Ordering::Release);
@@ -82,7 +107,8 @@ pub(crate) unsafe fn reset_desk_io() {
     DESK_WAS_EDITING.store(false, Ordering::Release);
     let _ = super::take_desk_full_once();
     crate::desktop::io_drop_replies();
-    crate::desktop::io_start(link, TRAY_HWND.load(Ordering::Relaxed), WM_APP_DESK_IO);
+    let epoch = SYNC_EPOCH.load(Ordering::Acquire);
+    crate::desktop::io_start(epoch, link, TRAY_HWND.load(Ordering::Relaxed), WM_APP_DESK_IO);
 }
 
 pub(crate) fn desk_io_active() -> bool {
@@ -109,6 +135,23 @@ pub(crate) fn apply_moves_async(moves: &[(i32, i32, i32)]) -> bool {
     let tag = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
     MOVES_PENDING.fetch_add(1, Ordering::AcqRel);
     crate::dock::set_moves_inflight(MOVES_PENDING.load(Ordering::Acquire));
+    // 后台跨进程 Shell 视图已就绪：照常交给 desk-io 线程（正常路径）
+    if crate::desktop::io_view_ready() && crate::desktop::io_apply_moves(epoch, tag, moves.to_vec()) {
+        crate::dock::note_moves_submitted();
+        return true;
+    }
+    // 启动早期视图未就绪：先排队，由 pump_bulk_moves 交给 explorer 内 DLL 进程内落位；
+    // 通道不可用时再退回后台线程（与改造前一致）
+    let queued = BULK_QUEUE
+        .lock()
+        .ok()
+        .map(|mut q| q.push_back(BulkBatch { epoch, tag, moves: moves.to_vec() }))
+        .is_some();
+    if queued {
+        // 不在这里直接推进队列：本函数可能在 App 被 borrow_mut 期间由同步应用调用，
+        // 交给 handle_desk_io 末尾与 500ms 看门狗推进，避免嵌套借用
+        return true;
+    }
     if crate::desktop::io_apply_moves(epoch, tag, moves.to_vec()) {
         crate::dock::note_moves_submitted();
         true
@@ -119,6 +162,140 @@ pub(crate) fn apply_moves_async(moves: &[(i32, i32, i32)]) -> bool {
     }
 }
 
+/// 一批移动已真正落地（后台线程应用完成 / 进程内批量通道处理完）：记宽限并尝试撤掉延后的钉子
+fn on_moves_done(epoch: u32, tag: u64) {
+    let _ = tag;
+    if epoch != SYNC_EPOCH.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = MOVES_PENDING
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1));
+    crate::dock::set_moves_inflight(MOVES_PENDING.load(Ordering::Acquire));
+    // 移动真正落地后再给一段校验宽限：覆盖 Explorer 原生移动补间与位置读回延迟
+    crate::dock::note_moves_submitted();
+    try_drain_deferred_pin_clears();
+}
+
+fn rollback_moves_pending() {
+    let _ = MOVES_PENDING.try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1));
+    crate::dock::set_moves_inflight(MOVES_PENDING.load(Ordering::Acquire));
+}
+
+fn send_moves_to_io(batch: &BulkBatch) -> bool {
+    if crate::desktop::io_apply_moves(batch.epoch, batch.tag, batch.moves.clone()) {
+        crate::dock::note_moves_submitted();
+        true
+    } else {
+        false
+    }
+}
+
+/// 推进「启动早期进程内批量移动」队列（看门狗 200ms 拍 + 回执处理完时调用）：
+/// - 有在途批次：查 DLL 是否处理完；未完成补发一次通知；完成则走 MovesDone 记账；
+/// - 没有在途：队首批次优先交给 dock DLL 进程内落位（一批最多 MAX_BULK 项，超出直走后台线程）；
+///   dock 不可用超过宽限或后台视图已就绪时，退回后台 desk-io 线程。
+pub(crate) fn pump_bulk_moves() {
+    if !crate::desktop::io_active() {
+        return;
+    }
+    let epoch = SYNC_EPOCH.load(Ordering::Acquire);
+    loop {
+        // 1. 在途批次
+        let done = {
+            let Ok(mut g) = BULK_INFLIGHT.lock() else { return };
+            match g.as_ref() {
+                Some(b) if b.epoch == epoch => match crate::dock::bulk_poll() {
+                    None => {
+                        drop(g);
+                        crate::dock::bulk_kick();
+                        return;
+                    }
+                    Some(ok) => Some((g.take().expect("inflight checked"), ok)),
+                },
+                Some(_) => {
+                    *g = None;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some((batch, ok)) = done {
+            if ok {
+                on_moves_done(batch.epoch, batch.tag);
+            } else {
+                // 进程内通道失败：后续批次改走后台线程（本批也退回后台线程重试）
+                BULK_DISABLED.store(true, Ordering::Release);
+                if !send_moves_to_io(&batch) {
+                    rollback_moves_pending();
+                }
+            }
+            continue;
+        }
+        // 2. 队首批次
+        let front_info = {
+            let Ok(q) = BULK_QUEUE.lock() else { return };
+            q.front().map(|b| (b.epoch, b.moves.len()))
+        };
+        let Some((b_epoch, n)) = front_info else {
+            if let Ok(mut w) = BULK_WAIT_SINCE.lock() {
+                *w = None;
+            }
+            return;
+        };
+        if b_epoch != epoch {
+            if let Ok(mut q) = BULK_QUEUE.lock() {
+                q.pop_front();
+            }
+            continue;
+        }
+        let too_many = n > corral_dock_protocol::MAX_BULK;
+        let use_io = crate::desktop::io_view_ready() || BULK_DISABLED.load(Ordering::Acquire);
+        if too_many || use_io {
+            let batch = BULK_QUEUE.lock().ok().and_then(|mut q| q.pop_front());
+            let Some(batch) = batch else { return };
+            if !send_moves_to_io(&batch) {
+                rollback_moves_pending();
+            }
+            continue;
+        }
+        let batch = BULK_QUEUE.lock().ok().and_then(|mut q| q.pop_front());
+        let Some(batch) = batch else { return };
+        if crate::dock::bulk_submit(&batch.moves) {
+            static BULK_LOG_ONCE: AtomicBool = AtomicBool::new(false);
+            if !BULK_LOG_ONCE.swap(true, Ordering::AcqRel) {
+                crate::log_info!(
+                    "后台 Shell 视图尚未就绪：{} 个图标改由 explorer 内钩子进程内落位",
+                    batch.moves.len()
+                );
+            }
+            if let Ok(mut g) = BULK_INFLIGHT.lock() {
+                *g = Some(batch);
+            }
+            continue;
+        }
+        // dock 还没准备好：放回队首等下一拍；超过宽限仍不可用就改走后台线程
+        let waited_out = {
+            let mut w = match BULK_WAIT_SINCE.lock() {
+                Ok(w) => w,
+                Err(e) => e.into_inner(),
+            };
+            let since = *w.get_or_insert_with(Instant::now);
+            since.elapsed() >= BULK_WAIT_LIMIT
+        };
+        if waited_out {
+            BULK_DISABLED.store(true, Ordering::Release);
+            if !send_moves_to_io(&batch) {
+                rollback_moves_pending();
+            }
+        } else {
+            if let Ok(mut q) = BULK_QUEUE.lock() {
+                q.push_front(batch);
+            }
+            return;
+        }
+    }
+}
+
 /// 撤掉一组钉子：若后台还有未落地的同步读 / 图标移动，延后到它们完成再撤，
 /// 避免「松手撤钉 → 真实位置还没写进 explorer」期间图标闪回旧位置
 pub(crate) fn clear_pin_group_settled(group: u32) {
@@ -126,7 +303,7 @@ pub(crate) fn clear_pin_group_settled(group: u32) {
         if let Ok(mut g) = PENDING_PIN_CLEARS.lock()
             && !g.contains(&group)
         {
-            g.push(group);
+                g.push(group);
         }
         return;
     }
@@ -260,7 +437,10 @@ fn fallback_sync(p: PendingSync) {
     };
     a.detect_external_sort = p.detect_sort;
     a.animate_rearrange = p.animate;
-    let dirty = a.sync_icons(p.initial, p.drop).0;
+    let (mut dirty, _changed) = a.sync_icons(p.initial, p.drop);
+    if p.initial {
+        dirty = a.cfg.fences.iter().map(|f| f.id).collect();
+    }
     a.animate_rearrange = false;
     a.detect_external_sort = false;
     let handled_sort = a.external_sort_handled;
@@ -396,7 +576,12 @@ fn apply_read_locked(
     APPLYING_SYNC.store(true, Ordering::Release);
     a.detect_external_sort = p.detect_sort;
     a.animate_rearrange = p.animate;
-    let (dirty, _changed) = a.apply_sync_icons(p.initial, p.drop.clone(), icons, flags);
+    let (mut dirty, _changed) = a.apply_sync_icons(p.initial, p.drop.clone(), icons, flags);
+    if p.initial {
+        // 启动 / 重连的初始同步是异步到达的：此前窗口可能已按未接管状态画过一帧，
+        // 这里把所有围栏都标脏刷新一遍（不能只刷高度变化的那几个）
+        dirty = a.cfg.fences.iter().map(|f| f.id).collect();
+    }
     a.animate_rearrange = false;
     a.detect_external_sort = false;
     let handled_sort = a.external_sort_handled;
@@ -525,16 +710,31 @@ pub(crate) fn handle_desk_io() {
                 }
             }
             DeskReply::MovesDone { epoch: e, tag } => {
-                let _ = tag;
                 if e != epoch {
                     continue;
                 }
-                let _ = MOVES_PENDING
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1));
-                crate::dock::set_moves_inflight(MOVES_PENDING.load(Ordering::Acquire));
-                // 移动真正落地后再给一段校验宽限：覆盖 Explorer 原生移动补间与位置读回延迟
-                crate::dock::note_moves_submitted();
-                try_drain_deferred_pin_clears();
+                on_moves_done(e, tag);
+            }
+            DeskReply::ViewFlags { epoch: e, orig, ok } => {
+                if e != epoch {
+                    continue;
+                }
+                // 后台 Shell 视图就绪后补上的「关闭自动排列 / 对齐网格」结果：持久化原始标志；
+                // 若确实改动了桌面标志，先前经进程内通道摆放的坐标可能被自动排列忽略，重读一次重新摆放
+                let mut changed = false;
+                if let Some(c) = app::try_app()
+                    && let Ok(mut a) = c.try_borrow_mut()
+                {
+                    let saved = a.cfg.desktop_folder_flags.unwrap_or(0);
+                    if orig != saved {
+                        a.cfg.desktop_folder_flags = (orig != 0).then_some(orig);
+                        a.save();
+                        changed = true;
+                    }
+                }
+                if ok && changed {
+                    let _ = request_sync(false, None, false);
+                }
             }
             DeskReply::PressSnapshot { epoch: e, tick, name, selected, ok } => {
                 let _ = ok;
@@ -556,6 +756,8 @@ pub(crate) fn handle_desk_io() {
             }
         }
     }
+    // 启动早期进程内批量移动队列：在途完成 / 有新批次时继续推进
+    pump_bulk_moves();
     // 队列里还有因 App 被借用而退回的同步请求时继续派发
     dispatch_next_sync();
     // 上一轮因 App 被借用而暂存的读回结果：现在重试应用

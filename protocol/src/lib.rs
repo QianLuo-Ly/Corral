@@ -68,56 +68,46 @@ pub const MAX_DIRTY: usize = 32;
 pub const MAGIC: u32 = 0x4352_4C36;
 /// `keep_flags` 标志位：该项属于非当前桌面页的围栏，整项隐藏（不绘制、不参与命中）
 pub const KEEP_FLAG_HIDDEN: u8 = 1;
-/// 最多同时绘制多少个围栏面板
+/// 最多同时登记多少个围栏面板的可见区域（供钩子遮挡/放行图标与点击穿透）
 pub const MAX_PANELS: usize = 12;
-/// 共享内存里留给面板图像（壁纸背景 + 双缓冲面板帧）的字节数（虚拟保留，按需提交）
-pub const IMG_REGION_BYTES: usize = 1024 * 1024 * 1024;
+/// 一次交给 explorer 内 DLL 进程内移动的图标数量上限（开机早期跨进程 COM 未就绪时走这条快路径）
+pub const MAX_BULK: usize = 256;
 
-/// 共享内存里一个围栏面板的绘制描述：DLL 在桌面列表视图绘制开始时先把「壁纸背景 + 当前面板帧」画进同一个 DC，
-/// 再让 Explorer 画图标（按同一份快照里的隐藏矩形裁剪被面板盖住的图标），同一遍绘制里原子完成。
+/// 悬停 / 拖动时应显示在桌面上的系统光标形状（写入 `SharedState.hover_cursor`）。
+/// 光标归 explorer 的桌面列表 / DefView 线程所有，主程序线程调用 `SetCursor` 不会生效，
+/// 只能由 explorer 内的 DLL 在 WM_SETCURSOR（本窗口线程）里按这个值设置。
+pub const CURSOR_KIND_NONE: u32 = 0;
+/// ↔ 左右缩放（围栏左 / 右边）
+pub const CURSOR_KIND_SIZE_WE: u32 = 1;
+/// ↕ 上下缩放（围栏上 / 下边）
+pub const CURSOR_KIND_SIZE_NS: u32 = 2;
+/// ↘↖ 左上-右下角
+pub const CURSOR_KIND_SIZE_NWSE: u32 = 3;
+/// ↙↗ 右上-左下角
+pub const CURSOR_KIND_SIZE_NESW: u32 = 4;
+/// ✥ 移动围栏（标题栏空白区悬停 / 拖动中）
+pub const CURSOR_KIND_SIZE_ALL: u32 = 5;
+
+/// 共享内存里一个围栏面板的可见区域描述。
+/// 面板像素由 Corral 自己的围栏窗口绘制，这里只给钩子提供几何：钩子据此盖住（不画）
+/// 落在面板后面的非归属图标、处理点击穿透；不再传输任何面板像素。
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PanelDraw {
     pub id: u32,
-    /// bit0 = 需要绘制
+    /// bit0 = 面板当前可见
     pub flags: u32,
-    /// 围栏整块屏幕坐标 (x, y, w, h)：背景图范围也是这块
+    /// 围栏整块屏幕坐标 (x, y, w, h)
     pub x: i32,
     pub y: i32,
     pub w: i32,
     pub h: i32,
-    /// 当前可见面板高度（<= h）
+    /// 当前可见面板高度（<= h）：面板实际占据 (x, y, w, vis_h)
     pub vis_h: i32,
-    /// 当前帧像素（w × vis_h，0xFFRRGGBB）在共享内存里的字节偏移
-    pub img_off: u32,
-    /// 壁纸背景像素（w × h，0xFFRRGGBB）的字节偏移
-    pub bd_off: u32,
 }
 
 impl PanelDraw {
-    pub const EMPTY: PanelDraw = PanelDraw {
-        id: 0,
-        flags: 0,
-        x: 0,
-        y: 0,
-        w: 0,
-        h: 0,
-        vis_h: 0,
-        img_off: 0,
-        bd_off: 0,
-    };
-
-    /// 像素区 `[off, off + w*h*4)` 是否完整落在共享映射（`total` 字节）内。
-    /// 面板描述符来自跨进程共享内存，DLL 绘制前必须校验，避免异常描述符导致越界读。
-    pub fn pixels_fit(off: u32, w: i32, h: i32, total: usize) -> bool {
-        if w <= 0 || h <= 0 {
-            return false;
-        }
-        let Some(bytes) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
-            return false;
-        };
-        (off as usize).checked_add(bytes).is_some_and(|end| end <= total)
-    }
+    pub const EMPTY: PanelDraw = PanelDraw { id: 0, flags: 0, x: 0, y: 0, w: 0, h: 0, vis_h: 0 };
 }
 
 /// Corral 与本 DLL 共享的裁剪状态（放在命名文件映射里，双方按同一布局读写）
@@ -160,7 +150,7 @@ pub struct SharedState {
     pub last_clip_tick: u64,
     /// 本 DLL 最近一次因命中隐藏区域而把点击/命中让给下层窗口的时刻
     pub last_passthrough_tick: u64,
-    /// 需要 DLL 绘制到桌面列表视图里的面板数量
+    /// 需要钩子让路的面板数量（面板可见区域描述）
     pub panel_count: u32,
     pub _pad_panels: u32,
     pub panels: [PanelDraw; MAX_PANELS],
@@ -207,35 +197,36 @@ pub struct SharedState {
     /// 导致所有归属图标在桌面网格上短暂暴露。DLL 比对实际位置与这里，错位时跳过绘制，
     /// 等主程序把它们归位后自然恢复，不新增任何事件源或原生消息拦截。
     pub keep_pos: [[i32; 2]; MAX_KEEP],
+    /// 悬停 / 拖动中应显示的系统光标形状（`CURSOR_KIND_*`，0 = 不接管，保持默认箭头）。
+    /// 由主程序的低层鼠标钩子随鼠标移动更新，DLL 在 explorer UI 线程的 WM_SETCURSOR 里应用
+    pub hover_cursor: u32,
+
+    // ---- 进程内批量移动（布局版本 8）：开机早期跨进程 COM 视图未就绪时，由 explorer 内 DLL
+    //      用进程内 IFolderView2 直接把图标摆到目标格，不再干等外部 CoCreateInstance(ShellWindows) ----
+    /// 主程序每提交一批位置 +1；DLL 处理完把 `bulk_done` 设成同一个值
+    pub bulk_req: u32,
+    /// DLL 已处理到的批次号
+    pub bulk_done: u32,
+    /// 非 0 = DLL 本次未能进程内移动（拿不到视图 / SelectAndPositionItems 失败），主程序退回后台 COM 视图
+    pub bulk_failed: u32,
+    /// 本批要移动的图标数量（<= MAX_BULK）
+    pub bulk_count: u32,
+    /// 本批位置（ListView 项索引, 目标客户区 x, 目标客户区 y）
+    pub bulk_items: [[i32; 3]; MAX_BULK],
 }
 
-/// 共享内存头（SharedState）对齐后的字节数，图像区从这里开始
-pub const IMG_BASE: usize = (std::mem::size_of::<SharedState>() + 15) & !15;
-/// 整个共享内存映射的字节数 = 头 + 图像区
-pub const SHARED_TOTAL: usize = IMG_BASE + IMG_REGION_BYTES;
+/// 共享内存总大小：只有一份 `SharedState` 头（面板像素已不再经过共享内存）
+pub const SHARED_TOTAL: usize = std::mem::size_of::<SharedState>();
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn panel_pixels_must_stay_inside_shared_mapping() {
-        let total = SHARED_TOTAL;
-        // 正常面板：偏移在图像区内且像素完整落在映射内
-        assert!(PanelDraw::pixels_fit(IMG_BASE as u32, 64, 32, total));
-        // 刚好贴到映射末尾仍合法，越过 1 字节即拒绝
-        let exact = (total - 4 * 4) as u32;
-        assert!(PanelDraw::pixels_fit(exact, 4, 1, total));
-        assert!(!PanelDraw::pixels_fit(exact + 1, 4, 1, total));
-        // 偏移本身越界
-        assert!(!PanelDraw::pixels_fit(total as u32, 1, 1, total));
-        assert!(!PanelDraw::pixels_fit(u32::MAX, 1, 1, total));
-        // 非正尺寸
-        assert!(!PanelDraw::pixels_fit(0, 0, 10, total));
-        assert!(!PanelDraw::pixels_fit(0, -10, 10, total));
-        assert!(!PanelDraw::pixels_fit(0, 10, -10, total));
-        // 乘法 / 加法溢出不能回绕成「看起来合法」
-        assert!(!PanelDraw::pixels_fit(8, i32::MAX, i32::MAX, total));
-        assert!(!PanelDraw::pixels_fit(u32::MAX - 8, 4, 4, total));
+    fn panel_geometry_descriptor_stays_compact() {
+        // 面板描述符只保留几何字段：不得再出现任何像素偏移/像素区字段
+        assert_eq!(std::mem::size_of::<PanelDraw>(), 7 * 4);
+        assert!(SHARED_TOTAL >= std::mem::size_of::<SharedState>());
+        assert!(SHARED_TOTAL < 64 * 1024, "共享内存只应保留状态头，不再映射面板图像区");
     }
 }

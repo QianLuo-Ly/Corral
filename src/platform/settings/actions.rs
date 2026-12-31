@@ -758,7 +758,6 @@ pub(super) fn layout_apply(_hwnd: HWND, idx: usize) {
             if let Some(h) = a.hwnds.remove(&id) {
                 removed.push((id, h));
             }
-            a.frames.remove(&id);
             a.rollup_anims.remove(&id);
             a.reflows.remove(&id);
         }
@@ -813,7 +812,7 @@ unsafe fn layout_file_dialog(hwnd: HWND, save: bool, title: &str, default: &std:
             let n = d.len().saturating_sub(1).min(buf.len() - 1);
             buf[..n].copy_from_slice(&d[..n]);
         }
-        // 过滤器：双 0 结尾；每对是「显示文本 通配符 」
+        // 过滤器：双 0 结尾；每对是 [显示文本, 通配符]
         let filter: Vec<u16> = "布局文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0".encode_utf16().collect();
         let title_w = to_wide(title);
         let ext_w = to_wide("json");

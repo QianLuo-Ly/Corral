@@ -3,6 +3,7 @@ use crate::platform::*;
 /// 单击/双击不抓快照（否则每次点图标都要跨进程问 Explorer 一遍，Explorer 一忙就把
 /// 挂低层钩子的主线程卡住，点击/双击就变迟钝）；只有真的拖起来才抓一次。
 static PRESS_SNAP_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
     // 调试：--nudge 模拟拖动期间不响应真实鼠标（否则真实光标移动会接管这次拖动）
     if DEBUG_NUDGE_ACTIVE.load(Ordering::Relaxed) {
@@ -15,8 +16,8 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
         let a = app::app();
         match a.try_borrow() {
             Ok(a) => {
-                if a.menu_open || a.renaming || a.hint_open {
-                    HOVER_CURSOR.store(0, Ordering::Relaxed);
+                if a.menu_open || a.renaming || a.hint_open || crate::platform::confirm_active() {
+                    clear_hover_cursor();
                     // 菜单 / 改名 / 速隐提示期间不可能在拖图标：保险起见收掉可能残留的落点高亮
                     drop(a);
                     unsafe { hide_drop_highlight() };
@@ -112,7 +113,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
     }
     if !busy && !icon_press && !over_desktop {
         // 光标在其他软件窗口上：完全放行，绝不吞事件、绝不碰它的光标
-        HOVER_CURSOR.store(0, Ordering::Relaxed);
+        clear_hover_cursor();
         unsafe { hide_drop_highlight() };
         return false;
     }
@@ -427,7 +428,7 @@ fn handle_hook(msg: u32, pt: (i32, i32), wheel: i32) -> bool {
                     unsafe { arm_cursor_timer() };
                 }
             } else {
-                HOVER_CURSOR.store(0, Ordering::Relaxed);
+                clear_hover_cursor();
             }
             if !dragging {
                 return false;
@@ -706,6 +707,10 @@ pub(crate) unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lpara
 
 pub(crate) unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
+        if code >= 0 && crate::platform::confirm_active() {
+            // 删除确认框显示期间不接管键盘（ESC / 回车交给对话框自己处理）
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
         if code >= 0 {
             let msg = wparam.0 as u32;
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {

@@ -20,45 +20,73 @@ pub(super) fn hidden_rect(r: &(i32, i32, i32, i32)) -> RECT {
     RECT { left: r.0 - 4, top: r.1 - 4, right: r.0 + r.2 + 4, bottom: r.1 + r.3 + 4 }
 }
 
-/// a 减去 b（最多 4 块）
-pub(super) fn rect_sub(a: RECT, b: RECT) -> Vec<RECT> {
+/// a 减去 b（最多 4 块），追加进 `out`（不分配）
+pub(super) fn rect_sub_into(a: RECT, b: RECT, out: &mut Vec<RECT>) {
+    let push = |out: &mut Vec<RECT>, r: RECT| {
+        if r.right > r.left && r.bottom > r.top {
+            out.push(r);
+        }
+    };
     if b.right <= a.left || b.left >= a.right || b.bottom <= a.top || b.top >= a.bottom {
-        return vec![a];
+        out.push(a);
+        return;
     }
-    let mut out = Vec::new();
     if b.top > a.top {
-        out.push(RECT { left: a.left, top: a.top, right: a.right, bottom: b.top.min(a.bottom) });
+        push(out, RECT { left: a.left, top: a.top, right: a.right, bottom: b.top.min(a.bottom) });
     }
     if b.bottom < a.bottom {
-        out.push(RECT { left: a.left, top: b.bottom.max(a.top), right: a.right, bottom: a.bottom });
+        push(out, RECT { left: a.left, top: b.bottom.max(a.top), right: a.right, bottom: a.bottom });
     }
     let t = a.top.max(b.top);
     let bot = a.bottom.min(b.bottom);
     if t < bot {
         if b.left > a.left {
-            out.push(RECT { left: a.left, top: t, right: b.left.min(a.right), bottom: bot });
+            push(out, RECT { left: a.left, top: t, right: b.left.min(a.right), bottom: bot });
         }
         if b.right < a.right {
-            out.push(RECT { left: b.right.max(a.left), top: t, right: a.right, bottom: bot });
+            push(out, RECT { left: b.right.max(a.left), top: t, right: a.right, bottom: bot });
         }
     }
-    out.into_iter().filter(|r| r.right > r.left && r.bottom > r.top).collect()
 }
 
-/// a 减去一组矩形
-pub(super) fn rect_diff(a: RECT, others: &[RECT]) -> Vec<RECT> {
-    let mut cur = vec![a];
+/// a 减去 b（最多 4 块）
+#[cfg(test)]
+pub(super) fn rect_sub(a: RECT, b: RECT) -> Vec<RECT> {
+    let mut out = Vec::new();
+    rect_sub_into(a, b, &mut out);
+    out
+}
+
+/// a 减去一组矩形，结果追加进 `out`；`cur` / `next` 为调用方复用的交换缓冲
+pub(super) fn rect_diff_into(
+    a: RECT,
+    others: &[RECT],
+    out: &mut Vec<RECT>,
+    cur: &mut Vec<RECT>,
+    next: &mut Vec<RECT>,
+) {
+    cur.clear();
+    cur.push(a);
     for o in others {
-        let mut next = Vec::new();
-        for r in cur {
-            next.extend(rect_sub(r, *o));
+        next.clear();
+        for r in cur.iter() {
+            rect_sub_into(*r, *o, next);
         }
-        cur = next;
+        std::mem::swap(cur, next);
         if cur.is_empty() {
             break;
         }
     }
-    cur
+    out.extend_from_slice(cur);
+}
+
+/// a 减去一组矩形
+#[cfg(test)]
+pub(super) fn rect_diff(a: RECT, others: &[RECT]) -> Vec<RECT> {
+    let mut out = Vec::new();
+    let (mut cur, mut next) = (Vec::new(), Vec::new());
+    rect_diff_into(a, others, &mut out, &mut cur, &mut next);
+    out
 }
 
 /// 面板从 `old` 挪到 `new` 后，旧面板不再覆盖、必须重绘以露出壁纸的条带（`old - new`，最多 4 条）。

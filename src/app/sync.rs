@@ -4,6 +4,8 @@ use super::*;
 
 /// 同目标图标移动提交后的宽限期（毫秒）：Explorer 的移动补间还没走完时不要重复提交
 const MOVE_GRACE_MS: u64 = 900;
+/// 自由图标提交目标位置后，真实位置被回滚时的最大重新提交次数；超过后认领真实位置
+const FREE_MOVE_MAX_RETRIES: u8 = 3;
 /// 周期兜底全量复核的最小间隔（毫秒）：按时间节流而不是拍数。右键后的快速警戒窗口
 /// 每 120ms 一拍，按拍数（每 4 拍）会变成每 0.48s 全量跨进程读一次整桌图标，
 /// 把 explorer UI 线程打满导致桌面整体发卡；
@@ -275,27 +277,9 @@ impl App {
         // 消费「桌面增删事件触发的补位动画」标记：只作用于这一次同步，不污染后续轮询
         let animate = self.animate_rearrange;
         self.animate_rearrange = false;
-        // 回收站等待：在读取桌面结果之前就登记等待名单并置位收尾标记——即使这一拍读回失败 /
-        // 桌面暂时断开，也不能把「拖入回收站」这件事丢掉，下一次成功同步再按真实名单清理。
-        // 观察窗只能由成功应用的同步收尾；围栏内被删图标第一拍缺失只是登记 pending，
-        // 要等第二拍移除归属后才算收尾（见 settle_recycle_watch）
-        let recycle_relevant = drop.as_ref().is_some_and(|d| d.to_recycle_bin)
-            || !self.recycling.is_empty()
-            || self.recycle_watch_pending;
-        if let Some(d) = drop.as_ref()
-            && d.to_recycle_bin
-        {
-            let until = Instant::now() + std::time::Duration::from_millis(RECYCLE_HOLD_MS);
-            for n in &d.names {
-                // 重复投递同一次拖放不延长等待期限
-                self.recycling.entry(n.clone()).or_insert(until);
-            }
-        }
-        if recycle_relevant {
-            self.recycle_watch_pending = true;
-        }
-        // 留一份上一拍的图标位置：归属状态变化时旧格也要一起标脏，避免残影
-        self.last_icon_screen = self.icon_screen.clone();
+        // 回收站等待登记（即使本拍读回失败 / 桌面暂时断开，也不能把「拖入回收站」丢掉）
+        self.register_recycle_watch(drop.as_ref());
+        // （旧图标位置快照在下方重建 icon_screen 时用 swap 换出，见 `last_icon_screen`）
         // 拖放后的图标滑动补间还在跑（极快的连续拖放 / 其他同步触发）：先落定上一段动画，
         // 再按最新桌面状态继续同步，不能直接跳过这次同步（会丢掉新的归属变更）
         if !initial && self.sliding() {
@@ -359,33 +343,13 @@ impl App {
         // 围栏内图标被 Explorer 原地改名（F2）：名字变了但仍是同一个 ListView 项、仍在同一格。
         // 必须在清理缺失图标之前把归属改名接过来，否则旧名两拍后被当成删除、
         // 新名被当成新自由图标，图标会被踢出围栏。
-        if !initial && drop.is_none() && preclaimed.is_empty() {
-            let renames = detect_owned_renames(
-                &self.cfg.fences,
-                &self.icon_indices,
-                &self.expected,
-                &actual,
-            );
-            if !renames.is_empty() {
-                for (old, new) in &renames {
-                    for f in self.cfg.fences.iter_mut() {
-                        for name in f.icons.iter_mut() {
-                            if name == old {
-                                *name = new.clone();
-                            }
-                        }
-                    }
-                    self.ownership_missing.remove(old);
-                    if let Some(v) = self.drawn_local.remove(old) {
-                        self.drawn_local.insert(new.clone(), v);
-                    }
-                    if let Some(v) = self.move_pending.remove(old) {
-                        self.move_pending.insert(new.clone(), v);
-                    }
-                }
-                changed = true;
-                ownership_changed = true;
-            }
+        if !initial
+            && drop.is_none()
+            && preclaimed.is_empty()
+            && self.absorb_owned_renames(&actual)
+        {
+            changed = true;
+            ownership_changed = true;
         }
         // 缓存图标名到 ListView 索引，供拖动围栏时实时搬图标复用
         self.icon_indices = actual
@@ -426,9 +390,13 @@ impl App {
                 // 回收站等待期内的图标又被拖走（删除被取消 / 失败，或用户中途把它拖进围栏）：
                 // 新的拖放立即接管，不能再按等待名单跳过它的落位与补位
                 if !drop.to_recycle_bin {
-                    for name in &drop.names {
-                        self.recycling.remove(name);
-                    }
+                for name in &drop.names {
+                    self.recycling.remove(name);
+                    // 用户这次拖放的结果说了算：清掉旧的自由图标目标核验记录与重试计数，
+                    // 别让旧目标的补交把刚拖走的图标又拉回去
+                    self.move_pending.remove(name);
+                    self.free_move_tries.remove(name);
+                }
                 }
                 // 落在同一围栏内的拖动 = 调整图标排列顺序（拖到第几格就插到第几格）；
                 // 必须先在原归属上判断，外部图标拖进来仍然按原逻辑收编到末尾
@@ -458,6 +426,10 @@ impl App {
             .iter()
             .map(|(idx, n, x, y)| (n.as_str(), (*idx, *x, *y)))
             .collect();
+        // 驱动槽位里还有没被 DLL 消费的目标帧时，该帧涉及的归属图标马上会被 DLL 推进到位：
+        // 本轮同步不再为它们提交重复的真实移动（explorer 正忙时既会超时失败，还会让在途宽限
+        // 撤掉错位隐藏保护，把仍停在旧位置的图标露在围栏外）。
+        let drive_pending: Vec<i32> = crate::dock::drive_pending_items();
         // 各标签组成员数预计算，避免每个围栏都重新数一遍
         let mut group_sizes: HashMap<u32, usize> = HashMap::new();
         for g in &self.cfg.fences {
@@ -542,6 +514,10 @@ impl App {
                     // 已经对齐就别再写：1500ms 轮询反复 SelectAndPositionItems 会触发
                     // Explorer 的图标移动补间，也会抹掉用户在围栏里的手动微调。
                     if (ax - hx).abs() > 2 || (ay - hy).abs() > 2 {
+                        // 该图标在驱动待落地帧的目标里：DLL 马上会把它挪到目标格，不重复提交真移动
+                        if !drive_pending.is_empty() && drive_pending.contains(&idx) {
+                            continue;
+                        }
                         // Explorer 的移动补间期间 LVM_GETITEMPOSITION / Shell 视图读到的仍是
                         // 过渡位置：目标没变且在宽限期内不重复提交，否则连续复核拍会把补间
                         // 一次次重新触发（图标来回抖 / 整格闪烁）。
@@ -645,11 +621,35 @@ impl App {
             self.reflow_free_icons(&actual, &new_expected, &mut moves, &mut snap_override);
         }
 
-        // 自由图标（不属于任何围栏）只记录当前位置，作为下次识别「是否被拖动」的基准
-        for (_, name, sx, sy) in &actual {
+        // 自由图标（不属于任何围栏）：默认记录真实位置作为下次识别「是否被拖动」的基准。
+        // 已经提交过目标位置、还在核验期的自由图标不能盲目认领被 Explorer 回滚后的位置，
+        // 否则目标被悄悄改成旧格、自由队列留下空洞且再也不会自动回来（见 reconcile_free_position）
+        for &(idx, ref name, sx, sy) in &actual {
             if !new_expected.contains_key(name) {
-                let pos = snap_override.get(name).copied().unwrap_or((*sx, *sy));
+                let pos = if let Some(p) = snap_override.get(name).copied() {
+                    p
+                } else if !auto_sort {
+                    // 非自动排序（包括用户正在桌面上拖动别的自由图标）：待核验的自由图标
+                    // 仍然按已提交目标核验 / 补交，不能借这次拖放把它的期望改成被回滚的旧位置
+                    self.reconcile_free_position(name, idx, sx, sy, &mut moves)
+                } else {
+                    (sx, sy)
+                };
+                // 期望位置与待核验目标对不上（被自动排序 / 吸附改写）：旧记录当场作废，
+                // 不能留一条永远对不上的 pending 拖到下一次全量同步
+                self.clear_stale_free_pending(name, pos);
                 new_expected.insert(name.clone(), pos);
+            }
+        }
+        // snap / 非避让重排里真正挪了位置的自由图标：记下目标，后续同步核验真实位置是否落位
+        for (name, &(tx, ty)) in &snap_override {
+            if new_expected.get(name) == Some(&(tx, ty))
+                && actual
+                    .iter()
+                    .any(|(_, n, x, y)| n == name && ((x - tx).abs() > 2 || (y - ty).abs() > 2))
+            {
+                self.move_pending.insert(name.clone(), ((tx, ty), Instant::now()));
+                self.free_move_tries.remove(name);
             }
         }
         self.known = actual.iter().map(|(_, n, _, _)| n.clone()).collect();
@@ -692,11 +692,16 @@ impl App {
         self.expected = new_expected;
         // 已不属于任何围栏的旧图标不再需要移动宽限期记录，别让表随拖入拖出一直变大
         self.move_pending.retain(|name, _| self.expected.contains_key(name));
-        self.icon_screen = self
-            .expected
-            .iter()
-            .map(|(n, &(x, y))| (n.clone(), x, y))
-            .collect();
+        self.free_move_tries.retain(|name, _| self.move_pending.contains_key(name));
+        // 留一份上一拍的图标位置：归属状态变化时旧格也要一起标脏，避免残影。
+        // 用 swap 把旧列表整份换给 last_icon_screen，再复用它的容量重建本拍列表，避免整列 String 克隆
+        std::mem::swap(&mut self.last_icon_screen, &mut self.icon_screen);
+        self.icon_screen.clear();
+        self.icon_screen.extend(
+            self.expected
+                .iter()
+                .map(|(n, &(x, y))| (n.clone(), x, y)),
+        );
         self.rebuild_icon_screen_index();
         if avoid_mode {
             self.plan_free_avoidance(Instant::now());
@@ -748,8 +753,8 @@ impl App {
         std::mem::take(&mut self.drop_watch_settled)
     }
 
-    /// 轻量落位复核：只看归属图标的实时位置是否偏离期望（且不在 Explorer 补间宽限期内），
-    /// 不读图标名 / 文字。落位复核拍用它决定要不要再做一次全量同步。
+    /// 轻量落位复核：只看归属图标 / 有目标待核验的自由图标的实时位置是否偏离期望
+    /// （且不在 Explorer 补间宽限期内），不读图标名 / 文字。落位复核拍用它决定要不要再做一次全量同步。
     pub fn owned_sync_needed(&self) -> bool {
         if self.sliding() {
             return false;
@@ -780,7 +785,86 @@ impl App {
                 }
             }
         }
+        // 提交过目标位置的自由图标同样要复核：被 Explorer 回滚后必须能被发现并重新落位
+        let owned: HashSet<&str> = self
+            .cfg
+            .fences
+            .iter()
+            .flat_map(|f| f.icons.iter().map(String::as_str))
+            .collect();
+        for (name, &((tx, ty), t)) in &self.move_pending {
+            if owned.contains(name.as_str())
+                || self.recycling.contains_key(name.as_str())
+                || self.expected.get(name) != Some(&(tx, ty))
+            {
+                continue;
+            }
+            // 宽限期内的偏离交给 Explorer 自己走完补间，不算异常
+            if now.saturating_duration_since(t).as_millis() < MOVE_GRACE_MS as u128 {
+                continue;
+            }
+            let Some(&idx) = self.icon_indices.get(name) else { continue };
+            let Some((px, py)) = d.icon_position(idx) else { return true };
+            if (px - tx).abs() > 2 || (py - ty).abs() > 2 {
+                return true;
+            }
+        }
         false
+    }
+
+    /// 期望位置已不再是待核验自由图标提交过的目标：作废旧核验记录与重试次数
+    fn clear_stale_free_pending(&mut self, name: &str, pos: (i32, i32)) {
+        if let Some(&((tx, ty), _)) = self.move_pending.get(name)
+            && (tx, ty) != pos
+        {
+            self.move_pending.remove(name);
+            self.free_move_tries.remove(name);
+        }
+    }
+
+    /// 自由图标目标核验（`apply_sync_icons` 收尾阶段对每个自由图标调用）：
+    /// 若它有一条提交过的目标（`move_pending` 且与 `expected` 一致），检查真实位置有没有真的落在目标上：
+    /// - 已落位：清除核验记录；
+    /// - 仍在宽限期内：保持目标期望、不认领被回滚的位置，也不重复提交；
+    /// - 宽限期过后仍偏离（被 Explorer 拖放收尾 / 视图刷新回滚）：重新提交移动并计次，
+    ///   超过 `FREE_MOVE_MAX_RETRIES` 次仍落不了地就认领真实位置，避免无限拉扯。
+    /// 返回该自由图标本次应写入 `expected` 的位置。
+    fn reconcile_free_position(
+        &mut self,
+        name: &str,
+        idx: i32,
+        sx: i32,
+        sy: i32,
+        moves: &mut Vec<(i32, i32, i32)>,
+    ) -> (i32, i32) {
+        let Some(&((tx, ty), t)) = self.move_pending.get(name) else { return (sx, sy) };
+        if self.expected.get(name) != Some(&(tx, ty)) {
+            // 目标已被其他逻辑改写（改名 / 重新归属 / 避让提交）：旧核验记录作废
+            self.move_pending.remove(name);
+            self.free_move_tries.remove(name);
+            return (sx, sy);
+        }
+        if (sx - tx).abs() <= 2 && (sy - ty).abs() <= 2 {
+            // 真实位置已在目标上：核验通过
+            self.move_pending.remove(name);
+            self.free_move_tries.remove(name);
+            return (sx, sy);
+        }
+        if t.elapsed().as_millis() < MOVE_GRACE_MS as u128 {
+            // 宽限期：Explorer 可能正在补间，保持目标期望，绝不认领错误位置
+            return (tx, ty);
+        }
+        let tries = self.free_move_tries.get(name).copied().unwrap_or(0);
+        if tries >= FREE_MOVE_MAX_RETRIES {
+            // 多次重试仍无法落地：认领真实位置，别无限拉扯
+            self.move_pending.remove(name);
+            self.free_move_tries.remove(name);
+            return (sx, sy);
+        }
+        self.free_move_tries.insert(name.to_string(), tries + 1);
+        self.move_pending.insert(name.to_string(), ((tx, ty), Instant::now()));
+        moves.push((idx, tx, ty));
+        (tx, ty)
     }
 
     /// 拖到回收站等待删除的图标是否已超过等待期限（删除被取消 / 失败）：
@@ -824,11 +908,12 @@ impl App {
         if watch {
             self.free_watch_ticks -= 1;
         }
-        let (immediate, mut owned) = self.owned_probe_inputs();
+        let (immediate, free_pending, mut owned) = self.owned_probe_inputs();
         // 周期兜底 / 右键警觉的轻量预检只用来发现「成批位移」（Explorer 原生排序、Shell 复位）：
         // 从归属图标里均匀抽 8 颗就够，不必每拍把几十颗归属图标逐个跨进程查位置。
         // 右键警觉窗口是 120ms/拍，全量查会把 explorer UI 线程的跨进程请求打满，桌面整体发卡；
         // 落位后的逐颗确认仍走 `prepare_owned_probe`（全量 owned 列表）。
+        // 待核验的自由图标数量很少且是「刚提交过目标、必须确认有没有被回滚」的，不参与抽样。
         const POLL_OWNED_SAMPLE: usize = 8;
         if owned.len() > POLL_OWNED_SAMPLE {
             let n = owned.len();
@@ -837,17 +922,19 @@ impl App {
                 .collect();
             owned = sampled;
         }
-        Some(PollSpec { known_len: self.known.len(), immediate, force_full, event_full: false, owned })
+        let mut probe = free_pending;
+        probe.extend(owned);
+        Some(PollSpec { known_len: self.known.len(), immediate, force_full, event_full: false, owned: probe })
     }
 
-    /// 拖放收尾复核拍的轻量预检输入：只查归属图标是否偏离期望位置（不做每 4 拍全量复核）
+    /// 拖放收尾复核拍的轻量预检输入：只查需要落位核验的图标是否偏离期望位置（不做每 4 拍全量复核）
     pub fn prepare_owned_probe(&self) -> Option<PollSpec> {
         // 滑动 / 自由图标补位动画进行中不做落位复核：与定时轮询的 busy 判定一致，
         // 避免复核拍请求的同步把动画半途打断或重排
         if self.desk.is_none() || self.sliding() || !self.avoid.is_empty() {
             return None;
         }
-        let (immediate, owned) = self.owned_probe_inputs();
+        let (immediate, owned) = self.owned_release_probe();
         Some(PollSpec {
             known_len: self.known.len(),
             immediate,
@@ -857,13 +944,26 @@ impl App {
         })
     }
 
-    fn owned_probe_inputs(&self) -> (bool, Vec<(i32, i32, i32)>) {
+    /// 收尾复核拍的探测清单：只含归属图标（+是否要立即全量）。
+    /// 刚提交目标的自由图标此刻多半还在 Explorer 的移动补间里，不能放进复核拍的清单——
+    /// 否则拖放尾段（~1s 复核拍）会误报偏离 → 再触发一次全量读取与同步，刚滑好队的
+    /// 自由队列又被重排一次（放下后「卡一下」的来源）。自由图标的回滚核验留给
+    /// 1500ms 轮询 / 周期兜底（同样带 900ms 宽限，见 owned_sync_needed）。
+    fn owned_release_probe(&self) -> (bool, Vec<(i32, i32, i32)>) {
+        let (immediate, _free_pending, owned) = self.owned_probe_inputs();
+        (immediate, owned)
+    }
+
+    /// 返回 (立即全量, 待核验自由图标清单, 归属图标清单)
+    fn owned_probe_inputs(&self) -> (bool, Vec<(i32, i32, i32)>, Vec<(i32, i32, i32)>) {
         let now = Instant::now();
         // 回收站等待到期（删除被取消 / 失败）：立即全量同步一次放回归位流程
         let mut immediate = self.recycling_due(now);
         let mut owned: Vec<(i32, i32, i32)> = Vec::new();
+        let mut owned_names: HashSet<&str> = HashSet::new();
         for f in &self.cfg.fences {
             for name in &f.icons {
+                owned_names.insert(name.as_str());
                 if self.recycling.contains_key(name) {
                     continue;
                 }
@@ -889,7 +989,23 @@ impl App {
                 owned.push((idx, ex, ey));
             }
         }
-        (immediate, owned)
+        // 提交过目标位置的自由图标：宽限期一过就必须核验真实位置（被 Explorer 回滚时靠它发现偏离）
+        let mut free_pending: Vec<(i32, i32, i32)> = Vec::new();
+        for (name, &((tx, ty), t)) in &self.move_pending {
+            if owned_names.contains(name.as_str()) || self.recycling.contains_key(name.as_str()) {
+                continue;
+            }
+            if self.expected.get(name) != Some(&(tx, ty)) {
+                continue;
+            }
+            if now.saturating_duration_since(t).as_millis() < MOVE_GRACE_MS as u128 {
+                continue;
+            }
+            if let Some(&idx) = self.icon_indices.get(name) {
+                free_pending.push((idx, tx, ty));
+            }
+        }
+        (immediate, free_pending, owned)
     }
 
     /// 拖动 / 缩放围栏时，让该围栏里的真实桌面图标跟着面板同步走。
@@ -1149,6 +1265,59 @@ impl App {
         self.rebuild_icon_screen_index();
         true
     }
+
+    /// 回收站等待登记：读取桌面结果之前先把「拖入回收站」的图标记进等待名单并置位收尾标记，
+    /// 这样即使本拍读回失败 / 桌面暂时断开，下一次成功同步仍能按真实名单清理。
+    /// 返回当前是否有回收站观察在处理（用于后续收尾判定）。
+    fn register_recycle_watch(&mut self, drop: Option<&IconDrop>) {
+        // 观察窗只能由成功应用的同步收尾；围栏内被删图标第一拍缺失只是登记 pending，
+        // 要等第二拍移除归属后才算收尾（见 settle_recycle_watch）
+        let recycle_relevant = drop.is_some_and(|d| d.to_recycle_bin)
+            || !self.recycling.is_empty()
+            || self.recycle_watch_pending;
+        if let Some(d) = drop.filter(|d| d.to_recycle_bin) {
+            let until = Instant::now() + std::time::Duration::from_millis(RECYCLE_HOLD_MS);
+            for n in &d.names {
+                // 重复投递同一次拖放不延长等待期限
+                self.recycling.entry(n.clone()).or_insert(until);
+            }
+        }
+        if recycle_relevant {
+            self.recycle_watch_pending = true;
+        }
+    }
+
+    /// 围栏内图标被 Explorer 原地改名（F2）：名字变了但仍是同一个 ListView 项、仍在同一格。
+    /// 必须在清理缺失图标之前把归属改名接过来，否则旧名两拍后被当成删除、
+    /// 新名被当成新自由图标，图标会被踢出围栏。
+    fn absorb_owned_renames(&mut self, actual: &[(i32, String, i32, i32)]) -> bool {
+        let renames = detect_owned_renames(
+            &self.cfg.fences,
+            &self.icon_indices,
+            &self.expected,
+            actual,
+        );
+        if renames.is_empty() {
+            return false;
+        }
+        for (old, new) in &renames {
+            for f in self.cfg.fences.iter_mut() {
+                for name in f.icons.iter_mut() {
+                    if name == old {
+                        *name = new.clone();
+                    }
+                }
+            }
+            self.ownership_missing.remove(old);
+            if let Some(v) = self.drawn_local.remove(old) {
+                self.drawn_local.insert(new.clone(), v);
+            }
+            if let Some(v) = self.move_pending.remove(old) {
+                self.move_pending.insert(new.clone(), v);
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1384,5 +1553,138 @@ mod tests {
         assert!(!update_recycling(&mut r, &[], now));
         assert!(r.contains_key("live"));
         assert!(!r.contains_key("expired"), "空快照下已到期项也要清掉，避免预检永久强制全量");
+    }
+
+    #[test]
+    fn free_icon_target_is_resubmitted_after_explorer_rollback() {
+        let mut a = App::new(
+            Config::default(),
+            std::path::PathBuf::new(),
+            None,
+            None,
+            crate::app::test_util::test_env(),
+        );
+        let target = (14, 510);
+        let old = (999, 391);
+        a.expected.insert("EV".to_string(), target);
+        a.move_pending.insert(
+            "EV".to_string(),
+            (target, Instant::now() - std::time::Duration::from_millis(MOVE_GRACE_MS + 50)),
+        );
+        // 宽限期已过、真实位置被 Explorer 回滚到旧格：重新提交目标并保持目标期望
+        let mut moves = Vec::new();
+        let pos = a.reconcile_free_position("EV", 5, old.0, old.1, &mut moves);
+        assert_eq!(pos, target);
+        assert_eq!(a.expected.get("EV"), Some(&target));
+        assert_eq!(moves, vec![(5, target.0, target.1)]);
+        assert_eq!(a.free_move_tries.get("EV"), Some(&1));
+        // 刚重新提交 → 新宽限期内的偏离不重复提交，也不认领旧格
+        let mut moves = Vec::new();
+        let pos = a.reconcile_free_position("EV", 5, old.0, old.1, &mut moves);
+        assert_eq!(pos, target);
+        assert!(moves.is_empty(), "宽限期内不重复提交");
+        // 真实位置落到目标 → 核验通过，清掉记录
+        let mut moves = Vec::new();
+        let pos = a.reconcile_free_position("EV", 5, target.0, target.1, &mut moves);
+        assert_eq!(pos, target);
+        assert!(moves.is_empty());
+        assert!(!a.move_pending.contains_key("EV"));
+        assert!(!a.free_move_tries.contains_key("EV"));
+        // 重试次数用尽仍落不了地：认领真实位置，不再无限拉扯
+        a.move_pending.insert(
+            "EV".to_string(),
+            (target, Instant::now() - std::time::Duration::from_millis(MOVE_GRACE_MS + 50)),
+        );
+        a.free_move_tries.insert("EV".to_string(), FREE_MOVE_MAX_RETRIES);
+        let mut moves = Vec::new();
+        let pos = a.reconcile_free_position("EV", 5, old.0, old.1, &mut moves);
+        assert_eq!(pos, old);
+        assert!(moves.is_empty());
+        assert!(!a.move_pending.contains_key("EV"));
+    }
+
+    #[test]
+    fn probe_inputs_include_expired_free_pending_targets() {
+        let mut a = App::new(
+            Config::default(),
+            std::path::PathBuf::new(),
+            None,
+            None,
+            crate::app::test_util::test_env(),
+        );
+        a.icon_indices.insert("EV".to_string(), 5);
+        a.expected.insert("EV".to_string(), (14, 510));
+        // 宽限期内：免费图标已提交但还没到核验时间 → 不查
+        a.move_pending.insert("EV".to_string(), ((14, 510), Instant::now()));
+        let (_imm, free_pending, _owned) = a.owned_probe_inputs();
+        assert!(free_pending.is_empty(), "宽限期内的自由图标不参与预检");
+        // 宽限期已过：必须被列入预检清单，真实位置偏离才能发现并重新落位
+        a.move_pending.insert(
+            "EV".to_string(),
+            ((14, 510), Instant::now() - std::time::Duration::from_millis(MOVE_GRACE_MS + 50)),
+        );
+        let (_imm, free_pending, _owned) = a.owned_probe_inputs();
+        assert_eq!(free_pending, vec![(5, 14, 510)]);
+    }
+
+
+    #[test]
+    fn release_probe_only_checks_owned_icons_not_pending_free_ones() {
+        let mut a = App::new(
+            Config::default(),
+            std::path::PathBuf::new(),
+            None,
+            None,
+            crate::app::test_util::test_env(),
+        );
+        a.cfg.fences = vec![fence_with(&["EV"])];
+        a.icon_indices.insert("EV".to_string(), 5);
+        a.icon_indices.insert("抖音".to_string(), 9);
+        a.expected.insert("EV".to_string(), (14, 510));
+        a.expected.insert("抖音".to_string(), (90, 10));
+        let now = Instant::now();
+        // 归属图标 EV 在移动宽限内：不算偏离
+        a.move_pending.insert("EV".to_string(), ((14, 510), now));
+        // 自由图标「抖音」早就过了核验宽限（拖放尾段复核拍正是这个时刻）
+        a.move_pending.insert(
+            "抖音".to_string(),
+            ((90, 10), now - std::time::Duration::from_millis(MOVE_GRACE_MS + 50)),
+        );
+        let (imm, owned) = a.owned_release_probe();
+        assert!(!imm);
+        assert!(owned.is_empty(), "收尾复核拍不能把待核验自由图标送进探测：{owned:?}");
+        // 宽限一过，归属图标该被查出；自由图标仍然不在复核拍清单里（由轮询核验）
+        a.move_pending.insert(
+            "EV".to_string(),
+            ((14, 510), now - std::time::Duration::from_millis(MOVE_GRACE_MS + 50)),
+        );
+        let (_, owned) = a.owned_release_probe();
+        assert_eq!(owned, vec![(5, 14, 510)]);
+        // 轮询路径（prepare_poll_spec 用的清单）仍带着自由图标，回滚兜底没丢
+        let (_imm, free_pending, _o) = a.owned_probe_inputs();
+        assert_eq!(free_pending, vec![(9, 90, 10)]);
+    }
+
+    #[test]
+    fn stale_free_pending_is_cleared_when_expected_target_is_overwritten() {
+        let mut a = App::new(
+            Config::default(),
+            std::path::PathBuf::new(),
+            None,
+            None,
+            crate::app::test_util::test_env(),
+        );
+        a.move_pending.insert("EV".to_string(), ((14, 510), Instant::now()));
+        a.free_move_tries.insert("EV".to_string(), 2);
+        // 期望位置仍是提交过的目标：核验记录保留（宽限计时不变）
+        a.clear_stale_free_pending("EV", (14, 510));
+        assert!(a.move_pending.contains_key("EV"));
+        assert_eq!(a.free_move_tries.get("EV"), Some(&2));
+        // 期望位置被自动排序 / 吸附改写：旧目标记录与重试次数一起作废
+        a.clear_stale_free_pending("EV", (999, 391));
+        assert!(!a.move_pending.contains_key("EV"));
+        assert!(!a.free_move_tries.contains_key("EV"));
+        // 没有记录的名字无副作用
+        a.clear_stale_free_pending("不存在", (0, 0));
     }
 }

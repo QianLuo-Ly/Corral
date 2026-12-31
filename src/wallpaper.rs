@@ -23,7 +23,7 @@ pub struct Wallpaper {
     pub w: usize,
     pub h: usize,
     /// 虚拟屏原点（所有显示器并集左上角的全局屏幕坐标，副屏在左/上时可为负）。
-    /// `data` 按虚拟屏尺寸生成，`at` / `blit_opaque` 接收的仍是全局屏幕坐标，内部减原点换算。
+    /// `data` 按虚拟屏尺寸生成，`at` 接收的仍是全局屏幕坐标，内部减原点换算。
     pub ox: i32,
     pub oy: i32,
     /// 0x00RRGGBB，按虚拟屏局部坐标（0..w, 0..h）
@@ -236,37 +236,6 @@ impl Wallpaper {
             true
         } else {
             false
-        }
-    }
-
-    /// 把壁纸按全局屏幕坐标 (sx, sy) 起的 w×h 区域批量复制到 dst（0xFFRRGGBB）。
-    /// 内部按虚拟屏原点换算为局部坐标；超出虚拟屏范围按边缘像素延展；
-    /// 整块都在屏内时按行 memcpy，比逐像素 `at()` 少掉每次两重 clamp 与分支。
-    pub fn blit_opaque(&self, dst: &mut [u32], sx: i32, sy: i32, w: usize, h: usize) {
-        if w == 0 || h == 0 || self.w == 0 || self.h == 0 || dst.len() < w * h {
-            return;
-        }
-        let lx = sx - self.ox;
-        let ly = sy - self.oy;
-        let sw = self.w as i32;
-        let sh = self.h as i32;
-        let full_x = lx >= 0 && lx as usize + w <= self.w;
-        for y in 0..h {
-            let wy = (ly + y as i32).clamp(0, sh - 1) as usize;
-            let src_row = &self.data[wy * self.w..wy * self.w + self.w];
-            let dst_row = &mut dst[y * w..(y + 1) * w];
-            if full_x {
-                let s = lx as usize;
-                let src = &src_row[s..s + w];
-                for (d, &sv) in dst_row.iter_mut().zip(src) {
-                    *d = 0xFF00_0000 | sv;
-                }
-            } else {
-                for (x, p) in dst_row.iter_mut().enumerate() {
-                    let wx = (lx + x as i32).clamp(0, sw - 1) as usize;
-                    *p = 0xFF00_0000 | src_row[wx];
-                }
-            }
         }
     }
 

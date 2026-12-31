@@ -1,4 +1,5 @@
 use crate::platform::*;
+use super::diag::{TIMER_DEBUG_NUDGE, debug_hover, debug_nudge_start, debug_nudge_tick};
 pub(crate) fn selection_class() -> PCWSTR {
     static NAME: OnceLock<Vec<u16>> = OnceLock::new();
     let v = NAME.get_or_init(|| SELECT_CLASS.encode_utf16().chain(std::iter::once(0)).collect());
@@ -190,13 +191,6 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             WM_TIMER if wparam.0 == TIMER_CURSOR => {
                 tick_hover_cursor();
-                return LRESULT(0);
-            }
-            WM_TIMER if wparam.0 == TIMER_REFRESH_RETRY => {
-                let _ = KillTimer(Some(hwnd), TIMER_REFRESH_RETRY);
-                for id in take_pending_refreshes() {
-                    post_to_fence(id, WM_APP_REFRESH);
-                }
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == TIMER_DESK_IO_RETRY => {
@@ -435,6 +429,20 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 debug_hover(wparam.0 as u32);
                 return LRESULT(0);
             }
+            WM_APP_DEBUG_HOVER_TITLE => {
+                // 与低层鼠标钩子里的悬停控件判定走同一条刷新路径：换 HOVER_TITLE + 投递重绘
+                let id = wparam.0 as u32;
+                let old = HOVER_TITLE.swap(id, Ordering::Relaxed);
+                if old != id {
+                    if old != 0 {
+                        post_to_fence(old, WM_APP_REFRESH);
+                    }
+                    if id != 0 {
+                        post_to_fence(id, WM_APP_REFRESH);
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_APP_DEBUG_NUDGE => {
                 let p = lparam.0 as u64;
                 debug_nudge_start(
@@ -447,12 +455,8 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 return LRESULT(0);
             }
             msg if Some(msg) == crate::dock::ack_msg() => {
-                // explorer 里的钩子回执：桌面列表已按 wparam 版本画完（面板 + 图标同帧）
+                // explorer 里的钩子回执：桌面列表已按 wparam 版本画完（面板窗口自绘，钩子只管图标）
                 crate::dock::acked(wparam.0 as u32);
-                // 双缓冲占满期间推迟的刷新：回执一到立刻重投，不必等重试定时器
-                for id in take_pending_refreshes() {
-                    post_to_fence(id, WM_APP_REFRESH);
-                }
                 return LRESULT(0);
             }
             msg if Some(msg) == crate::dock::desk_changed_msg() => {
@@ -497,80 +501,6 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 /// 一次拖放从松手到落位稳定需要复核的拍数（130ms/拍 ≈ 1.2s）
 const SETTLE_TICKS: u32 = 9;
 
-// ---------------------------------------------------------------- 调试：模拟悬停 / 拖动（录屏验证用）
-
-const TIMER_DEBUG_NUDGE: usize = 7;
-/// 模拟拖动状态：(围栏 id, 起点, 位移增量, 时长 ms, 已走拍数)
-type NudgeState = (u32, (i32, i32), (i32, i32), u32, u32);
-static NUDGE: Mutex<Option<NudgeState>> = Mutex::new(None);
-
-/// 等价于「鼠标移到围栏 id 的标题条上」：id = 0 表示移开。直接走真实的 update_rollup 状态机。
-unsafe fn debug_hover(id: u32) {
-    let pt = if id == 0 {
-        (1, app::app().borrow().screen.1 - 2)
-    } else {
-        app::app()
-            .borrow()
-            .fence(id)
-            .map(|f| (f.x + f.w / 2, f.y + TITLE_H / 2))
-            .unwrap_or((1, 1))
-    };
-    let _ = pt;
-    ROLLUP_PIN.store(if id == 0 { -1 } else { id as isize }, Ordering::Relaxed);
-    // 钉住期间 update_rollup 直接返回，所以这里走真正的状态切换函数
-    unsafe { apply_rollup_hover(if id == 0 { 0 } else { id }) };
-}
-
-/// 模拟一次围栏拖动：16ms 一拍把光标从起点线性推到终点，每拍走真实的 apply_drag 路径。
-unsafe fn debug_nudge_start(hwnd: HWND, id: u32, dx: i32, dy: i32, ms: u32) {
-    unsafe {
-        let start = app::app()
-            .borrow()
-            .fence(id)
-            .map(|f| (f.x + f.w / 2, f.y + f.h / 2))
-            .unwrap_or((0, 0));
-        app::app().borrow_mut().begin_drag(id, DragKind::Move, start);
-        DEBUG_NUDGE_ACTIVE.store(true, Ordering::Relaxed);
-        if let Ok(mut n) = NUDGE.lock() {
-            *n = Some((id, start, (dx, dy), ms.max(16), 0));
-        }
-        let _ = SetTimer(Some(hwnd), TIMER_DEBUG_NUDGE, 16, None);
-    }
-}
-
-unsafe fn debug_nudge_tick(hwnd: HWND) {
-    unsafe {
-        let Some((id, start, (dx, dy), ms, tick)) = NUDGE.lock().ok().and_then(|n| *n) else {
-            let _ = KillTimer(Some(hwnd), TIMER_DEBUG_NUDGE);
-            return;
-        };
-        let total = (ms / 16).max(1);
-        if tick >= total {
-            if let Ok(mut n) = NUDGE.lock() {
-                *n = None;
-            }
-            let _ = KillTimer(Some(hwnd), TIMER_DEBUG_NUDGE);
-            let _ = app::app().borrow_mut().drag.take();
-            DEBUG_NUDGE_ACTIVE.store(false, Ordering::Relaxed);
-            finish_fence_drag(id);
-            app::app().borrow().save();
-            return;
-        }
-        let t = (tick + 1) as f32 / total as f32;
-        let e = 1.0 - (1.0 - t).powi(3);
-        let cx = start.0 + (dx as f32 * e).round() as i32;
-        let cy = start.1 + (dy as f32 * e).round() as i32;
-        if let Ok(mut a) = app::app().try_borrow_mut()
-            && a.apply_drag((cx, cy), false).is_some() {
-                a.sync_fence_icons(id);
-            }
-        update_icon_clipping();
-        refresh_by_id(id);
-        if let Ok(mut n) = NUDGE.lock() {
-            *n = Some((id, start, (dx, dy), ms, tick + 1));
-        }
-    }
-}
 /// 当前正在复核的拖放（松手点 + 被拖图标名 + 是否落在桌面上下文）
 static ACTIVE_ICON_DROP: Mutex<Option<app::IconDrop>> = Mutex::new(None);
 
@@ -669,6 +599,14 @@ pub(crate) unsafe fn create_tray_window() {
 /// 最后（除非开启了「退出时还原位置」）把桌面图标按当前排序重新自动整理回左侧。
 pub(crate) unsafe fn exit_app() {
     unsafe {
+        // 启动走的是不建 Shell 视图的快路径（视图归后台 desk-io 线程持有）：退出收尾的
+        // 位置还原 / 桌面标志恢复 / 退出整理都要用主线程的 Shell 视图接口，这里补建一次
+        // （退出路径允许短暂阻塞，explorer 正常时只需毫秒级）。
+        if let Ok(mut a) = app::app().try_borrow_mut()
+            && let Some(d) = a.desk.as_mut()
+        {
+            d.ensure_view();
+        }
         let handles: Vec<isize>;
         let arrange: bool;
         {
@@ -696,9 +634,9 @@ pub(crate) unsafe fn exit_app() {
             a.save();
             handles = a.hwnds.values().copied().collect();
         }
-        // 退出前必须清掉桌面 ListView 的裁剪 region，否则图标会被永久挖掉；
-        // 同时关闭箭头隐藏开关，让钩子把快捷方式 overlay 位写回再重画
-        crate::dock::set_hide_arrows(false);
+        // 退出前必须清掉桌面 ListView 的裁剪 region，否则图标会被永久挖掉。
+        // 隐藏箭头开关不在退出时关闭：dock 钩子留在 explorer 里继续按共享状态里的最后一次配置
+        // 过滤 overlay 位 —— Corral 没在运行时桌面也不会重新冒出小箭头（要恢复箭头请在设置里关开关）。
         clear_icon_clipping();
         close_settings_window();
         close_quick_hide_hint();
@@ -744,235 +682,5 @@ pub(crate) unsafe fn exit_app() {
         // 避免钩子随后发现进程结束时又拉起 `corral --arrange` 重复整理一遍
         crate::dock::disable_owner_helper();
         PostQuitMessage(0);
-    }
-}
-
-/// 上一次尝试重连桌面的时刻（避免 Explorer 还没起来时每个看门狗拍都跑一次 COM 枚举）
-static REATTACH_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Explorer 重启（崩溃 / 手动结束 / 更新）后旧桌面 ListView、围栏子窗口和注入的钩子全部销毁：
-/// 校验缓存的桌面句柄是否还有效，失效则重新连接桌面、重建围栏窗口并重新接管图标。
-/// 启动时桌面尚未就绪（开机自启早于 explorer / 登出重登，纯窗口模式）也由这里延迟接入。
-/// 由 `TaskbarCreated` 广播、看门狗与延迟接入重试定时器共同触发（每秒最多尝试一次）。
-pub(crate) unsafe fn reattach_desktop() -> bool {
-    unsafe {
-        // 先算完状态并释放 App 借用：纯窗口模式分支要调用 try_attach_desktop 内部会 borrow_mut，
-        // 不能带着 match 里的只读借用进去（否则 RefCell already borrowed）
-        let desk_state = {
-            let Ok(a) = app::app().try_borrow() else { return false };
-            a.desk.as_ref().map(|d| {
-                !IsWindow(Some(d.defview)).as_bool()
-                    || !IsWindow(Some(d.lv)).as_bool()
-                    || !IsWindow(Some(d.host)).as_bool()
-            })
-        };
-        let Some(desk_lost) = desk_state else {
-            return try_attach_desktop();
-        };
-        if !desk_lost {
-            return false;
-        }
-        let now = GetTickCount64();
-        let last = REATTACH_LAST.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < 1000 {
-            return false;
-        }
-        REATTACH_LAST.store(now, Ordering::Relaxed);
-        let desk = match crate::desktop::Desktop::open() {
-            Ok(d) => d,
-            Err(_) => {
-                // explorer 刚被拉起时桌面视图可能还没就绪：等下一拍看门狗再试
-                return false;
-            }
-        };
-        log_info!("检测到 Explorer 重启，正在重新连接桌面图标层");
-        // 新桌面上重新关掉「自动排列图标 / 对齐网格」（Explorer 重启后可能被恢复默认），并同步持久化原值
-        ensure_free_positioning_persist(&desk);
-        // 旧窗口已随旧 Explorer 销毁：清掉所有旧句柄、动画、图标位置缓存，换上新桌面
-        {
-            let mut a = app::app().borrow_mut();
-            a.hwnds.clear();
-            a.frames.clear();
-            a.drag = None;
-            a.rollup_anims.clear();
-            a.reflows.clear();
-            a.slides.clear();
-            a.slides_hold = None;
-            a.avoid.clear();
-            a.avoid_hold = None;
-            a.expected.clear();
-            a.icon_screen.clear();
-            a.icon_screen_idx.clear();
-            a.local_layout.clear();
-            a.icon_indices.clear();
-            a.drawn_local.clear();
-            a.move_pending.clear();
-            a.known.clear();
-            a.free_seen.clear();
-            a.free_watch_ticks = 0;
-            a.icons_hidden = false;
-            a.peek_showing = false;
-            a.renaming = false;
-            a.menu_open = false;
-            a.hint_open = false;
-            a.apply_desktop(Some(desk), crate::platform::capture_screen_env());
-        }
-        // 后台桌面 I/O 线程切到新桌面连接（旧代次回执全部作废，得赶在下面清裁剪/钉子之前）
-        crate::platform::reset_desk_io();
-        // 旧桌面重连后速隐状态已重置：提示窗也一并收起，避免残留半屏提示
-        close_quick_hide_hint();
-        // 旧 Explorer 的钩子已经消失：清掉共享状态里的裁剪 / 钉子 / 面板，并让绘制缓存全部作废
-        crate::dock::reset_after_explorer_restart();
-        reset_render_caches();
-        clear_icon_clipping();
-        // 新桌面上必须重新关掉「自动排列图标 / 对齐网格」，再建回围栏窗口
-        let fences: Vec<FenceConfig> = app::app().borrow().cfg.fences.clone();
-        for f in &fences {
-            match create_fence_window(f) {
-                Ok(h) => {
-                    app::app().borrow_mut().hwnds.insert(f.id, h.0 as isize);
-                }
-                Err(e) => log_error!("重建围栏窗口失败 ({}): {e:#}", f.title),
-            }
-        }
-        // 按当前配置把所有归属图标重新摆回各自围栏格子
-        let _ = app::app().borrow_mut().sync_icons(true, None);
-        update_icon_clipping();
-        for f in &fences {
-            refresh_by_id(f.id);
-        }
-        crate::dock::flush();
-        log_info!("Explorer 重启重连完成：已重建 {} 个围栏", fences.len());
-        true
-    }
-}
-
-/// 桌面已连接但 Shell 视图接口当时尚未就绪（Explorer 重启 / 登录早期常见）：
-/// 同步定时器每拍调用一次补拿接口，拿到后重新关闭「自动排列 / 对齐网格」并持久化原值。
-/// 返回 true 表示本次刚补齐。视图已就绪时只是一次廉价检查。
-pub(crate) unsafe fn retry_desktop_view() -> bool {
-    let mut a = match app::app().try_borrow_mut() {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
-    if a.desk.as_ref().is_none_or(|d| d.has_view()) {
-        return false;
-    }
-    let saved = a.cfg.desktop_folder_flags.unwrap_or(0);
-    let Some(d) = a.desk.as_mut() else { return false };
-    if !d.ensure_view() {
-        return false;
-    }
-    let (orig, ok) = d.ensure_free_positioning(saved);
-    let mut changed = false;
-    if orig != saved {
-        a.cfg.desktop_folder_flags = (orig != 0).then_some(orig);
-        changed = true;
-    }
-    if changed {
-        a.save();
-    }
-    if !ok {
-        log_warn!("Shell 视图接口补齐后仍未能关闭桌面自动排列 / 对齐网格，图标位置可能被 Explorer 重置");
-    }
-    true
-}
-
-/// 关闭桌面「自动排列图标 / 对齐网格」并把原始标志持久化（幂等；失败只记警告）
-unsafe fn ensure_free_positioning_persist(desk: &crate::desktop::Desktop) {
-    let saved_flags = app::app()
-        .try_borrow()
-        .map(|a| a.cfg.desktop_folder_flags.unwrap_or(0))
-        .unwrap_or(0);
-    let (orig_flags, ok) = desk.ensure_free_positioning(saved_flags);
-    if orig_flags != saved_flags {
-        let mut a = app::app().borrow_mut();
-        a.cfg.desktop_folder_flags = (orig_flags != 0).then_some(orig_flags);
-        a.save();
-    }
-    if !ok {
-        log_warn!("未能关闭桌面自动排列 / 对齐网格，图标位置可能被 Explorer 重置");
-    }
-}
-
-/// 纯窗口模式（启动时桌面图标层未就绪，如开机自启早于 explorer / 登出重登）下的延迟接入：
-/// Explorer 桌面就绪后连接桌面、关掉自动排列、换挂载窗口、初始化绘制钩子并补齐钩子与定时器。限频 1s。
-unsafe fn try_attach_desktop() -> bool {
-    unsafe {
-        let now = GetTickCount64();
-        if now.saturating_sub(REATTACH_LAST.load(Ordering::Relaxed)) < 1000 {
-            return false;
-        }
-        REATTACH_LAST.store(now, Ordering::Relaxed);
-        let Ok(desk) = crate::desktop::Desktop::open() else {
-            return false;
-        };
-        log_info!("桌面图标层已就绪，开始延迟接入（此前为纯窗口模式）");
-        ensure_free_positioning_persist(&desk);
-        // 纯窗口模式建的顶层围栏窗口还在，先拆掉（挂载态会重建为 Progman 子窗口）
-        let old_windows: Vec<isize> = app::app()
-            .try_borrow()
-            .map(|a| a.hwnds.values().copied().collect())
-            .unwrap_or_default();
-        for h in old_windows {
-            let _ = DestroyWindow(hwnd_from(h));
-        }
-        {
-            let mut a = app::app().borrow_mut();
-            a.hwnds.clear();
-            a.frames.clear();
-            a.drag = None;
-            a.rollup_anims.clear();
-            a.reflows.clear();
-            a.slides.clear();
-            a.slides_hold = None;
-            a.avoid.clear();
-            a.avoid_hold = None;
-            a.expected.clear();
-            a.icon_screen.clear();
-            a.icon_screen_idx.clear();
-            a.local_layout.clear();
-            a.icon_indices.clear();
-            a.drawn_local.clear();
-            a.move_pending.clear();
-            a.known.clear();
-            a.free_seen.clear();
-            a.free_watch_ticks = 0;
-            a.icons_hidden = false;
-            a.peek_showing = false;
-            a.renaming = false;
-            a.menu_open = false;
-            a.hint_open = false;
-            a.apply_desktop(Some(desk), crate::platform::capture_screen_env());
-        }
-        // 后台桌面 I/O 线程切到刚接入的桌面连接（旧代次回执全部作废）
-        crate::platform::reset_desk_io();
-        // 纯窗口模式启动时没有加载壁纸（挂载模式合成假透明背景要用）
-        let (vx, vy, vw, vh) = crate::platform::virtual_screen();
-        let wallpaper = crate::wallpaper::Wallpaper::load(vx, vy, vw.max(1) as usize, vh.max(1) as usize);
-        app::app().borrow_mut().wallpaper = Some(wallpaper);
-        crate::dock::init();
-        reset_render_caches();
-        close_quick_hide_hint();
-        clear_icon_clipping();
-        let fences: Vec<FenceConfig> = app::app().borrow().cfg.fences.clone();
-        for f in &fences {
-            match create_fence_window(f) {
-                Ok(h) => {
-                    app::app().borrow_mut().hwnds.insert(f.id, h.0 as isize);
-                }
-                Err(e) => log_error!("延迟接入重建围栏窗口失败 ({}): {e:#}", f.title),
-            }
-        }
-        // 钩子与同步 / 看门狗定时器：启动时纯窗口模式没装，接入后补齐
-        install_desk_runtime();
-        let _ = app::app().borrow_mut().sync_icons(true, None);
-        update_icon_clipping();
-        for f in &fences {
-            refresh_by_id(f.id);
-        }
-        crate::dock::flush();
-        log_info!("桌面图标层延迟接入完成：已重建 {} 个围栏", fences.len());
-        true
     }
 }

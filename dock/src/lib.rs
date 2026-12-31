@@ -4,10 +4,12 @@
 //! 逐项裁剪图标）：
 //!
 //! - 桌面图标始终是 Explorer 的真实列表项，位置由 Corral 通过 `IFolderView2` 摆放；
-//! - Corral 每推进一帧面板动画，就把「当前应该隐藏的屏幕矩形」写进共享内存并通知本 DLL；
+//! - 面板外观（底板 / 标题 / 标签条）由 Corral 自己的围栏窗口绘制（挂在 Progman 下、DefView
+//!   下方，D3D11 交换链呈现），本 DLL 不再画任何面板像素；Corral 每次状态变化把「当前应该
+//!   隐藏的屏幕矩形 / 面板几何 / 钉子 / 驱动位置」写进共享内存并通知本 DLL；
 //! - 本 DLL 在图标的同一次绘制里（`NM_CUSTOMDRAW`）把每个图标的绘制区与隐藏区求交裁剪，
-//!   露出来的部分照常画、被面板盖住的部分不画 —— 图标与面板逐帧同步，不需要搬动图标，
-//!   也不依赖跨进程 `SetWindowRgn` 那两三百毫秒的重绘延迟。
+//!   露出来的部分照常画、被面板盖住的部分不画，并在面板可见区域内让桌面上不属于任何围栏的
+//!   图标不画 —— 图标与面板逐帧同步，不需要搬动图标。
 //!
 //! 同步协议（共享内存 `SharedState`，seqlock：version 奇数 = Corral 正在写，偶数 = 稳定）：
 //! - Corral 每次改动（hidden / pins / 待重绘脏区）都 `version += 2`；
@@ -30,9 +32,9 @@ use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HMODULE, HWND, LPARAM, 
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BitBlt, ClientToScreen, CombineRgn, CreateCompatibleDC,
     CreateDIBSection, CreateRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    GetClipBox, GetDC, GetViewportOrgEx, HDC, InvalidateRgn, HGDIOBJ, HRGN, RGN_DIFF, RGN_OR, RDW_ALLCHILDREN, RDW_ERASE,
+    GetDC, GetViewportOrgEx, HDC, InvalidateRgn, HGDIOBJ, HRGN, RGN_DIFF, RGN_OR, RDW_ALLCHILDREN, RDW_ERASE,
     RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, RestoreDC,
-    SRCCOPY, SaveDC, ScreenToClient, SelectClipRgn, SelectObject, SetRectRgn, SetViewportOrgEx, StretchDIBits, UpdateWindow,
+    SRCCOPY, SaveDC, ScreenToClient, SelectObject, SetRectRgn, SetViewportOrgEx, StretchDIBits, UpdateWindow,
 };
 
 // 共享协议（共享内存布局 / 命名约定 / 容量常量）统一定义在独立 crate，主程序与 DLL 共用同一份 ABI 定义
@@ -77,8 +79,9 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, SetTimer, ShowWindow,
-    SW_HIDE, WM_NCHITTEST, WM_NOTIFY, WM_TIMER,
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, HCURSOR, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENWSE,
+    IDC_SIZENS, IDC_SIZEWE, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, SetCursor, SetTimer, ShowWindow, SW_HIDE,
+    WM_NCHITTEST, WM_NOTIFY, WM_SETCURSOR, WM_TIMER,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -93,6 +96,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::System::Threading::{CreateThread, THREAD_CREATION_FLAGS};
 
 mod arrows;
+mod bulk;
 mod drive;
 mod ghost;
 mod hook;
@@ -102,6 +106,7 @@ mod state;
 mod unload;
 
 pub(crate) use arrows::*;
+pub(crate) use bulk::*;
 pub(crate) use drive::*;
 pub(crate) use ghost::*;
 pub(crate) use hook::*;

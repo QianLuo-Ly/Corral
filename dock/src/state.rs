@@ -238,6 +238,48 @@ pub(crate) unsafe fn shared_fresh() -> bool {
     }
 }
 
+/// 悬停 / 拖动光标的系统游标缓存（按 `CURSOR_KIND_*` 下标，0 不用）
+static SYS_CURSOR_CACHE: [AtomicIsize; 6] = [const { AtomicIsize::new(0) }; 6];
+
+/// 按主程序发布的 `SharedState.hover_cursor` 设置当前系统光标，返回是否已接管。
+///
+/// 光标落在桌面列表 / DefView 上时归 explorer 的 shell UI 线程所有：主程序线程（以及它挂的
+/// 低层鼠标钩子）调用 `SetCursor` 不会改变屏幕上的光标形状，只有在本进程 UI 线程的
+/// `WM_SETCURSOR` 里设置才生效。所以子类回调在返回前调用这里，让缩放 / 移动光标真正显示出来。
+pub(crate) unsafe fn apply_shared_hover_cursor() -> bool {
+    unsafe {
+        if !shared_fresh() {
+            return false;
+        }
+        let p = shared_ptr();
+        if p.is_null() {
+            return false;
+        }
+        let kind = std::ptr::read_volatile(std::ptr::addr_of!((*p).hover_cursor));
+        let id = match kind {
+            CURSOR_KIND_SIZE_WE => IDC_SIZEWE,
+            CURSOR_KIND_SIZE_NS => IDC_SIZENS,
+            CURSOR_KIND_SIZE_NWSE => IDC_SIZENWSE,
+            CURSOR_KIND_SIZE_NESW => IDC_SIZENESW,
+            CURSOR_KIND_SIZE_ALL => IDC_SIZEALL,
+            _ => return false,
+        };
+        let slot = &SYS_CURSOR_CACHE[(kind as usize).min(5)];
+        let mut c = slot.load(Ordering::Relaxed);
+        if c == 0 {
+            match LoadCursorW(None, id) {
+                Ok(h) if !h.0.is_null() => {
+                    c = h.0 as isize;
+                    slot.store(c, Ordering::Relaxed);
+                }
+                _ => return false,
+            }
+        }
+        SetCursor(Some(HCURSOR(c as *mut c_void)));
+        true
+    }
+}
+
 /// 从活跃转入休眠：清空缓存/定格浮窗/定时器并恢复 DC 状态，之后回调不再做任何事。
 pub(crate) unsafe fn go_dormant() {
     unsafe {
@@ -361,7 +403,7 @@ pub(crate) unsafe fn spawn_arrange_helper() {
 }
 
 /// 写入方进程死亡后的自动清理：清空所有钩子缓存/定格浮窗，并强刷桌面列表一次，
-/// 把上一次画进 ListView 表面的面板像素擦掉、让图标按正常桌面方式重画。
+/// 让图标按正常桌面方式重画（面板像素由 Corral 的围栏窗口绘制，随进程退出一起消失）。
 /// 不论 Corral 是正常退出还是被强杀（IDE 点停止），桌面都不会留下围栏残影。
 pub(crate) unsafe fn owner_watch_tick(hwnd: HWND) {
     unsafe {
@@ -387,7 +429,7 @@ pub(crate) unsafe fn owner_watch_tick(hwnd: HWND) {
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).panel_count), 0);
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).dirty_count), 0);
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).dirty_full), 0);
-            std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).hide_arrows), 0);
+            // 注意：不清 hide_arrows —— 隐藏箭头按用户最后一次的配置保持生效，Corral 退出后也不恢复箭头
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).version), nv);
         }
         go_dormant();
@@ -395,7 +437,7 @@ pub(crate) unsafe fn owner_watch_tick(hwnd: HWND) {
         if lv_raw != 0 {
             let lv = HWND(lv_raw as *mut c_void);
             if IsWindow(Some(lv)).as_bool() {
-                // 隐藏箭头的过滤已随共享状态失效，整面重画让快捷方式恢复箭头
+                // 整面重画让残留裁剪 / 面板像素按正常桌面重画；箭头过滤仍生效，不会露出箭头
                 let _ = RedrawWindow(Some(lv), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
             }
         }
@@ -556,7 +598,11 @@ pub(crate) unsafe fn load_snap(lv: HWND) -> Arc<Snap> {
 /// 必须在 UI 线程执行——dock 消息线程跨线程 SendMessageW 到 ListView 会阻塞等 explorer UI 线程。
 pub(crate) unsafe fn compute_keep_rects(lv: HWND, snap: &mut Snap) {
     unsafe {
-        for ki in 0..snap.keep_count {
+        let n = snap.keep_count;
+        // 第一遍：取每项的项矩形与（含钉子平移后的）实际位置，并标出「偏离自己期望格」的项
+        let mut actual = [[i32::MIN, i32::MIN]; MAX_KEEP];
+        let mut off_own = [false; MAX_KEEP];
+        for ki in 0..n {
             let idx = snap.keep[ki] as usize;
             let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             let ok = SendMessageW(
@@ -570,13 +616,13 @@ pub(crate) unsafe fn compute_keep_rects(lv: HWND, snap: &mut Snap) {
                 && rc.bottom > rc.top;
             if !ok {
                 snap.keep_rects[ki] = [0, 0, 0, 0];
+                snap.keep_displaced[ki] = false;
                 continue;
             }
             let pin = snap.pin_target(idx);
             let expect = snap.keep_pos[ki];
             let need_pos = pin.is_some() || expect[0] != i32::MIN;
             let (mut dx, mut dy) = (0i32, 0i32);
-            let mut displaced = false;
             if need_pos {
                 let mut pt = POINT::default();
                 if SendMessageW(
@@ -591,16 +637,44 @@ pub(crate) unsafe fn compute_keep_rects(lv: HWND, snap: &mut Snap) {
                         dx = tx - pt.x;
                         dy = ty - pt.y;
                     }
-                    if expect[0] != i32::MIN
-                        && ((pt.x + dx - expect[0]).abs() > KEEP_POS_TOLERANCE
-                            || (pt.y + dy - expect[1]).abs() > KEEP_POS_TOLERANCE)
-                    {
-                        displaced = true;
-                    }
+                    actual[ki] = [pt.x + dx, pt.y + dy];
                 }
             }
-            snap.keep_displaced[ki] = displaced;
+            if expect[0] != i32::MIN
+                && actual[ki][0] != i32::MIN
+                && ((actual[ki][0] - expect[0]).abs() > KEEP_POS_TOLERANCE
+                    || (actual[ki][1] - expect[1]).abs() > KEEP_POS_TOLERANCE)
+            {
+                off_own[ki] = true;
+            }
             snap.keep_rects[ki] = [rc.left + dx, rc.top + dy, rc.right + dx, rc.bottom + dy];
+        }
+        // 第二遍：判 displaced（Explorer 原生排序把归属图标散到桌面网格）。
+        // 若项的实际位置恰好落在另一个**同样偏离自己期望格**的归属图标期望格上，这是拖动中
+        // Explorer 把被拖项从列表临时移除 / 重插导致的项索引整体错位（列表项与期望格的映射
+        // 临时挪了一格），不是原生排序；此时照常绘制该位置（图标仍在围栏格子里，视觉正常），
+        // 否则整面图标会凭空消失一帧。
+        for ki in 0..n {
+            let act = actual[ki];
+            let mut displaced = off_own[ki];
+            if displaced {
+                let mut permuted = false;
+                for kj in 0..n {
+                    if kj == ki || !off_own[kj] {
+                        continue;
+                    }
+                    let e = snap.keep_pos[kj];
+                    if e[0] != i32::MIN
+                        && (act[0] - e[0]).abs() <= KEEP_POS_TOLERANCE
+                        && (act[1] - e[1]).abs() <= KEEP_POS_TOLERANCE
+                    {
+                        permuted = true;
+                        break;
+                    }
+                }
+                displaced = !permuted;
+            }
+            snap.keep_displaced[ki] = displaced;
         }
         snap.keep_rects_valid = true;
         snap.keep_rects_tick = GetTickCount64();

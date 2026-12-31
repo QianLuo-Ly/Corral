@@ -667,18 +667,26 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
         }
-        let text = serde_json::to_string_pretty(self)?;
-        // 先写临时文件再改名替换：直接覆盖写盘时中途崩溃/断电会把 config.json 截成半截 JSON，
-        // 下次启动解析失败就退回默认配置，所有围栏布局一起丢失
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &text)
-            .with_context(|| format!("写入配置失败: {}", tmp.display()))?;
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::write(path, &text)
-                .with_context(|| format!("写入配置失败: {}", path.display()))?;
+        // 复用线程局部序列化缓冲，避免每次保存都新分配一份 JSON 字符串（松手/归属变化时会频繁落盘）
+        thread_local! {
+            static SAVE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        Ok(())
+        SAVE_BUF.with(|cell| -> Result<()> {
+            let mut text = cell.borrow_mut();
+            text.clear();
+            serde_json::to_writer_pretty(&mut *text, self)?;
+            // 先写临时文件再改名替换：直接覆盖写盘时中途崩溃/断电会把 config.json 截成半截 JSON，
+            // 下次启动解析失败就退回默认配置，所有围栏布局一起丢失
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, &*text)
+                .with_context(|| format!("写入配置失败: {}", tmp.display()))?;
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                std::fs::write(path, &*text)
+                    .with_context(|| format!("写入配置失败: {}", path.display()))?;
+            }
+            Ok(())
+        })
     }
 
     /// 首次运行：不预设示例围栏、不自动分组，桌面保持原样；

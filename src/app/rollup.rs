@@ -208,12 +208,7 @@ impl App {
             let dur_ms = if expanding { ROLLUP_OPEN_MS } else { ROLLUP_CLOSE_MS };
             self.rollup_anims.insert(
                 id,
-                RollAnim {
-                    from,
-                    to,
-                    start: Instant::now(),
-                    dur_ms,
-                },
+                RollAnim { from, to, start: Instant::now(), dur_ms },
             );
             changed.push((id, expanding));
         }

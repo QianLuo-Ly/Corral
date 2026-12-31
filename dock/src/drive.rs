@@ -52,7 +52,7 @@ pub(crate) fn drive_pending(s: &SharedState) -> bool {
 }
 
 /// 一帧位置推进完成后叫醒 dock 消息线程继续之前被推迟的重绘
-unsafe fn notify_dock_redraw() {
+pub(crate) unsafe fn notify_dock_redraw() {
     unsafe {
         let dw = DOCK_WND.load(Ordering::Acquire);
         let mid = MSG_ID.load(Ordering::Acquire);
@@ -63,7 +63,7 @@ unsafe fn notify_dock_redraw() {
 }
 
 /// 进程内获取桌面 `IFolderView2`；成功后缓存在线程局部变量里，后续帧零 COM 创建开销。
-unsafe fn drive_view() -> Option<IFolderView2> {
+pub(crate) unsafe fn drive_view() -> Option<IFolderView2> {
     unsafe {
         DRIVE_VIEW.with(|cell| {
             if let Some(v) = cell.borrow().as_ref() {
@@ -149,7 +149,17 @@ pub(crate) unsafe fn drive_tick(lv: HWND) {
             let pidls: Vec<*const ITEMIDLIST> = placed.iter().map(|(_, p, _)| *p as *const ITEMIDLIST).collect();
             let pts: Vec<POINT> = placed.iter().map(|(_, _, pt)| *pt).collect();
             let flags = SVSI_POSITIONITEM.0 as u32 | SVSI_NOSTATECHANGE;
+            let was_off = REDRAW_OFF.load(Ordering::Acquire);
             let hr = view.SelectAndPositionItems(pidls.len() as u32, pidls.as_ptr(), Some(pts.as_ptr()), flags);
+            // Explorer 的 SelectAndPositionItems 会把列表切到 WM_SETREDRAW(FALSE)，正常要等整批
+            // 移动结束才恢复；逐帧驱动每帧都是一次完整位置提交，必须立刻恢复重绘并重画，否则
+            // 连续拖动期间列表一直不画、图标整段冻在原位。恢复后也不走 150ms 稳定等待（那是给
+            // Explorer 自身批量更新收尾用的），本帧马上允许重绘。若调用前列表本来就被 Explorer
+            // 关着重绘（外部原子更新窗口），不动它，等 Explorer 自己恢复。
+            if !was_off && REDRAW_OFF.load(Ordering::Acquire) {
+                let _ = view.SetRedraw(true);
+                REDRAW_ON_TICK.store(0, Ordering::Release);
+            }
             if hr.is_err() {
                 mark_failed(p);
             } else {

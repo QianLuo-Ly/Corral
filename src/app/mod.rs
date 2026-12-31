@@ -1,7 +1,6 @@
 use crate::config::{Config, FenceConfig, IconPos, MIN_H, MIN_W, SHADOW_PAD, TITLE_CTRL_W, TITLE_H};
 use crate::desktop::Desktop;
 use crate::monitors::{MonitorInfo, ScreenEnv};
-use crate::paint::Frame;
 use crate::wallpaper::Wallpaper;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -73,6 +72,35 @@ fn lerp_pt(from: (i32, i32), to: (i32, i32), e: f64) -> (i32, i32) {
     (x.round() as i32, y.round() as i32)
 }
 
+/// 通用二维补间：起点 / 终点 / 起始时刻 / 时长 / 缓动曲线。
+/// 拖放滑动、自由图标避让、换行重排共用同一套 current / done 计算，避免各结构体各抄一遍。
+#[derive(Clone, Copy, Debug)]
+pub struct Tween {
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    /// 补间起始时刻（错峰压缩时可能晚于当前时刻，之前保持起点位置不动）
+    pub start: Instant,
+    pub ms: u64,
+    pub ease: Ease,
+}
+impl Tween {
+    pub fn current(&self, now: Instant) -> (i32, i32) {
+        if now < self.start {
+            return self.from;
+        }
+        let t = now.saturating_duration_since(self.start).as_millis() as f64 / self.ms.max(1) as f64;
+        let e = match self.ease {
+            Ease::Cubic => ease_out_cubic(t),
+            Ease::InOutCubic => ease_in_out_cubic(t),
+        };
+        lerp_pt(self.from, self.to, e)
+    }
+    pub fn done(&self, now: Instant) -> bool {
+        now >= self.start
+            && now.saturating_duration_since(self.start).as_millis() >= self.ms as u128
+    }
+}
+
 /// 自动补位（桌面自由图标 / 围栏内图标压缩）共用补间参数：
 /// - 基础时长 + 按位移线性加时（上限）：单格补位约 250ms，长距离稍慢，整列滑行速度观感一致；
 /// - 错峰步长必须大于 16ms 动画定时器节拍，否则相邻两颗落进同一帧一起起步，「逐颗跟上」变两两成堆；
@@ -116,19 +144,14 @@ pub struct SlideItem {
 /// 拖放落位滑动默认时长（毫秒，ease-out-cubic）
 pub const SLIDE_MS: u64 = 180;
 impl SlideItem {
+    pub fn tween(&self) -> Tween {
+        Tween { from: self.from, to: self.to, start: self.start, ms: self.ms, ease: self.ease }
+    }
     pub fn current(&self, now: Instant) -> (i32, i32) {
-        if now < self.start {
-            return self.from;
-        }
-        let t = now.saturating_duration_since(self.start).as_millis() as f64 / self.ms.max(1) as f64;
-        let e = match self.ease {
-            Ease::Cubic => ease_out_cubic(t),
-            Ease::InOutCubic => ease_in_out_cubic(t),
-        };
-        lerp_pt(self.from, self.to, e)
+        self.tween().current(now)
     }
     pub fn done(&self, now: Instant) -> bool {
-        now >= self.start && now.saturating_duration_since(self.start).as_millis() >= self.ms as u128
+        self.tween().done(now)
     }
 }
 
@@ -148,19 +171,14 @@ pub struct AvoidItem {
     pub ease: Ease,
 }
 impl AvoidItem {
+    pub fn tween(&self) -> Tween {
+        Tween { from: self.from, to: self.to, start: self.start, ms: self.ms, ease: self.ease }
+    }
     pub fn current(&self, now: Instant) -> (i32, i32) {
-        if now < self.start {
-            return self.from;
-        }
-        let t = now.saturating_duration_since(self.start).as_millis() as f64 / self.ms.max(1) as f64;
-        let e = match self.ease {
-            Ease::Cubic => ease_out_cubic(t),
-            Ease::InOutCubic => ease_in_out_cubic(t),
-        };
-        lerp_pt(self.from, self.to, e)
+        self.tween().current(now)
     }
     pub fn done(&self, now: Instant) -> bool {
-        now >= self.start && now.saturating_duration_since(self.start).as_millis() >= self.ms as u128
+        self.tween().done(now)
     }
 }
 
@@ -280,11 +298,7 @@ impl RollAnim {
     /// 当前动画高度（ease-in-out-cubic：起步柔和、中段加速、收尾减速）
     pub fn current_h(&self) -> i32 {
         let t = (self.start.elapsed().as_millis() as f64 / self.dur_ms.max(1) as f64).clamp(0.0, 1.0);
-        let e = if t < 0.5 {
-            4.0 * t * t * t
-        } else {
-            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-        };
+        let e = ease_in_out_cubic(t);
         (self.from as f64 + (self.to - self.from) as f64 * e).round() as i32
     }
     pub fn done(&self) -> bool {
@@ -303,13 +317,15 @@ pub struct ReflowItem {
 /// 图标换行重排动画时长（毫秒）
 pub const REFLOW_MS: u64 = 180;
 impl ReflowItem {
+    pub fn tween(&self) -> Tween {
+        Tween { from: self.from, to: self.to, start: self.start, ms: REFLOW_MS, ease: Ease::Cubic }
+    }
     /// 当前补间位置（围栏局部坐标，ease-out-cubic）
     pub fn current_local(&self, now: Instant) -> (i32, i32) {
-        let t = now.saturating_duration_since(self.start).as_millis() as f64 / REFLOW_MS as f64;
-        lerp_pt(self.from, self.to, ease_out_cubic(t))
+        self.tween().current(now)
     }
     pub fn done(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start).as_millis() >= REFLOW_MS as u128
+        self.tween().done(now)
     }
 }
 
@@ -334,8 +350,6 @@ pub struct App {
     pub menu_open: bool,
     /// 屏幕壁纸（挂载模式下用于合成假透明背景）
     pub wallpaper: Option<Wallpaper>,
-    /// 挂载模式下每个围栏当前提交给 WM_PAINT 的不透明帧缓存
-    pub frames: HashMap<u32, Frame>,
     /// 正在弹出标题重命名编辑框：钩子放行所有鼠标事件
     pub renaming: bool,
     /// 首次快速隐藏提示窗（「我的图标哪里去了？」）正在显示：钩子放行所有鼠标事件
@@ -382,9 +396,12 @@ pub struct App {
     pub reflows: HashMap<u32, Vec<ReflowItem>>,
     /// 每颗归属图标在围栏局部坐标里的目标位置（上一次同步的格子），用于判断是否换行重排
     pub drawn_local: HashMap<String, (i32, i32)>,
-    /// 最近一次已提交给 Explorer 的图标目标位置及时间：目标未变且在这段宽限期内不重复提交，
-    /// 避免 Explorer 移动补间还没结束时又被下一拍同步重新触发（反复摆位闪烁）
+    /// 最近一次已提交给 Explorer 的图标目标位置及时间（归属图标与自由图标共用）：
+    /// 目标未变且在这段宽限期内不重复提交，避免 Explorer 移动补间还没结束时又被下一拍同步
+    /// 重新触发（反复摆位闪烁）；自由图标提交后还据此核验真实位置有没有被 Explorer 回滚
     pub move_pending: HashMap<String, ((i32, i32), Instant)>,
+    /// 自由图标目标核验失败后的重试次数：连续多次重试仍落不了地就认领真实位置，别无限拉扯
+    pub free_move_tries: HashMap<String, u8>,
     /// 拖放结束后的图标滑动补间（进行中时 pins 由它接管，结束时一次性提交真实位置）
     pub slides: Vec<SlideItem>,
     /// 滑动补间已到终点、等待 explorer 按最终钉子位置画完一帧的版本与起始时间：
@@ -487,7 +504,6 @@ impl App {
             expected: HashMap::new(),
             menu_open: false,
             wallpaper,
-            frames: HashMap::new(),
             renaming: false,
             hint_open: false,
             known: HashSet::new(),
@@ -509,6 +525,7 @@ impl App {
             reflows: HashMap::new(),
             drawn_local: HashMap::new(),
             move_pending: HashMap::new(),
+            free_move_tries: HashMap::new(),
             slides: Vec::new(),
             slides_hold: None,
             last_full_sync: None,
@@ -689,7 +706,8 @@ fn normalize_fences(
     changed
 }
 
-/// 后台轮询预检所需的输入：归属图标里需要复核位置的那些（图标索引, 期望屏幕 x, y）
+/// 后台轮询预检所需的输入：需要复核真实位置的图标（图标索引, 期望屏幕 x, y）——
+/// 归属图标 + 提交过目标位置、正在等待落位核验的自由图标（见 `move_pending`）
 pub struct PollSpec {
     pub known_len: usize,
     /// 有归属图标在 icon_indices 里查不到（索引缓存过期 / 图标刚换位）→ 需要全量同步

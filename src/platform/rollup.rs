@@ -19,27 +19,33 @@ unsafe fn cached_sys_cursor(id: PCWSTR, slot: &AtomicIsize) -> HCURSOR {
 
 pub(crate) unsafe fn set_edge_cursor(edges: u8) -> HCURSOR {
     unsafe {
+        use corral_dock_protocol::{
+            CURSOR_KIND_SIZE_NESW, CURSOR_KIND_SIZE_NS, CURSOR_KIND_SIZE_NWSE, CURSOR_KIND_SIZE_WE,
+        };
         static C_NWSE: AtomicIsize = AtomicIsize::new(0);
         static C_NESW: AtomicIsize = AtomicIsize::new(0);
         static C_WE: AtomicIsize = AtomicIsize::new(0);
         static C_NS: AtomicIsize = AtomicIsize::new(0);
         let horiz = edges & (EDGE_L | EDGE_R) != 0;
         let vert = edges & (EDGE_T | EDGE_B) != 0;
-        let (id, slot) = if horiz && vert {
+        let (id, slot, kind) = if horiz && vert {
             if (edges & EDGE_L != 0 && edges & EDGE_T != 0) || (edges & EDGE_R != 0 && edges & EDGE_B != 0) {
-                (IDC_SIZENWSE, &C_NWSE)
+                (IDC_SIZENWSE, &C_NWSE, CURSOR_KIND_SIZE_NWSE)
             } else {
-                (IDC_SIZENESW, &C_NESW)
+                (IDC_SIZENESW, &C_NESW, CURSOR_KIND_SIZE_NESW)
             }
         } else if horiz {
-            (IDC_SIZEWE, &C_WE)
+            (IDC_SIZEWE, &C_WE, CURSOR_KIND_SIZE_WE)
         } else {
-            (IDC_SIZENS, &C_NS)
+            (IDC_SIZENS, &C_NS, CURSOR_KIND_SIZE_NS)
         };
         let c = cached_sys_cursor(id, slot);
         if !c.0.is_null() {
             SetCursor(Some(c));
         }
+        // 光标实际落在 explorer 的桌面列表 / DefView 上：本线程 SetCursor 改不了屏幕光标，
+        // 把形状发布给 explorer 内的 DLL，由它在 shell UI 线程的 WM_SETCURSOR 里设置
+        crate::dock::set_hover_cursor(kind);
         c
     }
 }
@@ -52,8 +58,15 @@ pub(crate) unsafe fn set_move_cursor() -> HCURSOR {
         if !c.0.is_null() {
             SetCursor(Some(c));
         }
+        crate::dock::set_hover_cursor(corral_dock_protocol::CURSOR_KIND_SIZE_ALL);
         c
     }
+}
+
+/// 清掉悬停 / 拖动光标：恢复系统默认箭头（围栏窗口自己的光标状态 + 发布给 explorer 内 DLL 的形状）
+pub(crate) fn clear_hover_cursor() {
+    HOVER_CURSOR.store(0, Ordering::Relaxed);
+    crate::dock::set_hover_cursor(corral_dock_protocol::CURSOR_KIND_NONE);
 }
 
 /// 贴顶围栏的悬停交互：鼠标移到围栏标题/区域上展开，移开就卷起。
@@ -128,10 +141,6 @@ pub(crate) unsafe fn tick_rollup_anims() {
             kill_rollup_timer();
             return;
         }
-        // 上一帧还没被钩子画完（双缓冲都在用）：这一拍先跳过，等回执再推进
-        if crate::dock::panel_busy() {
-            return;
-        }
         let (ongoing, finished): (Vec<u32>, Vec<u32>) = {
             let a = app::app().borrow();
             let mut ongoing = Vec::new();
@@ -145,7 +154,7 @@ pub(crate) unsafe fn tick_rollup_anims() {
             }
             (ongoing, finished)
         };
-        // 同一帧里：更新图标隐藏矩形 → 合成并发布每个面板的新一帧（同一共享版本提交给钩子）
+        // 同一帧里：更新图标隐藏矩形 → 围栏窗口自绘每个面板的新一帧（本地出帧，无需等回执）
         update_icon_clipping();
         for id in &ongoing {
             refresh_by_id(*id);
@@ -169,13 +178,13 @@ pub(crate) unsafe fn tick_rollup_anims() {
         for &id in &finished {
             refresh_by_id(id);
         }
-        // 收尾整块重画围栏区域：动画期间每帧只重画窄条带，收缩后静态画面可能留下半截旧像素，
-        // 这里一次性把整块刷干净（只在动画结束时做一次）
+        // 收尾把围栏整块并进桌面重画：折叠/展开动画结束后，面板窗口已缩到最终高度，
+        // 让 Explorer 把图标隐藏区按最终高度完整重判一次（只在动画结束时做一次）
         let cleanup: Vec<RECT> = {
             let a = app::app().borrow();
             finished
                 .iter()
-                .filter_map(|id| a.fence(*id).map(|f| RECT { left: f.x, top: f.y, right: f.x + f.w, bottom: f.y + f.h }))
+                .filter_map(|id| a.fence(*id).map(|f| { let vh = a.visible_h(f); RECT { left: f.x, top: f.y, right: f.x + f.w, bottom: f.y + vh } }))
                 .collect()
         };
         if !cleanup.is_empty() {

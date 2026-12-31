@@ -463,42 +463,6 @@ pub(crate) unsafe fn draw_ghost_rect(hdc: HDC, g: &Ghost) {
     }
 }
 
-/// 在桌面列表视图的自绘开始前，把围栏面板（壁纸背景 + 当前面板帧）画进同一个 DC。
-/// 图标随后由 Explorer 画在同一 DC 上并按同一份快照里的裁剪线裁剪 —— 面板和图标同一帧原子呈现。
-pub(crate) unsafe fn draw_panels(lv: HWND, hdc: HDC, snap: &Snap) {
-    unsafe {
-        if snap.panel_count == 0 || hdc.0.is_null() {
-            return;
-        }
-        let ptr = SHARED.load(Ordering::Acquire);
-        if ptr == 0 {
-            return;
-        }
-        let base = ptr as *const u8;
-        let total = IMG_BASE + IMG_REGION_BYTES;
-        let mut clip = RECT::default();
-        if GetClipBox(hdc, &mut clip).0 <= 0 {
-            return;
-        }
-        for p in &snap.panels[..snap.panel_count] {
-            if p.flags & 1 == 0 || p.w <= 0 || p.h <= 0 || p.vis_h <= 0 {
-                continue;
-            }
-            // 共享内存描述符可能残留异常值（或来自其它进程的写入）：偏移与尺寸必须完整落在映射内
-            if !PanelDraw::pixels_fit(p.bd_off, p.w, p.h, total)
-                || !PanelDraw::pixels_fit(p.img_off, p.w, p.vis_h.min(p.h), total)
-            {
-                continue;
-            }
-            let mut org = POINT { x: p.x, y: p.y };
-            let _ = ScreenToClient(lv, &mut org);
-            // 先铺整块壁纸背景（把卷帘让出来的区域恢复成壁纸），再把当前面板帧盖在顶部 vis_h 行
-            draw_dib_rect(hdc, base, p.bd_off, p.w, p.h, org.x, org.y, &clip);
-            draw_dib_rect(hdc, base, p.img_off, p.w, p.vis_h.min(p.h), org.x, org.y, &clip);
-        }
-    }
-}
-
 /// 在 Explorer 的实际绘制之外同步顶层定格浮窗（不在 NM_CUSTOMDRAW 回调里改窗口显隐 / 分层表面，
 /// 避免窗口管理器把重入绘制塞回同一 WM_PAINT 造成一帧面板空白）。
 pub(crate) unsafe fn ghost_overlay_sync(lv: HWND) {

@@ -615,55 +615,27 @@ pub(crate) unsafe fn exec_cmd(hwnd: HWND, fence_id: u32, cmd: usize, anchor: Opt
                 if locked {
                     return;
                 }
-                // 删除标签组成员后：若组内只剩 1 个（或 0 个）则整组拆掉；其余成员需要刷新
-                // （激活成员被删时激活回退到首个成员；原非激活成员可能需恢复显示）
-                let leftover: Vec<u32> = {
-                    let mut a = app::app().borrow_mut();
-                    let group = a.fence(fence_id).map(|f| f.tab_group).unwrap_or(0);
-                    // 删除前先把激活成员的折叠态同步给全组：如果删掉的正是激活成员，
-                    // 回退 / 拆组的其他成员才不会带着过期折叠态显示
-                    if group != 0 {
-                        a.sync_group_collapsed_from_active(group);
-                    }
-                    a.cfg.fences.retain(|f| f.id != fence_id);
-                    a.hwnds.remove(&fence_id);
-                    a.frames.remove(&fence_id);
-                    a.rollup_anims.remove(&fence_id);
-                    a.reflows.remove(&fence_id);
-                    let rem: Vec<u32> = if group != 0 {
-                        a.cfg.fences.iter().filter(|f| f.tab_group == group).map(|f| f.id).collect()
-                    } else {
-                        Vec::new()
-                    };
-                    if group != 0 && rem.len() < 2 {
-                        for f in &mut a.cfg.fences {
-                            if f.tab_group == group {
-                                f.tab_group = 0;
-                            }
-                        }
-                        a.tab_active.remove(&group);
-                    }
-                    a.prune_tab_active();
-                    refresh_locked_flag(&a.cfg.fences);
-                    a.save();
-                    rem
-                };
-                let _ = DestroyWindow(hwnd);
-                // 撤掉这个围栏的面板帧 / 合成帧 / 底图缓存，避免删围栏持续占内存
-                crate::platform::forget_fence(fence_id);
-                // 撤掉这个围栏的面板绘制，并重算裁剪区，避免那块桌面留下残影 / 图标被永久挖掉
-                crate::dock::remove_panel(fence_id);
-                update_icon_clipping();
-                if !leftover.is_empty() {
-                    for id in &leftover {
-                        refresh_by_id(*id);
-                    }
-                    ensure_mounted_zorder();
-                    // 拆组后恢复独立显示的成员需要把图标从屏幕外摆回 / 新激活成员图标归位
-                    sync_and_redraw(false, None);
+                // 围栏内有东西：删除前必须先确认，不能直接删
+                let info = app::app()
+                    .borrow()
+                    .fence(fence_id)
+                    .map(|f| (f.title.clone(), f.icons.len()));
+                if let Some((title, count)) = info
+                    && count > 0
+                    && !confirm_delete_fence(fence_id, &title, count)
+                {
+                    return;
                 }
-                crate::dock::flush();
-                // 删除最后一个围栏后继续运行（托盘 + 钩子还在，可继续右键拖框新建）
+                // 确认框期间状态可能变化：围栏已不存在 / 已被锁定则放弃
+                let still_ok = app::app()
+                    .borrow()
+                    .fence(fence_id)
+                    .map(|f| !f.locked)
+                    .unwrap_or(false);
+                if !still_ok {
+                    return;
+                }
+                delete_fence_now(hwnd, fence_id);
             }
             CMD_UNGROUP_TABS => {
                 // 取消标签组：整组退回普通围栏（tab_group = 0、清激活记录、几何保留）
@@ -752,6 +724,76 @@ pub(crate) unsafe fn exec_cmd(hwnd: HWND, fence_id: u32, cmd: usize, anchor: Opt
             }
             _ => {}
         }
+    }
+}
+
+// ---------------------------------------------------------------- 删除围栏
+
+/// 真正执行删除围栏（确认 / 无图标直接删除都走这里）。
+/// 围栏内有图标时归属随围栏配置一起释放：图标回到桌面成为自由图标，
+/// 置位 `reflow_free_on_sync` 后由下一次同步按自由图标规则自动排序落位。
+unsafe fn delete_fence_now(hwnd: HWND, fence_id: u32) {
+    unsafe {
+        // 删除标签组成员后：若组内只剩 1 个（或 0 个）则整组拆掉；其余成员需要刷新
+        // （激活成员被删时激活回退到首个成员；原非激活成员可能需恢复显示）
+        let (leftover, released): (Vec<u32>, bool) = {
+            let mut a = app::app().borrow_mut();
+            let group = a.fence(fence_id).map(|f| f.tab_group).unwrap_or(0);
+            let released = a.fence(fence_id).map(|f| !f.icons.is_empty()).unwrap_or(false);
+            // 删除前先把激活成员的折叠态同步给全组：如果删掉的正是激活成员，
+            // 回退 / 拆组的其他成员才不会带着过期折叠态显示
+            if group != 0 {
+                a.sync_group_collapsed_from_active(group);
+            }
+            a.cfg.fences.retain(|f| f.id != fence_id);
+            a.hwnds.remove(&fence_id);
+            a.rollup_anims.remove(&fence_id);
+            a.reflows.remove(&fence_id);
+            // 围栏作为分组 id 的换行补间钉子必须一起撤：reflows 被删掉后没有任何流程
+            // 会再清这一组，残留钉子会一直把该围栏的图标钉在动画中途位置上
+            a.clear_pin_group(fence_id);
+            a.local_layout.remove(&fence_id);
+            let rem: Vec<u32> = if group != 0 {
+                a.cfg.fences.iter().filter(|f| f.tab_group == group).map(|f| f.id).collect()
+            } else {
+                Vec::new()
+            };
+            if group != 0 && rem.len() < 2 {
+                for f in &mut a.cfg.fences {
+                    if f.tab_group == group {
+                        f.tab_group = 0;
+                    }
+                }
+                a.tab_active.remove(&group);
+            }
+            a.prune_tab_active();
+            refresh_locked_flag(&a.cfg.fences);
+            if released {
+                // 放回桌面的图标（及原本的自由图标）下一拍同步自动列优先排序
+                a.reflow_free_on_sync = true;
+            }
+            a.save();
+            (rem, released)
+        };
+        let _ = DestroyWindow(hwnd);
+        // 撤掉这个围栏的面板帧 / 合成帧 / 底图缓存，避免删围栏持续占内存
+        crate::platform::forget_fence(fence_id);
+        // 撤掉这个围栏的面板绘制，并重算裁剪区，避免那块桌面留下残影 / 图标被永久挖掉
+        crate::dock::remove_panel(fence_id);
+        update_icon_clipping();
+        if !leftover.is_empty() {
+            for id in &leftover {
+                refresh_by_id(*id);
+            }
+            ensure_mounted_zorder();
+        }
+        if !leftover.is_empty() || released {
+            // 拆组后恢复独立显示的成员需要把图标从屏幕外摆回 / 新激活成员图标归位；
+            // 围栏内放回桌面的图标也由这次同步触发自动排序（滑行补间落到桌面空闲网格）
+            sync_and_redraw(false, None);
+        }
+        crate::dock::flush();
+        // 删除最后一个围栏后继续运行（托盘 + 钩子还在，可继续右键拖框新建）
     }
 }
 

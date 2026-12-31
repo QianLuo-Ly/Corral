@@ -269,7 +269,7 @@ pub(crate) unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wparam: WPAR
             // 绝不能在这里 return 把本次重绘连同回执一起丢掉：那样只要主程序按 16ms 连续发帧，
             // dock 线程就会一直在「kick → 收到通知 → 又有待推进帧 → 再 kick」里打转，
             // `redraw_now` 永远轮不到，积压的脏区越滚越大，动画结束才一次性全屏刷新（卡顿 + 闪屏）。
-            if INSTALLED.load(Ordering::Acquire) && drive_pending(&s) {
+            if INSTALLED.load(Ordering::Acquire) && (drive_pending(&s) || bulk_pending(&s)) {
                 let kick = DRIVE_KICK_MSG_ID.load(Ordering::Acquire);
                 if kick != 0 {
                     let _ = PostMessageW(Some(lv), kick, WPARAM(0), LPARAM(0));

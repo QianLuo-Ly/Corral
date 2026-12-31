@@ -5,16 +5,18 @@ mod log;
 mod app;
 mod config;
 mod desktop;
+mod diag;
 mod dock;
 mod monitors;
+mod net;
 mod paint;
 mod paths;
 mod platform;
 mod text;
 mod wallpaper;
 
-use anyhow::{Context, Result};
-use config::{Config, SHADOW_PAD};
+use anyhow::Result;
+use config::Config;
 use std::path::PathBuf;
 
 struct Args {
@@ -29,6 +31,8 @@ struct Args {
     help: bool,
     /// 调试：模拟鼠标悬停到贴顶围栏 id 上（0 = 移开），用于录屏验证卷帘动画
     hover: Option<u32>,
+    /// 调试：模拟鼠标悬停在围栏标题栏上（0 = 移开），用于验证标题栏悬停控件显示 / 隐藏
+    hover_title: Option<u32>,
     /// 调试：模拟一次围栏拖动 (id, dx, dy, ms)，用于录屏验证图标跟随
     nudge: Option<(u32, i32, i32, u32)>,
     /// 调试：打印 explorer 绘制钩子的现场数据
@@ -48,6 +52,7 @@ fn parse_args() -> Args {
         settings: false,
         help: false,
         hover: None,
+        hover_title: None,
         nudge: None,
         info: false,
         log: false,
@@ -59,6 +64,10 @@ fn parse_args() -> Args {
         match argv[i].as_str() {
             "--hover" => {
                 args.hover = num(argv.get(i + 1)).map(|v| v as u32);
+                i += 1;
+            }
+            "--hover-title" => {
+                args.hover_title = num(argv.get(i + 1)).map(|v| v as u32);
                 i += 1;
             }
             "--nudge" => {
@@ -97,58 +106,6 @@ fn parse_args() -> Args {
         i += 1;
     }
     args
-}
-
-const WM_APP_DEBUG_HOVER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 16;
-const WM_APP_DEBUG_NUDGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 17;
-
-fn debug_info() -> Result<()> {
-    // 共享内存由运行中的 Corral 创建；这里只读打开看一眼
-    unsafe {
-        use windows::Win32::System::Memory::{MapViewOfFile, FILE_MAP_READ, OpenFileMappingW};
-        let Some(nm) = dock::names() else { return Ok(()) };
-        if let Ok(h) = OpenFileMappingW(FILE_MAP_READ.0, false, windows::core::PCWSTR(corral_dock_protocol::wide(&nm.shared).as_ptr())) {
-            let p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
-            if !p.Value.is_null() {
-                let s = &*(p.Value as *const corral_dock_protocol::SharedState);
-                let now = windows::Win32::System::SystemInformation::GetTickCount64();
-                println!(
-                    "version={} hidden_count={} pin_count={} painted_version={} \
-                     last_msg={}ms ago last_clip={}ms ago dirty_count={} dirty_full={}",
-                    s.version,
-                    s.hidden_count,
-                    s.pin_count,
-                    s.painted_version,
-                    now.saturating_sub(s.last_msg_tick),
-                    now.saturating_sub(s.last_clip_tick),
-                    s.dirty_count,
-                    s.dirty_full
-                );
-                println!("hidden[0..count]={:?}", &s.hidden[..(s.hidden_count as usize).min(4)]);
-                println!("last_passthrough={}ms ago", now.saturating_sub(s.last_passthrough_tick));
-                println!("pins[0..4]={:?} alive={}", &s.pins[..(s.pin_count as usize).min(4)], dock::alive());
-            }
-        } else {
-            println!("共享内存不存在（Corral 未运行或未初始化钩子）");
-        }
-    }
-    Ok(())
-}
-
-fn debug_post(msg: u32, wparam: usize, lparam: isize) -> Result<()> {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
-    use windows::core::w;
-    unsafe {
-        match FindWindowW(w!("CorralTrayWindow"), None) {
-            Ok(h) => {
-                let _ = PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam));
-                println!("已投递调试消息");
-            }
-            Err(_) => println!("当前没有正在运行的 Corral"),
-        }
-    }
-    Ok(())
 }
 
 fn print_help() {
@@ -241,8 +198,9 @@ fn run_main() -> Result<()> {
 
     let cfg_path = args.config.clone().unwrap_or_else(Config::default_path);
     log_info!(
-        "Corral {} 启动 参数={:?} 配置={}",
+        "Corral {} 启动（进程创建后 {}ms）参数={:?} 配置={}",
         env!("CORRAL_VERSION"),
+        ms_since_process_start(),
         std::env::args().skip(1).collect::<Vec<_>>(),
         cfg_path.display()
     );
@@ -306,13 +264,17 @@ fn run_main() -> Result<()> {
 
     // 调试：让正在运行的实例模拟悬停 / 拖动（录屏验证用，不产生任何输入事件）
     if args.info {
-        return debug_info();
+        return diag::debug_info();
     }
-    if let Some(id) = args.hover {        return debug_post(WM_APP_DEBUG_HOVER, id as usize, 0);
+    if let Some(id) = args.hover {
+        return diag::debug_post(diag::WM_APP_DEBUG_HOVER, id as usize, 0);
+    }
+    if let Some(id) = args.hover_title {
+        return diag::debug_post(diag::WM_APP_DEBUG_HOVER_TITLE, id as usize, 0);
     }
     if let Some((id, dx, dy, ms)) = args.nudge {
-        return debug_post(
-            WM_APP_DEBUG_NUDGE,
+        return diag::debug_post(
+            diag::WM_APP_DEBUG_NUDGE,
             id as usize,
             ((dx as u16 as isize) << 32) | ((dy as u16 as isize) << 16) | (ms as u16 as isize),
         );
@@ -351,7 +313,7 @@ fn run_main() -> Result<()> {
         if cfg.fences.is_empty() {
             cfg = Config::first_run(1600, 900);
         }
-        render_shot(&cfg, out)?;
+        diag::render_shot(&cfg, out)?;
         println!("已输出预览图: {}", out.display());
         return Ok(());
     }
@@ -378,7 +340,7 @@ fn run_main() -> Result<()> {
     // 它只写日志不弹窗，放到后台晚一拍跑，不占启动关键路径。
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(2));
-        warn_if_conflict_app_running();
+        diag::warn_if_conflict_app_running();
     });
 
     // 还原桌面图标模式：按快照写回位置后退出
@@ -425,23 +387,13 @@ fn run_main() -> Result<()> {
 
     let desk = match open_desktop_with_retry() {
         Ok(d) => {
+            // 快路径：这里只接管窗口句柄与坐标，Shell 视图接口由后台 desk-io 线程建立，
+            // 不阻塞主线程（登录早期 explorer 的 COM 激活可能卡十几秒）
             log_info!(
-                "桌面图标层已连接：host_origin={:?} lv_origin={:?} spacing={:?}",
+                "桌面图标层已连接（进程创建后 {}ms）：host_origin={:?} lv_origin={:?} spacing={:?}",
+                ms_since_process_start(),
                 d.host_origin, d.lv_origin, d.spacing
             );
-            // 桌面的「自动排列图标 / 将图标与网格对齐」必须关掉：
-            // 否则 SelectAndPositionItems 照样返回成功但坐标被 Explorer 弹回网格，图标永远进不了围栏
-            let saved_flags = cfg.desktop_folder_flags.unwrap_or(0);
-            let (orig_flags, ok) = d.ensure_free_positioning(saved_flags);
-            if orig_flags != saved_flags {
-                cfg.desktop_folder_flags = (orig_flags != 0).then_some(orig_flags);
-                if let Err(e) = cfg.save(&cfg_path) {
-                    log_warn!("保存桌面视图标志失败: {e:#}");
-                }
-            }
-            if !ok {
-                log_warn!("未能关闭桌面自动排列 / 对齐网格，图标位置可能被 Explorer 重置");
-            }
             Some(d)
         }
         Err(e) => {
@@ -464,10 +416,9 @@ fn run_main() -> Result<()> {
     app.on_apply_moves = Some(platform::apply_moves_async);
     app.on_clear_pin_group = Some(platform::clear_pin_group_settled);
     app::init(app);
-    {
-        // 首次接管：分配归属、备份原始布局、把图标排进围栏
-        let _ = app::app().borrow_mut().sync_icons(true, None);
-    }
+    // 首次接管（分配归属、备份原始布局、把图标排进围栏）不在主线程同步做：
+    // 由 `platform::run` 建好窗口 / 共享内存 / 后台 desk-io 线程后异步发起，
+    // 主线程不再卡在 explorer 的跨进程读写上。
     let r = platform::run();
     if let Err(e) = &r {
         log_error!("主循环异常退出: {e:#}");
@@ -476,12 +427,28 @@ fn run_main() -> Result<()> {
     r
 }
 
+/// 进程创建至今的毫秒数（FILETIME 同为 UTC 100ns 刻度，直接相减）。
+/// 只用于启动日志：开机时从进程创建到第一行日志 / 桌面接通各花了多久一眼可见。
+fn ms_since_process_start() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    unsafe {
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        let _ = GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u);
+        let now = GetSystemTimeAsFileTime();
+        let to_u64 = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        to_u64(now).saturating_sub(to_u64(c)) / 10_000
+    }
+}
+
 /// 启动时桌面图标层偶发未就绪（开机自启 / 登出重登早于 Explorer 桌面视图创建）：以 100ms 粒度重试约 3 秒；
 /// 仍失败则进入纯窗口模式，由主循环里的延迟接入重试定时器在 Explorer 就绪后自动接管。
+/// 走 `open_lazy` 快路径：只拿窗口句柄 / 坐标，不在主线程做 Shell COM 激活。
 fn open_desktop_with_retry() -> Result<desktop::Desktop> {
     let mut last_err = None;
     for attempt in 0..30 {
-        match desktop::Desktop::open() {
+        match desktop::Desktop::open_lazy() {
             Ok(d) => return Ok(d),
             Err(e) => {
                 if attempt == 0 {
@@ -504,156 +471,4 @@ fn another_instance_running() -> bool {
         FindWindowW(w!("CorralFenceWindow"), None).is_ok()
             || FindWindowW(w!("CorralTrayWindow"), None).is_ok()
     }
-}
-
-/// 检测是否有其他桌面分区软件正在接管桌面图标：两者都会接管图标位置，同时运行必然互相打架。
-///
-/// 这类软件不靠独立进程干活：它把 DLL 注入 explorer.exe，在 explorer 进程内部管理图标位置
-/// （还会拦截其它程序的写入并立刻改回去）。所以只查同名进程不够，必须同时检查
-/// explorer.exe 已加载的模块。
-fn warn_if_conflict_app_running() -> bool {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W,
-        Process32FirstW, Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
-    };
-    // 仅用于兼容性检测的第三方软件进程 / 模块 / 注册表标识（发现冲突时提示用户退出即可）
-    let mut fg_process = false;
-    let mut injected = false;
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return false;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut explorers = Vec::new();
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
-                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if name.eq_ignore_ascii_case("Fences.exe") {
-                    fg_process = true;
-                } else if name.eq_ignore_ascii_case("explorer.exe") {
-                    explorers.push(entry.th32ProcessID);
-                }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-
-        for pid in explorers {
-            let Ok(msnap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) else {
-                continue;
-            };
-            let mut me = MODULEENTRY32W {
-                dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
-                ..Default::default()
-            };
-            if Module32FirstW(msnap, &mut me).is_ok() {
-                loop {
-                    let len = me.szModule.iter().position(|&c| c == 0).unwrap_or(0);
-                    let mname = String::from_utf16_lossy(&me.szModule[..len]).to_ascii_lowercase();
-                    if mname.contains("fences") || mname.starts_with("desktopdock") {
-                        injected = true;
-                        break;
-                    }
-                    if Module32NextW(msnap, &mut me).is_err() {
-                        break;
-                    }
-                }
-            }
-            let _ = CloseHandle(msnap);
-            if injected {
-                break;
-            }
-        }
-    }
-    // 已被用户禁用时（其注册表开关写 Disabled=1）：
-    // 这时它的 DLL 仍可能作为 shell 扩展留在 explorer 里，但不再接管桌面，不算冲突。
-    if conflict_app_disabled() {
-        return false;
-    }
-    if injected || fg_process {
-        log_warn!(
-            "检测到其他桌面分区软件正在接管桌面图标（{}）。两者不能同时生效，请先关闭或禁用该软件再使用 Corral。",
-            if injected { "已注入 explorer.exe" } else { "桌面分区软件进程在运行" }
-        );
-    }
-    injected || fg_process
-}
-
-/// 检查冲突软件是否处于停用状态（其注册表 Disabled 值 == 1）
-fn conflict_app_disabled() -> bool {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-    use windows::core::w;
-    unsafe {
-        let mut v: u32 = 0;
-        let mut size = std::mem::size_of::<u32>() as u32;
-        let ok = RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Stardock\\Fences"),
-            w!("Disabled"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut v as *mut u32 as *mut std::ffi::c_void),
-            Some(&mut size),
-        );
-        ok.is_ok() && v == 1
-    }
-}
-
-/// 把配置里的所有围栏合成到一张带渐变背景的画布上，用于验证渲染效果
-fn render_shot(cfg: &Config, out: &PathBuf) -> Result<()> {
-    let mut cw: usize = 860;
-    let mut ch: usize = 560;
-    for f in &cfg.fences {
-        cw = cw.max((f.x + f.w + SHADOW_PAD + 40).max(0) as usize);
-        ch = ch.max((f.y + f.display_h() + SHADOW_PAD + 40).max(0) as usize);
-    }
-
-    // 模拟桌面壁纸：深蓝 → 灰蓝 的斜向渐变
-    let mut canvas = vec![0u32; cw * ch];
-    for y in 0..ch {
-        for x in 0..cw {
-            let t = ((x as f32 / cw as f32) * 0.35 + (y as f32 / ch as f32) * 0.65).clamp(0.0, 1.0);
-            let r = (22.0 + (60.0 - 22.0) * t) as u32;
-            let g = (30.0 + (84.0 - 30.0) * t) as u32;
-            let b = (48.0 + (116.0 - 48.0) * t) as u32;
-            canvas[y * cw + x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-        }
-    }
-
-    for f in &cfg.fences {
-        let frame = paint::render_fence(f, &cfg.settings);
-        paint::blit_over(
-            &mut canvas,
-            cw,
-            ch,
-            &frame.data,
-            frame.w,
-            frame.h,
-            f.x - SHADOW_PAD,
-            f.y - SHADOW_PAD,
-        );
-    }
-
-    let mut rgb = Vec::with_capacity(cw * ch * 3);
-    for px in &canvas {
-        rgb.push(((px >> 16) & 0xFF) as u8);
-        rgb.push(((px >> 8) & 0xFF) as u8);
-        rgb.push((px & 0xFF) as u8);
-    }
-    image::save_buffer(
-        out,
-        &rgb,
-        cw as u32,
-        ch as u32,
-        image::ExtendedColorType::Rgb8,
-    )
-    .with_context(|| format!("保存预览图失败: {}", out.display()))?;
-    Ok(())
 }

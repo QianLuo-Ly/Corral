@@ -122,7 +122,13 @@ pub(crate) unsafe fn sync_from_cursor() {
     unsafe {
         PEEK_SYNC_QUEUED.store(false, Ordering::Relaxed);
         let blocked = match app::try_app().map(|c| c.try_borrow()) {
-            Some(Ok(a)) => a.menu_open || a.renaming || a.hint_open || a.drag.is_some(),
+            Some(Ok(a)) => {
+                a.menu_open
+                    || a.renaming
+                    || a.hint_open
+                    || a.drag.is_some()
+                    || crate::platform::confirm_active()
+            }
             _ => return,
         };
         if blocked

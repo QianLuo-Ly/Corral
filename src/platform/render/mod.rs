@@ -5,27 +5,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 mod clip;
+mod present;
 mod window;
 pub(crate) use clip::{apply_fence_scroll, clear_icon_clipping, republish_panels, reset_caches, update_icon_clipping};
+pub(crate) use present::{forget_all as forget_presenters, forget_window as forget_presenter};
 pub(crate) use window::{apply_quick_hide_display, create_fence_window, ensure_mounted_zorder, show_panels, toggle_icons};
-
-/// 因面板双缓冲占满（钩子还没画完已发布的两帧）而推迟的围栏刷新。
-/// 等回执到达或重试定时器触发时重新投递，避免覆盖正在绘制的图像缓冲。
-static PENDING_REFRESH: LazyLock<Mutex<Vec<u32>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-
-/// 取走所有被推迟的刷新 id（托盘窗口收到回执 / 重试定时器触发时调用）
-pub(crate) fn take_pending_refreshes() -> Vec<u32> {
-    PENDING_REFRESH.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
-}
-
-unsafe fn arm_refresh_retry() {
-    unsafe {
-        let tray = TRAY_HWND.load(Ordering::Relaxed);
-        if tray != 0 {
-            let _ = SetTimer(Some(hwnd_from(tray)), TIMER_REFRESH_RETRY, 25, None);
-        }
-    }
-}
 
 unsafe fn present(hwnd: HWND, f: &FenceConfig, frame: &paint::Frame) -> Result<()> {
     unsafe {
@@ -52,14 +36,12 @@ unsafe fn present(hwnd: HWND, f: &FenceConfig, frame: &paint::Frame) -> Result<(
     }
 }
 
-/// 上一次发布给绘制钩子的面板状态（用于计算本轮需要重画的屏幕矩形 + 复用已合成的帧像素）
+/// 上一次刷新时的面板状态（用于计算本轮需要通知钩子重画图标的屏幕矩形 + 复用已合成的帧像素）
 #[derive(Clone)]
 struct PanelPrev {
+    /// 围栏整块矩形（x, y, w, h）
     rc: RECT,
     epoch: u64,
-    bg: Option<Arc<Vec<u32>>>,
-    /// 当前这份 bg 是否已经成功写进共享内存（否则下一帧即使几何没变也要补发）
-    bg_ready: bool,
     /// 上次合成时的输入签名：帧键 / 面板位置 / 可见高度 / 壁纸代次完全一致才复用 `composed`
     frame_key: Option<FrameKey>,
     sx: i32,
@@ -115,7 +97,16 @@ fn tab_signature(active: u32, tabs: &[app::tabs::TabRect]) -> u64 {
     }
     h.finish()
 }
-type FrameCache = HashMap<u32, (FrameKey, Arc<paint::Frame>)>;
+/// 帧缓存复用键的单调计数：用于超出预算时淘汰最久未用的围栏
+static CACHE_TICK: AtomicU64 = AtomicU64::new(0);
+fn next_tick() -> u64 {
+    CACHE_TICK.fetch_add(1, Ordering::Relaxed)
+}
+/// 单类帧缓存（FRAME / BASE / BODY 各自）的像素预算：围栏删了会 forget，但长期不用的围栏
+/// （隐藏/切页/旧布局）仍会留在表里，超预算时按最近使用顺序淘汰最久未用的一项
+const CACHE_PIXEL_BUDGET: usize = 32 * 1024 * 1024;
+
+type FrameCache = HashMap<u32, (FrameKey, Arc<paint::Frame>, u64)>;
 static FRAME_CACHE: LazyLock<Mutex<FrameCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// 每个围栏最近一次的标题 `Arc<str>`：每帧刷新构造帧键时标题没变就复用同一份，避免每次分配
@@ -147,7 +138,7 @@ struct BaseKey {
     opacity: u32,
     tint_sig: u64,
 }
-type BaseCache = HashMap<u32, (BaseKey, Arc<paint::Frame>)>;
+type BaseCache = HashMap<u32, (BaseKey, Arc<paint::Frame>, u64)>;
 static BASE_CACHE: LazyLock<Mutex<BaseCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -157,12 +148,25 @@ fn cached_base_frame<F: FnOnce() -> paint::Frame>(
     make: F,
 ) -> Arc<paint::Frame> {
     if let Ok(mut cache) = BASE_CACHE.lock() {
-        if let Some((k, fr)) = cache.get(&id)
+        if let Some((k, fr, tick)) = cache.get_mut(&id)
             && k == key {
+                *tick = next_tick();
                 return fr.clone();
             }
         let frame = Arc::new(make());
-        cache.insert(id, (key.clone(), frame.clone()));
+        cache.insert(id, (key.clone(), frame.clone(), next_tick()));
+        let mut total = cache.values().map(|(_, f, _)| f.data.len() * 4).sum::<usize>();
+        while total > CACHE_PIXEL_BUDGET {
+            let victim = cache
+                .iter()
+                .filter(|e| *e.0 != id)
+                .min_by_key(|e| e.1.2)
+                .map(|e| *e.0);
+            match victim.and_then(|k| cache.remove(&k)) {
+                Some((_, f, _)) => total = total.saturating_sub(f.data.len() * 4),
+                None => break,
+            }
+        }
         return frame;
     }
     Arc::new(make())
@@ -170,12 +174,25 @@ fn cached_base_frame<F: FnOnce() -> paint::Frame>(
 
 fn cached_frame<F: FnOnce() -> paint::Frame>(id: u32, key: &FrameKey, make: F) -> Arc<paint::Frame> {
     if let Ok(mut cache) = FRAME_CACHE.lock() {
-        if let Some((k, fr)) = cache.get(&id)
+        if let Some((k, fr, tick)) = cache.get_mut(&id)
             && k == key {
+                *tick = next_tick();
                 return fr.clone();
             }
         let frame = Arc::new(make());
-        cache.insert(id, (key.clone(), frame.clone()));
+        cache.insert(id, (key.clone(), frame.clone(), next_tick()));
+        let mut total = cache.values().map(|(_, f, _)| f.data.len() * 4).sum::<usize>();
+        while total > CACHE_PIXEL_BUDGET {
+            let victim = cache
+                .iter()
+                .filter(|e| *e.0 != id)
+                .min_by_key(|e| e.1.2)
+                .map(|e| *e.0);
+            match victim.and_then(|k| cache.remove(&k)) {
+                Some((_, f, _)) => total = total.saturating_sub(f.data.len() * 4),
+                None => break,
+            }
+        }
         return frame;
     }
     Arc::new(make())
@@ -216,6 +233,7 @@ struct BodyCache {
     key: BodyKey,
     /// 按完整高度合成的 w × h 主体（不含标题带/标题文字）
     data: Arc<Vec<u32>>,
+    tick: u64,
 }
 static BODY_CACHE: LazyLock<Mutex<HashMap<u32, BodyCache>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -226,17 +244,32 @@ fn body_composite<F: FnOnce() -> Vec<u32>>(
     wall: Option<&Wallpaper>,
     make: F,
 ) -> Arc<Vec<u32>> {
-    if let Ok(cache) = BODY_CACHE.lock()
-        && let Some(c) = cache.get(&id)
-            && &c.key == key {
-                return c.data.clone();
-            }
+    if let Ok(mut cache) = BODY_CACHE.lock() {
+        if let Some(c) = cache.get_mut(&id)
+            && &c.key == key
+        {
+            c.tick = next_tick();
+            return c.data.clone();
+        }
+    }
     let data = Arc::new(match wall {
         Some(_) => make(),
         None => vec![0xFF20_2028u32; (key.w.max(1) * key.h.max(1)) as usize],
     });
     if let Ok(mut cache) = BODY_CACHE.lock() {
-        cache.insert(id, BodyCache { key: key.clone(), data: data.clone() });
+        cache.insert(id, BodyCache { key: key.clone(), data: data.clone(), tick: next_tick() });
+        let mut total = cache.values().map(|c| c.data.len() * 4).sum::<usize>();
+        while total > CACHE_PIXEL_BUDGET {
+            let victim = cache
+                .iter()
+                .filter(|e| *e.0 != id)
+                .min_by_key(|e| e.1.tick)
+                .map(|e| *e.0);
+            match victim.and_then(|k| cache.remove(&k)) {
+                Some(c) => total = total.saturating_sub(c.data.len() * 4),
+                None => break,
+            }
+        }
     }
     data
 }
@@ -269,16 +302,13 @@ pub(crate) fn bump_wall_epoch() {
 }
 
 unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
-    // 速隐期间被隐藏的围栏、以及不在当前桌面页的围栏：不渲染、不发布面板、不保留兜底帧，
-    // 窗口直接藏起来。速隐排除项（exclude_quick_hide）不在此列，继续按下面 quick_covering 的
-    // 自绘分支保持可见；非当前页围栏一律隐藏（即使它是速隐排除项）。
-    // Peek 浮空预览期间（`peek_showing`）`fence_quick_hidden` 为 false，全部围栏按正常显示重新
-    // 发布 dock 面板；`quick_covering` 只在真正速隐遮盖（非预览）时为 true，决定是否走自绘分支。
-    let (mounted_now, quick_covering, hidden_now) = {
+    // 速隐期间被隐藏的围栏、以及不在当前桌面页 / Tab 非激活的围栏：不渲染、不保留帧缓存，
+    // 窗口直接藏起来。速隐排除项（exclude_quick_hide）不在此列，照常显示；
+    // Peek 浮空预览期间（`peek_showing`）`fence_quick_hidden` 为 false，全部围栏按正常显示。
+    let (mounted_now, hidden_now) = {
         let a = app::app().borrow();
         (
             a.desk.is_some(),
-            a.quick_hide_covering(),
             a.fence_quick_hidden(f) || a.fence_page_hidden(f) || a.fence_tab_hidden(f),
         )
     };
@@ -286,14 +316,9 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        app::app().borrow_mut().frames.remove(&id);
         // 丢掉上一帧面板状态：恢复时按「首次发布」整块重画，避免沿用旧脏区留下残影
         let _ = take_panel_prev(id);
         crate::dock::remove_panel(id);
-        // 之前因双缓冲占满被推迟的刷新一并作废（恢复时 switch_active_page / 刷新流程会重新发）
-        if let Ok(mut v) = PENDING_REFRESH.lock() {
-            v.retain(|&x| x != id);
-        }
         return;
     }
     // 当前页围栏恢复显示（切页回来 / 退出速隐）：之前被藏起来的窗口先恢复可见，
@@ -302,18 +327,6 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
         if !IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOWNA);
         }
-    }
-    // 挂载态面板图像写进共享内存只有双缓冲：钩子还没画完已发布的两帧时再写第三帧，就会
-    // 覆盖正在绘制的那份缓冲。新帧宽度与旧描述符的行步长不一致，居中绘制的标题文字被
-    // 斜切撕裂，在标题栏两侧闪出白色细线（快速拖动缩放宽度时最容易触发）。
-    // 这一帧先记账推迟，等钩子回执或重试定时器到达时重新投递。
-    if mounted_now && crate::dock::panel_busy() {
-        if let Ok(mut v) = PENDING_REFRESH.lock()
-            && !v.contains(&id) {
-                v.push(id);
-            }
-        unsafe { arm_refresh_retry() };
-        return;
     }
     // 该围栏正在输入名称时隐藏画布上的标题/占位名，输入框消失（提交或取消）后自然恢复
     let typing_title = RENAME_HOST.load(Ordering::Relaxed) != 0
@@ -412,18 +425,20 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
         let vis_h = frame.h as i32;
         let h = f.h.max(TITLE_H);
         let new_rc = RECT { left: sx, top: sy, right: sx + w, bottom: sy + h };
+        // 围栏窗口自身就是面板：几何只覆盖当前可见高度 vis_h（卷帘动画里逐帧长高/缩短），
+        // 面板下方直接露出壁纸/桌面图标，不再用整块壁纸背景盖住
+        let win_rc = RECT { left: sx, top: sy, right: sx + w, bottom: sy + vis_h };
         unsafe {
-            // 围栏窗口只作为消息宿主 / 兜底绘制窗口（没有 钩子时才画）；几何跟随围栏矩形
             let mut cur = RECT::default();
-            if GetWindowRect(hwnd, &mut cur).is_err() || cur != new_rc {
+            if GetWindowRect(hwnd, &mut cur).is_err() || cur != win_rc {
                 let ho = app::app().borrow().host_origin;
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    new_rc.left - ho.0,
-                    new_rc.top - ho.1,
+                    win_rc.left - ho.0,
+                    win_rc.top - ho.1,
                     w,
-                    h,
+                    vis_h,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -431,7 +446,6 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
         let epoch = WALL_EPOCH.load(Ordering::Relaxed);
         // 取出上一帧状态（不保留另一份引用）：下面复用 composed 缓冲时可拿到唯一所有权
         let mut prev = take_panel_prev(id);
-        let geom_changed = prev.as_ref().map(|p| p.rc != new_rc).unwrap_or(true);
         let epoch_changed = prev.as_ref().map(|p| p.epoch != epoch).unwrap_or(true);
         let wall_gen = {
             let a = app::app().borrow();
@@ -456,9 +470,8 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
             let built = match a.wallpaper.as_ref() {
                 Some(wp) => {
                     let fw = frame.w;
-                    // 位置 / 尺寸 / 壁纸变化（首次发布、拖动围栏每次移动）：body 缓存键含坐标，
-                    // 每帧都变根本命中不了，走它只会每帧白分配一块主体缓冲再拷贝。直接把整帧
-                    // 合成进上一帧复用下来的缓冲。
+                    // 位置 / 尺寸 / 壁纸变化（首次发布、拖动围栏每次移动）：直接把整帧合成进
+                    // 上一帧复用下来的缓冲
                     let geom_same = prev.as_ref().is_some_and(|p| {
                         p.rc.left == sx
                             && p.rc.top == sy
@@ -534,8 +547,7 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
                         });
                     if can_patch {
                         let old_title_top = if edge_top {
-                            (prev.as_ref().map(|p| p.vis_h).unwrap_or(vis_h) - TITLE_H).max(0)
-                                as usize
+                            (prev.as_ref().map(|p| p.vis_h).unwrap_or(vis_h) - TITLE_H).max(0) as usize
                         } else {
                             0
                         };
@@ -590,121 +602,32 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
             };
             Arc::new(built)
         };
-        // 面板收起后露出的行要还原成壁纸背景（ListView 自己不会擦）：
-        // 只有可见高度小于围栏全高（折叠 / 卷帘中途）时面板才没盖满整块矩形，才需要这张底图。
-        // 展开态（vis_h == h）面板帧不透明盖满全块，不必每帧重建壁纸并写进共享内存；
-        // 围栏固定不动时（卷帘动画逐帧变高）底图内容不变，直接复用，且只在内容真的重建 /
-        // 共享内存里还没有时才拷贝一遍（不再动画每帧都整块 memcpy 进共享内存）。
-        let need_bg = vis_h < h || prev.is_none();
-        let reused_bg = prev
-            .as_ref()
-            .and_then(|p| p.bg.clone())
-            .filter(|_| {
-                !geom_changed
-                    && !epoch_changed
-                    && prev.as_ref().is_some_and(|p| p.wall_gen == wall_gen)
-            });
-        let prev_bg_ready = prev.as_ref().is_some_and(|p| p.bg_ready);
-        let mut built_bg = false;
-        let bg: Option<Arc<Vec<u32>>> = if need_bg {
-            match reused_bg.clone() {
-                Some(b) => Some(b),
-                None => {
-                    built_bg = true;
-                    let a = app::app().borrow();
-                    let nu = (w as usize) * (h as usize);
-                    let v = match a.wallpaper.as_ref() {
-                        Some(wp) => {
-                            let mut v = vec![0u32; nu];
-                            wp.blit_opaque(&mut v, sx, sy, w as usize, h as usize);
-                            v
-                        }
-                        None => vec![0xFF20_2028u32; nu],
-                    };
-                    Some(Arc::new(v))
-                }
-            }
-        } else {
-            // 展开态也保留一份仍有效的底图，之后折叠 / 卷帘动画可直接复用
-            reused_bg
-        };
-        let send_bg = bg.is_some() && (built_bg || !prev_bg_ready);
-        // 隐藏桌面图标时 DefView 被隐藏，explorer 里的绘制钩子收不到任何绘制回调：
-        // 面板改由围栏窗口自绘成「整块壁纸 + 顶部面板帧」的不透明画布，围栏不会跟着消失
-        let published = if quick_covering {
-            // 面板帧只覆盖顶部 vis_h 行：展开态直接就是整块 w×h，折叠 / 卷帘中途下面露出的
-            // 行用同一帧的壁纸底图补满（底图本来就要写，不必再逐像素重建一遍）
-            let n = w as usize * h as usize;
-            crate::dock::remove_panel(id);
-            let mut a = app::app().borrow_mut();
-            // 复用上一帧的自绘画布容量，速隐刷新不每帧分配整块 w×h
-            let mut full = match a.frames.remove(&id) {
-                Some(fr) if fr.w == frame.w && fr.h == h as usize && fr.data.len() == n => fr.data,
-                _ => vec![0u32; n],
-            };
-            if vis_h < h {
-                if let Some(b) = bg.as_ref() {
-                    full.copy_from_slice(b);
-                } else {
-                    full.fill(0xFF20_2028);
-                }
-            }
-            full[..composed.len()].copy_from_slice(&composed);
-            a.frames.insert(id, paint::Frame { w: frame.w, h: h as usize, data: full });
-            false
-        } else {
-            // 把面板帧写进共享图像区；钩子不可用 / 尺寸超限时退回窗口自绘（frames）
-            crate::dock::set_panel(crate::dock::PanelFrame {
-                id,
-                x: sx,
-                y: sy,
-                w,
-                h,
-                vis_h,
-                frame: composed.as_slice(),
-                bg: if send_bg { bg.as_ref().map(|b| b.as_slice()) } else { None },
-            })
-        };
-        {
-            let mut a = app::app().borrow_mut();
-            if published {
-                a.frames.remove(&id);
-            } else if !quick_covering {
-                a.frames.insert(id, paint::Frame { w: frame.w, h: frame.h, data: (*composed).clone() });
-            }
+        // 把面板帧提交给围栏窗口的交换链：挂载态窗口在抬升桌面下只能走 DXGI 合成
+        if let Err(e) = present::present_frame(hwnd, w, vis_h, &composed) {
+            log_error!("提交面板帧失败: {e}");
         }
-        // 本轮需要重画的屏幕矩形：
-        // - 位置 / 尺寸变了：旧位置让出的条带 + 新面板整块（越过重叠区覆盖新内容）；
-        // - 卷帘高度变了：只有新旧标题带与让出/盖住的窄带内容变了，只重画这条带；
-        // - 仅标题文字 / 悬停控件 / 显示标题变化：只有标题带那一条发生像素变化，也只重画那条；
-        // - 其他（配色 / 透明度 / 尺寸等主体样式）变化：整个围栏矩形。
-        let same_body = prev
-            .as_ref()
-            .and_then(|p| p.frame_key.as_ref())
-            .is_some_and(|k| k.same_body_style(&frame_key));
-        let same_frame_geom = prev.as_ref().is_some_and(|p| {
-            p.rc == new_rc && p.vis_h == vis_h && p.wall_gen == wall_gen && !epoch_changed
+        // 把面板可见区域登记给钩子：它据此只负责遮挡面板身后的非归属桌面图标与点击穿透
+        crate::dock::set_panel_geom(crate::dock::PanelGeom {
+            id,
+            x: sx,
+            y: sy,
+            w,
+            h,
+            vis_h,
         });
-        let vis_changed = prev.as_ref().is_some_and(|p| p.vis_h != vis_h);
-        let title_top = if edge_top { (vis_h - TITLE_H).max(0) } else { 0 };
-        let title_band = RECT {
-            left: sx,
-            top: sy + title_top,
-            right: sx + w,
-            bottom: sy + title_top + TITLE_H.min(vis_h),
-        };
+        // 通知钩子重画桌面图标的屏幕矩形：只有面板几何 / 可见高度变了才影响图标的遮挡与
+        // 裁剪（标题文字 / 悬停控件 / 配色变化都只影响围栏窗口自己的像素，不再惊动 explorer）
         let mut dirty: Vec<RECT> = Vec::new();
         match &prev {
             None => dirty.push(new_rc),
             Some(p) => {
-                if p.rc != new_rc || epoch_changed {
+                if p.rc != new_rc {
                     dirty.extend(crate::dock::xor_strips(p.rc, new_rc));
                     dirty.push(new_rc);
-                } else if same_body && vis_changed && p.wall_gen == wall_gen {
-                    // 卷帘展开 / 收起：主体行不变，旧标题带、新标题带与高度差条带合起来就是
-                    // [min(旧,新)-TITLE_H, max(旧,新)) 这一段，不必整块重画整面围栏
-                    let lo = (p.vis_h.min(vis_h) - TITLE_H).max(0);
-                    let hi = p.vis_h.max(vis_h).min(h);
+                } else if p.vis_h != vis_h {
+                    // 卷帘展开 / 收起：可见面板高度变化，被面板盖住/让出的那一段桌面图标要重判
+                    let lo = p.vis_h.min(vis_h);
+                    let hi = p.vis_h.max(vis_h);
                     if hi > lo {
                         dirty.push(RECT {
                             left: sx,
@@ -715,37 +638,22 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
                     } else {
                         dirty.push(new_rc);
                     }
-                } else if same_body && same_frame_geom {
-                    // 悬停显示菜单/关闭控件、改名逐字刷新、显示/隐藏占位标题：只有标题带在变，
-                    // 面板主体与背景完全没动，重画整面围栏纯属浪费
-                    dirty.push(title_band);
-                } else {
-                    dirty.push(new_rc);
                 }
             }
         }
-        if published {
+        if !dirty.is_empty() {
             unsafe {
                 for r in &mut dirty {
                     let _ = windows::Win32::Graphics::Gdi::InflateRect(r, 1, 1);
                 }
-                let _ = crate::dock::request_redraw(crate::dock::Dirty::Rects(dirty));
             }
-        } else {
-            // 兜底路径：钩子不可用（注入失败）或围栏过大，由窗口自己的 WM_PAINT 画 a.frames 里的面板
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                let _ = UpdateWindow(hwnd);
-            }
+            let _ = crate::dock::request_redraw(crate::dock::Dirty::Rects(dirty));
         }
-        let bg_ready = published && bg.is_some() && (send_bg || prev_bg_ready);
         set_panel_prev(
             id,
             PanelPrev {
                 rc: new_rc,
                 epoch,
-                bg,
-                bg_ready,
                 frame_key: Some(frame_key),
                 sx,
                 sy,
@@ -839,15 +747,9 @@ pub(crate) unsafe fn finish_fence_drag(id: u32) {
             a.reflows.clear();
             // 松手时提交拖动期间「让位」后的自由图标真实位置，按列优先排整齐
             a.reflow_free_on_sync = true;
-            // 拖放滑动补间（若还在跑）一并收尾，钉子延后撤
-            a.slides_hold = None;
-            if !a.slides.is_empty() {
-                let slides = std::mem::take(&mut a.slides);
-                let moves: Vec<(i32, i32, i32)> =
-                    slides.iter().map(|s| (s.idx, s.to.0, s.to.1)).collect();
-                a.submit_moves(&moves);
-                a.clear_pin_group(crate::dock::PIN_GROUP_SLIDE);
-            }
+            // 拖放滑动补间（若还在跑）一并收尾：统一走 App::finish_slides（提交真实位置、
+            // 刷新待核验宽限、钉子延后撤），不要在这里另写一份会漏掉记时的收尾逻辑
+            a.finish_slides();
             ids
         };
         // 自由图标避让补间还没收尾（拖动中补间已到终点、等松手提交）：不能连定时器一起停掉，

@@ -203,7 +203,7 @@ impl App {
         if self.drag.is_some() {
             return false;
         }
-        self.publish_avoid_pins(now);
+        // 本拍开头已经按同一时刻发布过最终帧位置，这里直接等回执 / 提交，不必重复下发
         crate::dock::flush();
         let cur = crate::dock::current_version();
         let (ver, started) = match self.avoid_hold {
@@ -231,26 +231,38 @@ impl App {
     pub(super) fn commit_free_avoidance(&mut self) {
         let items = std::mem::take(&mut self.avoid);
         self.avoid_hold = None;
+        let now = Instant::now();
         let mut moves = Vec::with_capacity(items.len());
         for it in &items {
             // 只对仍在桌面上的图标提交位置；已删除 / 改名的名字不能再按旧索引去搬
             let Some(&idx) = self.icon_indices.get(it.name.as_str()) else {
                 self.expected.remove(&it.name);
+                self.move_pending.remove(&it.name);
+                self.free_move_tries.remove(&it.name);
                 continue;
             };
             // 记录里找不到真实位置时不能当成「已在目标格」（否则不提交移动却把 expected 写成
-            // 目标格，撤钉后图标原地不动、下次同步才发现偏离）；按需要移动处理
+            // 目标格，撤钉后图标原地不动、下次同步才发现偏离）；按需要移动处理。
+            // 优先走 icon_screen_idx 的 O(1) 查表，索引缺失时才退回线性查找
             let need_move = match self
-                .icon_screen
-                .iter()
-                .find(|(n, _, _)| n == &it.name)
-                .map(|(_, x, y)| (*x, *y))
+                .icon_screen_idx
+                .get(it.name.as_str())
+                .and_then(|&pos| self.icon_screen.get(pos))
+                .or_else(|| self.icon_screen.iter().find(|(n, _, _)| n == &it.name))
             {
-                Some((x, y)) => (x - it.to.0).abs() > 2 || (y - it.to.1).abs() > 2,
+                Some((_, x, y)) => (*x - it.to.0).abs() > 2 || (*y - it.to.1).abs() > 2,
                 None => true,
             };
             if need_move {
                 moves.push((idx, it.to.0, it.to.1));
+                // 记下目标：后续同步 / 预检据此核验真实位置是否真的落在目标格
+                // （被驱动或被 Explorer 回滚时重新提交，见 reconcile_free_position）；
+                // 这是一次全新的落位目标，重置之前累计的重试次数
+                self.move_pending.insert(it.name.clone(), (it.to, now));
+                self.free_move_tries.remove(&it.name);
+            } else {
+                self.move_pending.remove(&it.name);
+                self.free_move_tries.remove(&it.name);
             }
             self.expected.insert(it.name.clone(), it.to);
             if let Some(pos) = self.icon_screen_idx.get(&it.name).copied() {
@@ -259,12 +271,10 @@ impl App {
             }
         }
         if !moves.is_empty() {
-            if crate::dock::drive_at_target() {
-                // 驱动模式且最新一帧位置已落地：真实图标就在 `to`，无需后台线程再写一遍
-                crate::dock::note_moves_submitted();
-            } else {
-                self.submit_moves(&moves);
-            }
+            // 绝不因 drive_at_target() 跳过提交：它只说明 DLL 调过 SelectAndPositionItems，
+            // 不保证 Explorer 随后保留了最终位置（拖放收尾 / 视图刷新会把它回滚回旧格）。
+            // 异步写入幂等，多写一次坐标的代价远小于图标停在旧格不回来。
+            self.submit_moves(&moves);
         }
         // pin 撤除同样交给 on_clear_pin_group（后台移动未落地时会延后撤钉），
         // 避免图标先闪回旧位置再被后台写入拉走
@@ -501,5 +511,25 @@ mod tests {
             assert_eq!(it.ms, REFLOW_MS);
             assert_eq!(it.ease, Ease::Cubic);
         }
+    }
+
+    #[test]
+    fn commit_free_avoidance_records_pending_target_for_verification() {
+        let mut a = avoid_app();
+        let t0 = Instant::now();
+        a.plan_free_avoidance(t0);
+        let to = a.avoid[0].to;
+        // 走完补间进入提交阶段（无桌面 / 无驱动 → 直接提交）
+        let done = t0 + std::time::Duration::from_millis(400);
+        assert!(!a.tick_free_avoidance(done));
+        assert!(a.avoid.is_empty(), "提交后避让名单应清空");
+        assert_eq!(a.expected.get("moved"), Some(&to), "提交后期望位置应写成目标格");
+        let (target, _) = a
+            .move_pending
+            .get("moved")
+            .copied()
+            .expect("提交了真实移动的自由图标必须记录目标，后续同步才能核验是否被回滚");
+        assert_eq!(target, to);
+        assert!(!a.free_move_tries.contains_key("moved"), "首次提交不应计为重试");
     }
 }

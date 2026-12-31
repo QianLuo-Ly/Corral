@@ -75,15 +75,38 @@ pub fn names() -> Option<corral_dock_protocol::Names> {
     Some(names_for(&stem))
 }
 
+/// 缓存的 DLL 消息窗口句柄（0 = 未缓存）。`dll_window` 在拖动/卷帘每帧都会走到，
+/// 之前每次都重新拼名字、`FindWindowExW` 枚举；窗口销毁（explorer 重启 / DLL 卸载）后
+/// `IsWindow` 为假自动失效并重查。
+static DLL_WND_CACHE: AtomicIsize = AtomicIsize::new(0);
+
 /// explorer 里钩子 DLL 的消息窗口；不属于 explorer 进程的（不可能出现）不算
 pub(super) unsafe fn dll_window() -> Option<HWND> {
     unsafe {
+        let lv = explorer_listview()?;
+        let mut lvpid = 0u32;
+        GetWindowThreadProcessId(lv, Some(&mut lvpid));
+        let cached = DLL_WND_CACHE.load(Ordering::Relaxed);
+        if cached != 0 {
+            let h = HWND(cached as *mut std::ffi::c_void);
+            if IsWindow(Some(h)).as_bool() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid == lvpid && pid != 0 {
+                    return Some(h);
+                }
+            }
+            DLL_WND_CACHE.store(0, Ordering::Relaxed);
+        }
         let h = FindWindowExW(Some(HWND_MESSAGE), None, PCWSTR(wide(&names()?.wnd).as_ptr()), None).ok()?;
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        let mut lvpid = 0u32;
-        GetWindowThreadProcessId(explorer_listview()?, Some(&mut lvpid));
-        (pid == lvpid).then_some(h)
+        if pid == lvpid && pid != 0 {
+            DLL_WND_CACHE.store(h.0 as isize, Ordering::Relaxed);
+            Some(h)
+        } else {
+            None
+        }
     }
 }
 
@@ -169,15 +192,17 @@ pub fn reset_after_explorer_restart() {
             d.pending_dirty.clear();
             d.pending_full = false;
             d.need_post = false;
-            d.panel_inflight = 0;
             d.last_inject = None;
             d.inject_fails = 0;
             d.last_fail_log = None;
             d.painted = d.version;
-            d.last_panel_ver = d.version;
             d.panels = [PanelSlot::EMPTY; MAX_PANELS];
+            d.bulk_pending = None;
             unsafe {
                 if !d.shared.is_null() {
+                    // 旧 explorer 里的在途批量请求作废：把 done 拉齐到 req，避免新 DLL 永远看到「未处理」
+                    std::ptr::write_volatile(std::ptr::addr_of_mut!((*d.shared).bulk_done), d.bulk_req);
+                    std::ptr::write_volatile(std::ptr::addr_of_mut!((*d.shared).bulk_failed), 0);
                     (*d.shared).owner_pid = GetCurrentProcessId();
                     (*d.shared).hidden_count = 0;
                     (*d.shared).pin_count = 0;
@@ -228,7 +253,14 @@ pub fn init() {
         // （只清头部，不清 1GB 图像区：那些页面按需提交，且没有描述符指向它们）
         std::ptr::write_bytes(shared as *mut u8, 0, std::mem::size_of::<SharedState>());
         (*shared).magic = MAGIC;
-        // 记录写入方 PID：钩子据此在 Corral 被强杀/停止后自动清理残留（面板像素、裁剪、定格浮窗）
+        // 启动时按配置决定是否隐藏快捷方式箭头（钩子就绪后读到这个标志即开始同步）。
+        // 必须紧跟 magic 写入：清零后 magic 未写之前钩子把无效头当「共享状态未建立」按默认隐藏，
+        // 若先写 magic 再写这里，配置为「关闭隐藏」的用户会在两次写入之间被短暂隐藏。
+        let hide_arrows = crate::app::try_app()
+            .and_then(|a| a.try_borrow().ok().map(|a| a.cfg.settings.hide_shortcut_arrows))
+            .unwrap_or(true);
+        std::ptr::write_volatile(&mut (*shared).hide_arrows, hide_arrows as u32);
+        // 记录写入方 PID：钩子据此在 Corral 被强杀/停止后自动清理残留（裁剪、钉子、定格浮窗）
         (*shared).owner_pid = GetCurrentProcessId();
         // 记录可执行文件路径：被强杀/IDE 停止后钩子拉起 `corral --arrange` 自动整理桌面图标
         if let Ok(exe) = std::env::current_exe() {
@@ -246,11 +278,6 @@ pub fn init() {
         let msg = RegisterWindowMessageW(PCWSTR(wide(&nm.msg).as_ptr()));
         let ack = RegisterWindowMessageW(PCWSTR(wide(&nm.ack).as_ptr()));
         let changed = RegisterWindowMessageW(PCWSTR(wide(&nm.changed).as_ptr()));
-        // 启动时按配置决定是否隐藏快捷方式箭头（钩子就绪后读到这个标志即开始同步）
-        let hide_arrows = crate::app::try_app()
-            .and_then(|a| a.try_borrow().ok().map(|a| a.cfg.settings.hide_shortcut_arrows))
-            .unwrap_or(false);
-        std::ptr::write_volatile(&mut (*shared).hide_arrows, hide_arrows as u32);
         // 缓存桌面图标层几何（之后在 App 被借用时也能算出正确的坐标 / 包围盒）
         if let Some(a) = crate::app::try_app()
             && let Ok(a) = a.try_borrow() {
@@ -284,6 +311,12 @@ pub fn init() {
                 group_keys_scratch: Vec::new(),
                 changed_old_scratch: Vec::new(),
                 changed_new_scratch: Vec::new(),
+                expect_scratch: HashMap::new(),
+                hidden_old_scratch: Vec::new(),
+                hidden_new_scratch: Vec::new(),
+                hidden_diffs_scratch: Vec::new(),
+                diff_cur_scratch: Vec::new(),
+                diff_next_scratch: Vec::new(),
                 pending_dirty: Vec::new(),
                 pending_full: false,
                 need_post: false,
@@ -291,16 +324,16 @@ pub fn init() {
                 painted: version,
                 ack,
                 changed,
-                panel_inflight: 0,
-                last_panel_at: None,
-                last_panel_ver: version,
                 drive_seq: 0,
                 drive_last: Vec::new(),
+                drive_clear_since: None,
                 drive_disabled: false,
                 drive_retry_at: None,
                 drive_retries: 0,
                 move_grace_until: None,
                 panels: [PanelSlot::EMPTY; MAX_PANELS],
+                bulk_req: 0,
+                bulk_pending: None,
             });
         }
     }
