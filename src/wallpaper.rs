@@ -6,9 +6,11 @@ use image::imageops::{self, FilterType};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::SystemTime;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    PostMessageW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
@@ -170,6 +172,50 @@ fn build_screen(path: &str, style: u32, tile: bool, bg: [u8; 3], sw: usize, sh: 
         }
     }
     Ok(out)
+}
+
+/// 后台解码中的壁纸（完成后由主线程 `take_pending` 取走）
+static PENDING: Mutex<Option<Wallpaper>> = Mutex::new(None);
+
+/// 后台加载当前壁纸：读图 + CatmullRom 缩放在开机冷启动时可能要几百毫秒到数秒，
+/// 不能占着主线程启动路径（首次同步 / 面板首帧都等不起）。完成后放进 PENDING，
+/// 等托盘窗口建好（或已存在）再投递 `WM_APP_WALLPAPER_READY` 通知主线程取走。
+pub fn load_async(ox: i32, oy: i32, w: usize, h: usize) {
+    std::thread::spawn(move || {
+        let wp = Wallpaper::load(ox, oy, w, h);
+        if let Ok(mut g) = PENDING.lock() {
+            *g = Some(wp);
+        }
+        // 启动早期托盘窗口可能还没建好：等它出现再发消息（每 10ms 查一次，最多约 10s）；
+        // 消息万一丢失，`refresh_wallpaper_if_changed` 的 6s 周期检查也会兜底取走
+        for _ in 0..1000 {
+            let hwnd = crate::platform::TRAY_HWND.load(Ordering::Relaxed);
+            if hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd as *mut c_void)),
+                        crate::platform::WM_APP_WALLPAPER_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+}
+
+/// 取走后台加载好的壁纸（主线程收到 `WM_APP_WALLPAPER_READY` 时调用；没有则 None）
+pub fn take_pending() -> Option<Wallpaper> {
+    PENDING.lock().ok().and_then(|mut g| g.take())
+}
+
+/// 暂时应用不了时把结果放回槽位，留给下一拍再取
+pub fn restore_pending(wp: Wallpaper) {
+    if let Ok(mut g) = PENDING.lock() {
+        *g = Some(wp);
+    }
 }
 
 impl Wallpaper {

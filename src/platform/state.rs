@@ -103,6 +103,8 @@ pub(crate) const WM_APP_DESK_IO: u32 = WM_APP + 23;
 pub(crate) const WM_APP_DROP_HL: u32 = WM_APP + 24;
 /// 展示面板：桌面空白双击等入口只恢复显示（速隐中则退出速隐），绝不触发隐藏
 pub(crate) const WM_APP_SHOW_PANELS: u32 = WM_APP + 25;
+/// 后台壁纸解码完成：主线程取走结果装进 App 并重刷全部围栏面板
+pub(crate) const WM_APP_WALLPAPER_READY: u32 = WM_APP + 27;
 
 // ---- 定时器 id（线程级 / 托盘窗口级） ----
 pub(crate) const TIMER_SYNC: usize = 1;

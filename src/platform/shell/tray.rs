@@ -28,6 +28,8 @@ pub(crate) fn set_autostart(on: bool) -> Result<()> {
 
 const TIMER_TRAY_RETRY: usize = 5;
 static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
+/// 后台添加线程是否在跑（避免重复起线程）
+static TRAY_ADDING: AtomicBool = AtomicBool::new(false);
 
 /// 任务栏（explorer）重建时系统广播的注册消息：托盘的 NIM_ADD 会丢，需要重新添加
 fn taskbar_created_msg() -> u32 {
@@ -39,7 +41,7 @@ fn taskbar_created_msg() -> u32 {
 
 // MAKEINTRESOURCE(1) 是 Win32 约定（地址值 1 = 资源 ID 1），不能换成 ptr::dangling（u16 对齐值为 2）
 #[allow(clippy::manual_dangling_ptr)]
-unsafe fn tray_notify_add(hwnd: HWND) {
+unsafe fn tray_notify_try(hwnd: HWND) -> bool {
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
@@ -65,7 +67,7 @@ unsafe fn tray_notify_add(hwnd: HWND) {
             })
             .or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
         let Some(hicon) = hicon else {
-            return;
+            return false;
         };
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -79,14 +81,36 @@ unsafe fn tray_notify_add(hwnd: HWND) {
         let tip: Vec<u16> = "Corral".encode_utf16().collect();
         let n = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..n].copy_from_slice(&tip[..n]);
-        if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-            TRAY_ADDED.store(true, Ordering::Relaxed);
-        } else {
-            // 登录初期任务栏通知区可能还没就绪：定时重试直到成功，否则托盘图标永久缺失
-            log_error!("托盘图标添加失败，稍后重试");
-            let _ = SetTimer(Some(hwnd), TIMER_TRAY_RETRY, 2000, None);
-        }
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
     }
+}
+
+/// 添加托盘图标：放到后台线程做。`Shell_NotifyIconW` 要跨进程找 explorer 的任务栏窗口，
+/// 登录初期通知区还没就绪 / explorer 忙时会阻塞主线程十几秒——启动关键路径（注入钩子后的
+/// 首帧与首次同步回执）不能等它。失败每 500ms 重试直到成功（TaskbarCreated 后再调也安全）。
+unsafe fn tray_notify_add(hwnd: HWND) {
+    if TRAY_ADDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let mut attempt = 0u32;
+        loop {
+            if TRAY_ADDED.load(Ordering::Relaxed) {
+                break;
+            }
+            if unsafe { tray_notify_try(hwnd_from(h)) } {
+                TRAY_ADDED.store(true, Ordering::Release);
+                break;
+            }
+            attempt += 1;
+            if attempt == 1 {
+                log_error!("托盘图标添加失败，稍后重试");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        TRAY_ADDING.store(false, Ordering::Release);
+    });
 }
 
 unsafe fn tray_notify_remove(hwnd: HWND) {
@@ -251,6 +275,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             WM_APP_OPEN_SETTINGS => {
                 open_settings();
+                return LRESULT(0);
+            }
+            WM_APP_WALLPAPER_READY => {
+                // 后台壁纸解码完成：装进 App 并重刷全部围栏面板
+                crate::platform::apply_pending_wallpaper();
                 return LRESULT(0);
             }
             WM_APP_DESK_IO => {

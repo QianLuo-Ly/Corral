@@ -210,9 +210,41 @@ pub(crate) fn handle_display_change() -> bool {
     true
 }
 
+/// 后台壁纸解码完成：装进 App、标记壁纸代次并重绘全部围栏面板。
+/// 返回是否真的应用了新壁纸（没有待取结果 / App 正被借用时 false）。
+pub(crate) fn apply_pending_wallpaper() -> bool {
+    let Some(wp) = crate::wallpaper::take_pending() else { return false };
+    let ids: Vec<u32> = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
+        Some(mut a) => {
+            a.wallpaper = Some(wp);
+            a.cfg.fences.iter().map(|f| f.id).collect()
+        }
+        None => {
+            // 嵌套消息泵里 App 正被借用：放回槽位，下一拍再取
+            crate::wallpaper::restore_pending(wp);
+            return false;
+        }
+    };
+    bump_wall_epoch();
+    unsafe {
+        for id in ids {
+            refresh_by_id(id);
+        }
+    }
+    crate::dock::flush();
+    true
+}
+
 /// 检查壁纸是否变化（文件 / 修改时间 / 铺放参数 / 虚拟屏范围），有变化则重建并重绘全部围栏。
 /// 6s 周期检查与 WM_DISPLAYCHANGE 共用；只在真的换了壁纸时重绘，平时只是几次轻量查询。
 pub(crate) fn refresh_wallpaper_if_changed() -> bool {
+    // 启动时后台加载的壁纸若因消息丢失还没装上，这里顺手补取一次
+    let has_wall = app::try_app()
+        .and_then(|c| c.try_borrow().ok())
+        .is_some_and(|a| a.wallpaper.is_some());
+    if !has_wall && apply_pending_wallpaper() {
+        return true;
+    }
     let changed = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
         Some(mut a) => match a.wallpaper.as_mut() {
             Some(w) => w.refresh_if_changed(),

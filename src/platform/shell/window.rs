@@ -199,11 +199,23 @@ pub fn run() -> Result<()> {
         refresh_locked_flag(&fences);
         // 托盘窗口先建好（接钩子回执），再初始化共享内存与绘制钩子，最后建围栏窗口发布面板帧
         create_tray_window();
-        let has_desk_window = app::app().borrow().desk.is_some();
-        if has_desk_window {
+        crate::startup_mark("托盘窗口");
+        let has_desk = app::app().borrow().desk.is_some();
+        if has_desk {
             crate::dock::init();
             // 后台桌面 I/O 线程：所有对 explorer 的跨进程读写都脱离主线程（钩子线程）
             crate::platform::reset_desk_io();
+            // 立刻触发绘制钩子注入（内部是后台线程）：隐藏箭头与进程内落位都等它，越早越好
+            crate::dock::heartbeat();
+            crate::startup_mark("共享内存与注入");
+            // 首次接管先于建围栏窗口提交：后台 desk-io 线程读图标 / 建 Shell 视图期间，
+            // 主线程并行创建面板窗口；回执在消息循环里应用时围栏窗口已经齐备
+            install_desk_runtime();
+            // 首次接管：读桌面图标并摆放归属图标都交给后台 desk-io 线程（异步）。
+            // 主线程启动路径绝不阻塞等 explorer 的 Shell 视图 / 跨进程读；后台读回后
+            // 经 WM_APP_DESK_IO 应用并刷新全部围栏（初始同步会给所有围栏标脏）。
+            sync_and_redraw(true, None);
+            crate::startup_mark("首次同步已提交");
         }
         for f in &fences {
             match create_fence_window(f) {
@@ -213,6 +225,7 @@ pub fn run() -> Result<()> {
                 Err(e) => log_error!("创建围栏窗口失败 ({}): {e:#}", f.title),
             }
         }
+        crate::startup_mark("围栏窗口");
         // 允许零围栏启动（首次运行 / 删光围栏）：桌面保持原样，靠托盘与钩子随时拖框新建
         // `corral.exe --settings` 冷启动：主窗口就绪后打开设置
         if take_open_settings_on_start() {
@@ -225,20 +238,16 @@ pub fn run() -> Result<()> {
             refresh_by_id(f.id);
         }
         crate::dock::flush();
+        crate::startup_mark("面板首帧");
 
-        let has_desk = app::app().borrow().desk.is_some();
-        // 桌面已就绪：安装低层钩子 + 同步/看门狗定时器；未就绪（开机自启早于 explorer / 登出重登）：
-        // 保持纯窗口模式但开 1s 一拍的延迟接入重试，explorer 就绪后由 reattach_desktop 自动接管
-        if has_desk {
-            install_desk_runtime();
-            // 首次接管：读桌面图标并摆放归属图标都交给后台 desk-io 线程（异步）。
-            // 主线程启动路径绝不阻塞等 explorer 的 Shell 视图 / 跨进程读；后台读回后
-            // 经 WM_APP_DESK_IO 应用并刷新全部围栏（初始同步会给所有围栏标脏）。
-            sync_and_redraw(true, None);
-        } else {
+        // 桌面未就绪（开机自启早于 explorer / 登出重登）：保持纯窗口模式但开 1s 一拍的
+        // 延迟接入重试，explorer 就绪后由 reattach_desktop 自动接管
+        if !has_desk {
             log_warn!("桌面图标层尚未就绪，暂以纯窗口模式运行，等待 Explorer 就绪后自动接入");
             start_attach_timer();
         }
+        // 启动各阶段耗时汇总成一行（进程创建起，含增量）：下次开机直接看这一行定位瓶颈
+        crate::startup_stages_log();
 
         let mut msg = MSG::default();
         let mut wall_poll: u32 = 0;

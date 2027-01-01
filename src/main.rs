@@ -18,6 +18,8 @@ mod wallpaper;
 use anyhow::Result;
 use config::Config;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Args {
     config: Option<PathBuf>,
@@ -171,6 +173,7 @@ fn attach_parent_console() {
 }
 
 fn main() {
+    startup_mark("main 入口");
     // 提权助手入口（自启开关等）：在初始化日志 / 单实例 / GUI 之前直接处理并退出
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = corral_autostart::handle_elevated_cli(&argv) {
@@ -178,6 +181,7 @@ fn main() {
     }
     attach_parent_console();
     log::init();
+    startup_mark("日志就绪");
     if let Err(e) = run_main() {
         log_error!("启动/运行失败: {e:#}");
         std::process::exit(1);
@@ -394,6 +398,7 @@ fn run_main() -> Result<()> {
                 ms_since_process_start(),
                 d.host_origin, d.lv_origin, d.spacing
             );
+            startup_mark("桌面连接");
             Some(d)
         }
         Err(e) => {
@@ -402,15 +407,16 @@ fn run_main() -> Result<()> {
         }
     };
 
-    let wallpaper = if desk.is_some() {
-        // 壁纸按虚拟屏生成（所有显示器并集，含副屏负原点）：副屏 / 不同分辨率的围栏都能采到正确背景
+    // 壁纸按虚拟屏在后台线程解码（所有显示器并集，含副屏负原点）：开机冷启动读图 + 大图缩放
+    // 可能要几百毫秒甚至更久，不能挡主线程；完成后经 WM_APP_WALLPAPER_READY 交回主线程装进 App
+    if desk.is_some() {
         let (vx, vy, vw, vh) = platform::virtual_screen();
-        Some(wallpaper::Wallpaper::load(vx, vy, vw.max(1) as usize, vh.max(1) as usize))
-    } else {
-        None
-    };
+        wallpaper::load_async(vx, vy, vw.max(1) as usize, vh.max(1) as usize);
+    }
+    startup_mark("壁纸派发");
     let env = platform::capture_screen_env();
-    let mut app = app::App::new(cfg, cfg_path, desk, wallpaper, env);
+    let mut app = app::App::new(cfg, cfg_path, desk, None, env);
+    startup_mark("状态就绪");
     // 平台层注入动画定时器与异步桌面 I/O 回调，App 不直接依赖 platform
     app.on_need_anim_timer = Some(platform::request_anim_timer);
     app.on_apply_moves = Some(platform::apply_moves_async);
@@ -425,6 +431,40 @@ fn run_main() -> Result<()> {
     }
     log_info!("Corral 退出");
     r
+}
+
+/// 启动各阶段的时间戳（自进程创建起的毫秒数）：主流程进入消息循环前拼成一行日志，
+/// 下次开机看这一行就知道慢在哪一步（loader / 桌面连接 / 壁纸 / 面板 …）。
+static START_STAGES: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+static START_STAGES_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// 记录一个启动阶段（可在日志初始化之前调用：只写内存）
+pub(crate) fn startup_mark(label: &'static str) {
+    if let Ok(mut v) = START_STAGES.lock() {
+        v.push((label, ms_since_process_start()));
+    }
+}
+
+/// 把已记录的阶段拼成一行「标签 累计ms(+增量)」输出（只打一次）
+pub(crate) fn startup_stages_log() {
+    if START_STAGES_LOGGED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(mut v) = START_STAGES.lock() else { return };
+    if v.is_empty() {
+        return;
+    }
+    let mut text = String::new();
+    let mut prev = 0u64;
+    for (label, t) in v.drain(..) {
+        let delta = t.saturating_sub(prev);
+        prev = t;
+        if !text.is_empty() {
+            text.push_str(" → ");
+        }
+        text.push_str(&format!("{label} {t}ms(+{delta})"));
+    }
+    log_info!("启动阶段（自进程创建起）：{text}");
 }
 
 /// 进程创建至今的毫秒数（FILETIME 同为 UTC 100ns 刻度，直接相减）。
