@@ -120,9 +120,10 @@ fn enable_task(exe: &Path, cfg: &Path) -> Result<(), String> {
         settings
             .SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)
             .map_err(|e| format!("设置多实例策略失败: {e}"))?;
-        // 开机瞬间磁盘与 CPU 争抢最激烈，略高于默认的 7 让 Corral 先拿到加载带宽（0~10，10 最高）
+        // 优先级取值 0~10 是「越小越高」：4 = NORMAL_PRIORITY_CLASS / IoPriorityNormal
+        // （默认 7 是 BELOW_NORMAL，8 更是低于默认、I/O 优先级 Low，开机磁盘争抢时反而最慢）
         settings
-            .SetPriority(8)
+            .SetPriority(4)
             .map_err(|e| format!("设置任务优先级失败: {e}"))?;
 
         let principal: IPrincipal = def.Principal().map_err(|e| format!("读取任务主体失败: {e}"))?;

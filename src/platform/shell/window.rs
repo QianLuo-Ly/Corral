@@ -159,6 +159,52 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
 // ---------------------------------------------------------------- 应用入口
 
+/// 桌面图标层一直没就绪（explorer 不在 / 桌面视图迟迟不建）：宽限期到后先建独立窗口围栏兜底，
+/// 接入定时器继续每 250ms 试挂载，Explorer 就绪后自动切到挂载态重建。只做窗口创建与本地面板
+/// 渲染，不跨进程等 explorer。
+unsafe fn build_standalone_fences_now() {
+    unsafe {
+        STANDALONE_DUE_MS.store(0, Ordering::Relaxed);
+        log_warn!("桌面图标层尚未就绪，先以纯窗口模式运行，等待 Explorer 就绪后自动接入");
+        let fences: Vec<FenceConfig> = app::app().borrow().cfg.fences.clone();
+        let mut fence_ms: Vec<String> = Vec::new();
+        for f in &fences {
+            let t0 = std::time::Instant::now();
+            match create_fence_window(f) {
+                Ok(h) => {
+                    app::app().borrow_mut().hwnds.insert(f.id, h.0 as isize);
+                }
+                Err(e) => log_error!("创建围栏窗口失败 ({}): {e:#}", f.title),
+            }
+            fence_ms.push(format!("#{} {}ms", f.id, t0.elapsed().as_millis()));
+        }
+        if !fence_ms.is_empty() {
+            log_info!("围栏窗口创建耗时（纯窗口兜底）：{}", fence_ms.join("，"));
+        }
+        crate::startup_mark("围栏窗口");
+        let t_clear = std::time::Instant::now();
+        clear_icon_clipping();
+        let t_clip = std::time::Instant::now();
+        update_icon_clipping();
+        let t_refresh = std::time::Instant::now();
+        for f in &fences {
+            refresh_by_id(f.id);
+        }
+        let t_flush = std::time::Instant::now();
+        crate::dock::flush();
+        let t_done = std::time::Instant::now();
+        crate::startup_mark("面板首帧");
+        log_info!(
+            "首帧阶段耗时：清理裁剪 {}ms / 裁剪发布 {}ms / 刷新围栏 {}ms / 提交面板 {}ms",
+            (t_clip - t_clear).as_millis(),
+            (t_refresh - t_clip).as_millis(),
+            (t_flush - t_refresh).as_millis(),
+            (t_done - t_flush).as_millis()
+        );
+        crate::startup_stages_log();
+    }
+}
+
 pub fn run() -> Result<()> {
     unsafe {
         let hinst = HINSTANCE(GetModuleHandleW(None)?.0);
@@ -197,17 +243,19 @@ pub fn run() -> Result<()> {
         let fences: Vec<FenceConfig> = app::app().borrow().cfg.fences.clone();
         // 启动即按已持久化的 per-fence locked 同步全局锁标志（全锁且非空 → LOCKED）
         refresh_locked_flag(&fences);
-        // 托盘窗口先建好（接钩子回执），再初始化共享内存与绘制钩子，最后建围栏窗口发布面板帧
+        // 托盘窗口先建好（接钩子回执），再初始化共享内存并立刻触发绘制钩子注入
         create_tray_window();
         crate::startup_mark("托盘窗口");
         let has_desk = app::app().borrow().desk.is_some();
+        // 共享内存 + 注入不依赖桌面是否已连上：explorer 进程刚起来（桌面视图还没建）就把 DLL
+        // 送进去，DLL 自己 100ms 重试子类化；隐藏箭头与后续图标落位都能抢在桌面首帧前生效
+        crate::dock::init();
+        crate::startup_mark("共享内存");
+        crate::dock::heartbeat();
+        crate::startup_mark("注入已触发");
         if has_desk {
-            crate::dock::init();
             // 后台桌面 I/O 线程：所有对 explorer 的跨进程读写都脱离主线程（钩子线程）
             crate::platform::reset_desk_io();
-            // 立刻触发绘制钩子注入（内部是后台线程）：隐藏箭头与进程内落位都等它，越早越好
-            crate::dock::heartbeat();
-            crate::startup_mark("共享内存与注入");
             // 首次接管先于建围栏窗口提交：后台 desk-io 线程读图标 / 建 Shell 视图期间，
             // 主线程并行创建面板窗口；回执在消息循环里应用时围栏窗口已经齐备
             install_desk_runtime();
@@ -217,37 +265,77 @@ pub fn run() -> Result<()> {
             sync_and_redraw(true, None);
             crate::startup_mark("首次同步已提交");
         }
-        for f in &fences {
-            match create_fence_window(f) {
-                Ok(h) => {
-                    app::app().borrow_mut().hwnds.insert(f.id, h.0 as isize);
+        // 桌面图标层没连上（开机时 Corral 先于 explorer 启动 / 桌面视图还没建）：
+        // 不在这里立刻建独立窗口围栏——登录期 DWM / 外壳还没稳，独立窗口的 UpdateLayeredWindow
+        // 实测被拖到每扇 0.3~1.5s，而且桌面一就绪切挂载态又要全部销毁重建；改为先进入消息循环、
+        // 由 250ms 的接入定时器边补心跳（尽早注入 DLL 隐藏箭头）边等桌面视图，等不到才退回独立窗口。
+        let defer_fences = !has_desk;
+        if !defer_fences {
+            let mut fence_ms: Vec<String> = Vec::new();
+            for (i, f) in fences.iter().enumerate() {
+                let t0 = std::time::Instant::now();
+                match create_fence_window(f) {
+                    Ok(h) => {
+                        app::app().borrow_mut().hwnds.insert(f.id, h.0 as isize);
+                    }
+                    Err(e) => log_error!("创建围栏窗口失败 ({}): {e:#}", f.title),
                 }
-                Err(e) => log_error!("创建围栏窗口失败 ({}): {e:#}", f.title),
+                fence_ms.push(format!("#{} {}ms", f.id, t0.elapsed().as_millis()));
+                if i < 3 {
+                    crate::startup_mark(match i {
+                        0 => "围栏窗口#1",
+                        1 => "围栏窗口#2",
+                        _ => "围栏窗口#3",
+                    });
+                }
             }
+            if !fence_ms.is_empty() {
+                log_info!("围栏窗口创建耗时：{}", fence_ms.join("，"));
+            }
+            crate::startup_mark("围栏窗口");
         }
-        crate::startup_mark("围栏窗口");
         // 允许零围栏启动（首次运行 / 删光围栏）：桌面保持原样，靠托盘与钩子随时拖框新建
         // `corral.exe --settings` 冷启动：主窗口就绪后打开设置
         if take_open_settings_on_start() {
             open_settings();
         }
-        // 清理上次崩溃可能残留的桌面 ListView 裁剪 / 面板，再按当前折叠态重建一次
-        clear_icon_clipping();
-        update_icon_clipping();
-        for f in &fences {
-            refresh_by_id(f.id);
-        }
-        crate::dock::flush();
-        crate::startup_mark("面板首帧");
-
-        // 桌面未就绪（开机自启早于 explorer / 登出重登）：保持纯窗口模式但开 1s 一拍的
-        // 延迟接入重试，explorer 就绪后由 reattach_desktop 自动接管
-        if !has_desk {
-            log_warn!("桌面图标层尚未就绪，暂以纯窗口模式运行，等待 Explorer 就绪后自动接入");
+        if !defer_fences {
+            // 清理上次崩溃可能残留的桌面 ListView 裁剪 / 面板，再按当前折叠态重建一次。
+            // 注意这里每一步都不允许跨进程阻塞等 explorer（启动早期 explorer 正忙）：
+            // region 清理与裁剪发布都走后后台队列，否则每帧前的这段时间能被 explorer 拖出秒级。
+            let t_clear = std::time::Instant::now();
+            clear_icon_clipping();
+            let t_clip = std::time::Instant::now();
+            update_icon_clipping();
+            let t_refresh = std::time::Instant::now();
+            for f in &fences {
+                refresh_by_id(f.id);
+            }
+            let t_flush = std::time::Instant::now();
+            crate::dock::flush();
+            let t_done = std::time::Instant::now();
+            crate::startup_mark("面板首帧");
+            log_info!(
+                "首帧阶段耗时：清理裁剪 {}ms / 裁剪发布 {}ms / 刷新围栏 {}ms / 提交面板 {}ms",
+                (t_clip - t_clear).as_millis(),
+                (t_refresh - t_clip).as_millis(),
+                (t_flush - t_refresh).as_millis(),
+                (t_done - t_flush).as_millis()
+            );
+            // 启动各阶段耗时汇总成一行（进程创建起，含增量）：下次开机直接看这一行定位瓶颈
+            crate::startup_stages_log();
+        } else {
+            // 桌面视图还没就绪：先宽限一会儿（开机时 explorer 可能比 Corral 晚一两秒启动），
+            // 期间接入定时器不断补心跳并试连接桌面，桌面一就绪就直接挂载建窗，不白建独立窗口
+            let now = GetTickCount64();
+            STANDALONE_WAIT_START_MS.store(now, Ordering::Relaxed);
+            STANDALONE_DUE_MS.store(now.saturating_add(STANDALONE_INITIAL_WAIT_MS), Ordering::Relaxed);
+            log_info!(
+                "桌面图标层尚未就绪：先注入钩子并等待 Explorer 桌面视图（explorer 在跑时最多等 {}ms）",
+                STANDALONE_MAX_WAIT_WITH_EXPLORER_MS
+            );
             start_attach_timer();
         }
-        // 启动各阶段耗时汇总成一行（进程创建起，含增量）：下次开机直接看这一行定位瓶颈
-        crate::startup_stages_log();
 
         let mut msg = MSG::default();
         let mut wall_poll: u32 = 0;
@@ -268,6 +356,7 @@ pub fn run() -> Result<()> {
                     // 立刻把面板 / 裁剪 / 归属重新完整发布一次，结束窗口自绘降级，避免带着降级渲染操作
                     crate::dock::check_ready();
                     if crate::dock::take_activation() {
+                        log_info!("绘制钩子已接管（进程创建后 {}ms）", crate::ms_since_process_start());
                         republish_panels();
                     }
                     continue;
@@ -350,9 +439,35 @@ pub fn run() -> Result<()> {
                     apply_sync_timer_interval();
                 }
                 if msg.message == WM_TIMER && msg.wParam.0 == ATTACH_TIMER_ID.load(Ordering::Relaxed) {
-                    // 纯窗口模式：Explorer 桌面就绪后延迟接入（限频 1s；成功接入后停表）
+                    // 桌面视图还没就绪时也不断心跳：explorer 进程 / 外壳窗口一出现就尽早把 DLL
+                    // 送进去（DLL 自己 100ms 重试子类化，箭头隐藏不用等桌面连接完成）
+                    crate::dock::heartbeat();
+                    // DLL 接管标志就地消费：看门狗定时器要等接入成功后才装，这里不检查的话
+                    // 「绘制钩子已接管」要拖到接入后第一个看门狗拍（0.5s 后）才被记录。
+                    // 此阶段还没有围栏窗口，不需要 republish（接入时统一 refresh）。
+                    if crate::dock::check_ready() && crate::dock::take_activation() {
+                        log_info!("绘制钩子已接管（进程创建后 {}ms）", crate::ms_since_process_start());
+                    }
+                    // 桌面就绪后延迟接入（限频 250ms；成功接入后停表，接入内部会建挂载态围栏并出首帧日志）
                     if reattach_desktop() {
                         stop_attach_timer();
+                        STANDALONE_DUE_MS.store(0, Ordering::Relaxed);
+                    } else {
+                        // 宽限期到仍等不到桌面视图：explorer 在启动就再宽限，否则建独立窗口兜底
+                        let due = STANDALONE_DUE_MS.load(Ordering::Relaxed);
+                        if due != 0 && GetTickCount64() >= due {
+                            let start = STANDALONE_WAIT_START_MS.load(Ordering::Relaxed);
+                            if crate::desktop::explorer_process_running()
+                                && GetTickCount64().saturating_sub(start) < STANDALONE_MAX_WAIT_WITH_EXPLORER_MS
+                            {
+                                STANDALONE_DUE_MS.store(
+                                    GetTickCount64().saturating_add(STANDALONE_RECHECK_MS),
+                                    Ordering::Relaxed,
+                                );
+                            } else {
+                                build_standalone_fences_now();
+                            }
+                        }
                     }
                 }
                 continue;
@@ -361,8 +476,8 @@ pub fn run() -> Result<()> {
             DispatchMessageW(&msg);
         }
 
-        // 消息循环结束（退出）时务必恢复桌面 ListView 的原始形状
-        clear_icon_clipping();
+        // 消息循环结束（退出）：region 清理必须同步完成（进程马上要消失，后台队列不会再执行）
+        clear_icon_clipping_sync();
         uninstall_desk_runtime();
         app::app().borrow().save();
     }

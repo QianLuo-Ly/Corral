@@ -174,6 +174,7 @@ fn attach_parent_console() {
 
 fn main() {
     startup_mark("main 入口");
+    normalize_process_priority();
     // 提权助手入口（自启开关等）：在初始化日志 / 单实例 / GUI 之前直接处理并退出
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = corral_autostart::handle_elevated_cli(&argv) {
@@ -182,9 +183,33 @@ fn main() {
     attach_parent_console();
     log::init();
     startup_mark("日志就绪");
+    // 绘制钩子物化（读 550KB 源 DLL + 哈希 + 清旧缓存）放后台提前做，别卡在共享内存初始化上
+    crate::dock::warm_up();
+    // 后台预热：字体改成 GDI 按需光栅化后基本是零成本（这里只是提前完成一次性初始化并打日志）；
+    // D3D11 设备冷启动实测 100~280ms，放后台与配置读取 / 等待桌面视图重叠，别让第一帧围栏窗口干等
+    std::thread::spawn(|| {
+        let _ = crate::text::regular();
+        let _ = crate::text::bold();
+        crate::platform::warm_present_device();
+    });
     if let Err(e) = run_main() {
         log_error!("启动/运行失败: {e:#}");
         std::process::exit(1);
+    }
+}
+
+/// 把本进程优先级拉回 Normal：登录任务旧配置（Priority=8）会把进程设成 BELOW_NORMAL，
+/// 连同 I/O 优先级一起降到 Low，开机风暴期加载 DLL / 读配置 / 建 D3D 设备都被拖到十几秒。
+/// 新装的登录任务已改成 4（Normal），这里兜底已安装但尚未重注册任务的旧环境。
+fn normalize_process_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetPriorityClass, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+    };
+    unsafe {
+        let cur = GetPriorityClass(GetCurrentProcess());
+        if cur != 0 && cur != NORMAL_PRIORITY_CLASS.0 {
+            let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+        }
     }
 }
 
@@ -346,6 +371,7 @@ fn run_main() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(2));
         diag::warn_if_conflict_app_running();
     });
+    startup_mark("运行时就绪");
 
     // 还原桌面图标模式：按快照写回位置后退出
     if args.restore {
@@ -388,8 +414,30 @@ fn run_main() -> Result<()> {
     if !existed {
         cfg = Config::first_run(sw, sh);
     }
+    startup_mark("配置已加载");
+    // 后台预热围栏标题字形（与首帧绘制同一字体对象 / 字号 / 文本）：GDI 字体首次光栅化要加载
+    // 字库文件，开机磁盘 / 杀软争抢时可能把主线程首帧的「装饰」阶段拖住；GLYPHS 缓存全局共享，
+    // 后台线程先光栅完，主线程 refresh 时直接命中，不再在自己的线程里碰 GDI 首次加载
+    {
+        let titles: Vec<String> = cfg
+            .fences
+            .iter()
+            .map(|f| {
+                crate::paint::drawn_title(&f.title)
+                    .unwrap_or(crate::paint::TITLE_PLACEHOLDER)
+                    .to_string()
+            })
+            .collect();
+        std::thread::spawn(move || {
+            if let Some(font) = crate::text::bold() {
+                for t in &titles {
+                    let _ = crate::text::measure(t, crate::paint::TITLE_FONT_PX, font);
+                }
+            }
+        });
+    }
 
-    let desk = match open_desktop_with_retry() {
+    let desk = match open_desktop_initial() {
         Ok(d) => {
             // 快路径：这里只接管窗口句柄与坐标，Shell 视图接口由后台 desk-io 线程建立，
             // 不阻塞主线程（登录早期 explorer 的 COM 激活可能卡十几秒）
@@ -402,17 +450,17 @@ fn run_main() -> Result<()> {
             Some(d)
         }
         Err(e) => {
-            log_warn!("未连接桌面图标层（{e:#}），以纯窗口模式运行");
+            log_warn!("桌面图标层暂未就绪（{e:#}），转入延迟接入（先注入钩子，桌面视图就绪即挂载）");
             None
         }
     };
 
     // 壁纸按虚拟屏在后台线程解码（所有显示器并集，含副屏负原点）：开机冷启动读图 + 大图缩放
-    // 可能要几百毫秒甚至更久，不能挡主线程；完成后经 WM_APP_WALLPAPER_READY 交回主线程装进 App
-    if desk.is_some() {
-        let (vx, vy, vw, vh) = platform::virtual_screen();
-        wallpaper::load_async(vx, vy, vw.max(1) as usize, vh.max(1) as usize);
-    }
+    // 可能要几百毫秒甚至更久，不能挡主线程；完成后经 WM_APP_WALLPAPER_READY 交回主线程装进 App。
+    // 不管桌面是否已连上都提前派发：延迟接入时等 explorer 这一两秒里正好并行解码，首帧直接
+    // 带壁纸合成，不再先摆一版没有壁纸的面板再等壁纸就绪重画
+    let (vx, vy, vw, vh) = platform::virtual_screen();
+    wallpaper::load_async(vx, vy, vw.max(1) as usize, vh.max(1) as usize);
     startup_mark("壁纸派发");
     let env = platform::capture_screen_env();
     let mut app = app::App::new(cfg, cfg_path, desk, None, env);
@@ -482,24 +530,13 @@ fn ms_since_process_start() -> u64 {
     }
 }
 
-/// 启动时桌面图标层偶发未就绪（开机自启 / 登出重登早于 Explorer 桌面视图创建）：以 100ms 粒度重试约 3 秒；
-/// 仍失败则进入纯窗口模式，由主循环里的延迟接入重试定时器在 Explorer 就绪后自动接管。
-/// 走 `open_lazy` 快路径：只拿窗口句柄 / 坐标，不在主线程做 Shell COM 激活。
-fn open_desktop_with_retry() -> Result<desktop::Desktop> {
-    let mut last_err = None;
-    for attempt in 0..30 {
-        match desktop::Desktop::open_lazy() {
-            Ok(d) => return Ok(d),
-            Err(e) => {
-                if attempt == 0 {
-                    log_warn!("桌面图标层暂未就绪，等待 Explorer 准备桌面视图…（{e:#}）");
-                }
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("桌面图标层未就绪")))
+/// 启动时试连桌面图标层：只试一次。
+/// 开机自启常早于 explorer 建好桌面视图，旧实现在这里 3 次 ×80ms 重试 + 每次 open_lazy 在
+/// explorer 忙时本身就要百来毫秒，实测白耗 640ms，把心跳注入与接入定时器整体拖后。
+/// 失败并非死路：`platform::run` 会转入延迟接入模式，250ms 定时器一边补心跳（尽早把 DLL
+/// 送进 explorer 隐藏箭头）一边反复试连，桌面视图一出现就挂载。走 `open_lazy` 快路径。
+fn open_desktop_initial() -> Result<desktop::Desktop> {
+    desktop::Desktop::open_lazy()
 }
 
 /// 是否已有 Corral 实例在跑：挂载态下围栏窗口是 Progman 的子窗口，FindWindow 找不到，

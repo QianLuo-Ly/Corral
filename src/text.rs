@@ -1,8 +1,21 @@
-//! 文字渲染：加载系统字体（微软雅黑优先），用 fontdue 光栅化后按预乘 alpha 混合进缓冲区。
+//! 文字渲染：用 GDI 按需光栅化系统字体（微软雅黑），按预乘 alpha 混合进缓冲区。
+//!
+//! 历史：以前用 fontdue 直接解析 `msyh.ttc`——`Font::from_bytes` 会一次性加载全字体
+//! 两万多个 CJK 字形轮廓，实测常温柔 0.4s、开机磁盘/CPU 争抢时 2.1s，正好压在启动
+//! 关键路径上（围栏首帧前要等标题字体）。改成 GDI 后「加载字体」只是 `CreateFontW`
+//! 登记字族/字重（亚毫秒，零解析），只有真正画到的字符才单独光栅化一次并缓存。
 
-use fontdue::{Font, FontSettings};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use windows::Win32::Foundation::{COLORREF, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, ETO_OPTIONS, ExtTextOutW, GetTextExtentPoint32W, GetTextMetricsW, HDC, HFONT,
+    HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+};
+use windows::core::PCWSTR;
 
 /// 已光栅化字形缓存：键 = (字体实例地址, 字符, px 位模式)
 struct Glyph {
@@ -24,15 +37,7 @@ fn glyph(font: &Font, ch: char, px: f32) -> Arc<Glyph> {
         if let Some(g) = m.get(&key) {
             return g.clone();
         }
-        let (metrics, bitmap) = font.rasterize(ch, px);
-        let g = Arc::new(Glyph {
-            width: metrics.width,
-            height: metrics.height,
-            xmin: metrics.xmin,
-            ymin: metrics.ymin,
-            advance: metrics.advance_width,
-            bitmap,
-        });
+        let g = Arc::new(rasterize(font, ch, px));
         // 正常界面用到的字形远少于上限；超过说明调用方在刷非常规字号，清空防止无限增长
         if m.len() >= 4096 {
             m.clear();
@@ -40,15 +45,12 @@ fn glyph(font: &Font, ch: char, px: f32) -> Arc<Glyph> {
         m.insert(key, g.clone());
         return g;
     }
-    let (metrics, bitmap) = font.rasterize(ch, px);
-    Arc::new(Glyph {
-        width: metrics.width,
-        height: metrics.height,
-        xmin: metrics.xmin,
-        ymin: metrics.ymin,
-        advance: metrics.advance_width,
-        bitmap,
-    })
+    Arc::new(rasterize(font, ch, px))
+}
+
+/// 字体「句柄」：只记录字重，GDI 字体对象按 (字重, 像素尺寸) 懒创建，进程内零解析成本
+pub struct Font {
+    weight: i32,
 }
 
 pub struct Fonts {
@@ -58,37 +60,187 @@ pub struct Fonts {
 
 static FONTS: OnceLock<Option<Fonts>> = OnceLock::new();
 
-fn load_font(paths: &[&str], index: u32) -> Option<Font> {
-    for p in paths {
-        if let Ok(bytes) = std::fs::read(p) {
-            let settings = FontSettings { collection_index: index, ..Default::default() };
-            if let Ok(font) = Font::from_bytes(bytes, settings) {
-                return Some(font);
-            }
-        }
-    }
-    None
-}
-
 fn fonts() -> Option<&'static Fonts> {
     FONTS
         .get_or_init(|| {
-            let regular = load_font(
-                &[
-                    "C:\\Windows\\Fonts\\msyh.ttc",
-                    "C:\\Windows\\Fonts\\msyh.ttf",
-                    "C:\\Windows\\Fonts\\simhei.ttf",
-                    "C:\\Windows\\Fonts\\segoeui.ttf",
-                ],
-                0,
-            )?;
-            let bold = load_font(
-                &["C:\\Windows\\Fonts\\msyhbd.ttc", "C:\\Windows\\Fonts\\msyhbd.ttf"],
-                0,
-            );
-            Some(Fonts { regular, bold })
+            crate::log_info!("字体就绪（GDI 按需光栅化，零启动解析）");
+            Some(Fonts {
+                regular: Font { weight: 400 },
+                bold: Some(Font { weight: 700 }),
+            })
         })
         .as_ref()
+}
+
+/// 某个 (字体, 像素尺寸) 对应的 GDI 字体与 DC（线程内复用；DC 不可跨线程共享）
+#[derive(Clone, Copy)]
+struct Face {
+    dc: HDC,
+    _hfont: HFONT,
+    ascent: i32,
+    height: i32,
+}
+
+thread_local! {
+    static FACES: RefCell<HashMap<(usize, u32), Face>> = RefCell::new(HashMap::new());
+}
+
+fn create_face(font: &Font, px: f32) -> Option<Face> {
+    let px_i = px.round().max(1.0) as i32;
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.0.is_null() {
+            return None;
+        }
+        // 进程按 PerMonitorV2 感知 DPI，调用方传入的 px 已是物理像素；MM_TEXT 下 lfHeight = -px
+        // 即按像素高度匹配。选 ANTIALIASED_QUALITY 取灰度覆盖度（不用 ClearType 免得带彩边）
+        let face: Vec<u16> = "Microsoft YaHei".encode_utf16().chain(std::iter::once(0)).collect();
+        let hfont = CreateFontW(
+            -px_i,
+            0,
+            0,
+            0,
+            font.weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            PCWSTR(face.as_ptr()),
+        );
+        if hfont.0.is_null() {
+            let _ = DeleteDC(dc);
+            return None;
+        }
+        SelectObject(dc, HGDIOBJ(hfont.0));
+        let mut tm = TEXTMETRICW::default();
+        if !GetTextMetricsW(dc, &mut tm).as_bool() {
+            let _ = DeleteObject(HGDIOBJ(hfont.0));
+            let _ = DeleteDC(dc);
+            return None;
+        }
+        let _ = SetBkMode(dc, TRANSPARENT);
+        let _ = SetTextColor(dc, COLORREF(0x00FF_FFFF));
+        Some(Face {
+            dc,
+            _hfont: hfont,
+            ascent: tm.tmAscent.max(1),
+            height: tm.tmHeight.max(1),
+        })
+    }
+}
+
+fn face_for(font: &Font, px: f32) -> Option<Face> {
+    let key = (font as *const Font as usize, px.to_bits());
+    FACES.with(|m| {
+        if let Some(f) = m.borrow().get(&key) {
+            return Some(*f);
+        }
+        let f = create_face(font, px)?;
+        m.borrow_mut().insert(key, f);
+        Some(f)
+    })
+}
+
+fn blank(advance: f32) -> Glyph {
+    Glyph { width: 0, height: 0, xmin: 0, ymin: 0, advance, bitmap: Vec::new() }
+}
+
+fn rasterize(font: &Font, ch: char, px: f32) -> Glyph {
+    let Some(face) = face_for(font, px) else {
+        return blank(px.max(1.0));
+    };
+    let mut units_buf = [0u16; 2];
+    let units = ch.encode_utf16(&mut units_buf);
+    unsafe {
+        let mut sz = SIZE::default();
+        let _ = GetTextExtentPoint32W(face.dc, units, &mut sz);
+        let advance = sz.cx.max(0) as f32;
+        // 画布：字形墨迹可能越过前进宽度 / 上升线（重音、标点），四周留半字身余量
+        let pad = ((px * 0.5).ceil() as i32).max(4);
+        let w = (sz.cx.max(px.round() as i32) + pad * 2).max(1);
+        let h = (face.height + pad * 2).max(1);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(face.dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            return blank(advance);
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            return blank(advance);
+        }
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+        for p in pixels.iter_mut() {
+            *p = 0;
+        }
+        let old = SelectObject(face.dc, HGDIOBJ(bmp.0));
+        // (x, y) 为单元格左上角（默认 TA_TOP | TA_LEFT），基线 y = pad + ascent
+        let _ = ExtTextOutW(
+            face.dc,
+            pad,
+            pad,
+            ETO_OPTIONS(0),
+            None,
+            PCWSTR(units.as_ptr()),
+            units.len() as u32,
+            None,
+        );
+        // 读回灰度覆盖度（白字画在黑底上，R=G=B=覆盖度），裁出墨迹包围盒
+        let mut left = w;
+        let mut right = -1;
+        let mut top = h;
+        let mut bottom = -1;
+        for yy in 0..h {
+            let row = &pixels[(yy * w) as usize..((yy + 1) * w) as usize];
+            for xx in 0..w {
+                if row[xx as usize] & 0xFF != 0 {
+                    left = left.min(xx);
+                    right = right.max(xx);
+                    top = top.min(yy);
+                    bottom = bottom.max(yy);
+                }
+            }
+        }
+        let g = if right < left || bottom < top {
+            blank(advance)
+        } else {
+            let gw = (right - left + 1) as usize;
+            let gh = (bottom - top + 1) as usize;
+            let mut bitmap = vec![0u8; gw * gh];
+            for gy in 0..gh {
+                for gx in 0..gw {
+                    let p = pixels[((top + gy as i32) * w + (left + gx as i32)) as usize];
+                    bitmap[gy * gw + gx] = (p & 0xFF) as u8;
+                }
+            }
+            // 与 draw_text_stride 的布局约定对应：墨迹底边距基线 `ymin`、左边距笔位 `xmin`
+            Glyph {
+                width: gw,
+                height: gh,
+                xmin: left - pad,
+                ymin: (pad + face.ascent - top) - gh as i32,
+                advance,
+                bitmap,
+            }
+        };
+        SelectObject(face.dc, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        g
+    }
 }
 
 pub fn bold() -> Option<&'static Font> {

@@ -52,7 +52,9 @@ pub(crate) use overlay::draft::{
 pub(crate) use overlay::rename::{rename_host_class, rename_host_proc, show_rename};
 pub(crate) use render::{
     apply_fence_scroll, apply_quick_hide_display, bump_wall_epoch, clear_icon_clipping,
+    clear_icon_clipping_sync,
     create_fence_window, ensure_mounted_zorder, forget_fence, forget_presenter, forget_presenters,
+    warm_present_device,
     finish_fence_drag, refresh_by_id, republish_panels, reset_caches as reset_render_caches,
     show_panels, sync_and_redraw, toggle_icons, update_icon_clipping,
 };
@@ -492,11 +494,12 @@ pub(crate) unsafe fn install_desk_runtime() {
     }
 }
 
-/// 桌面尚未就绪（纯窗口模式启动）时启动 1s 一拍的延迟接入重试定时器（幂等）
+/// 桌面尚未就绪（启动早于 explorer）时启动延迟接入重试定时器（幂等）。
+/// 250ms 一拍：explorer 刚建出桌面视图就接入；失败时只是几次廉价的窗口查找，主线程不阻塞。
 pub(crate) unsafe fn start_attach_timer() {
     unsafe {
         if ATTACH_TIMER_ID.load(Ordering::Relaxed) == 0 {
-            let id = SetTimer(None, TIMER_ATTACH, 1000, None);
+            let id = SetTimer(None, TIMER_ATTACH, 250, None);
             if id != 0 {
                 ATTACH_TIMER_ID.store(id, Ordering::Relaxed);
             }

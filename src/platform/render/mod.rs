@@ -7,8 +7,13 @@ use std::sync::{Arc, LazyLock};
 mod clip;
 mod present;
 mod window;
-pub(crate) use clip::{apply_fence_scroll, clear_icon_clipping, republish_panels, reset_caches, update_icon_clipping};
-pub(crate) use present::{forget_all as forget_presenters, forget_window as forget_presenter};
+pub(crate) use clip::{
+    apply_fence_scroll, clear_icon_clipping, clear_icon_clipping_sync, republish_panels, reset_caches,
+    update_icon_clipping,
+};
+pub(crate) use present::{
+    forget_all as forget_presenters, forget_window as forget_presenter, warm_device as warm_present_device,
+};
 pub(crate) use window::{apply_quick_hide_display, create_fence_window, ensure_mounted_zorder, show_panels, toggle_icons};
 
 unsafe fn present(hwnd: HWND, f: &FenceConfig, frame: &paint::Frame) -> Result<()> {
@@ -302,6 +307,11 @@ pub(crate) fn bump_wall_epoch() {
 }
 
 unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
+    let t_refresh = std::time::Instant::now();
+    // 刷新细分计时（>80ms 才打日志）：开机时首帧刷新可能被系统级资源争抢拖慢，拆出取帧
+    // （底图 SDF 光栅 / 标题装饰含 GDI 文字）、合成、呈现三段，定位真正的大头
+    let mut frame_base_ms: u128 = 0;
+    let mut frame_decor_ms: u128 = 0;
     // 速隐期间被隐藏的围栏、以及不在当前桌面页 / Tab 非激活的围栏：不渲染、不保留帧缓存，
     // 窗口直接藏起来。速隐排除项（exclude_quick_hide）不在此列，照常显示；
     // Peek 浮空预览期间（`peek_showing`）`fence_quick_hidden` 为 false，全部围栏按正常显示。
@@ -389,6 +399,7 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
         mica_tint,
         tab_sig,
     };
+    let t_frame = std::time::Instant::now();
     let frame = cached_frame(id, &frame_key, || {
         // 主体 SDF 光栅只跟尺寸 / 贴顶 / 配色 / 透明度 / 着色底板 / 显示高度有关：先取主体缓存，
         // 再按本次标题 / 悬停控件状态叠上标题带装饰；改名逐字输入只重做这几个字的字形，
@@ -401,9 +412,12 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
             opacity: frame_key.opacity,
             tint_sig,
         };
+        let t_base = std::time::Instant::now();
         let base_frame = cached_base_frame(id, &base_key, || {
             paint::render_fence_base_ex(f, anim_h, &plates)
         });
+        frame_base_ms = t_base.elapsed().as_millis();
+        let t_decor = std::time::Instant::now();
         let (bw, bh) = (base_frame.w, base_frame.h);
         let mut data = base_frame.data.clone();
         paint::draw_fence_decor_with_tabs(
@@ -417,8 +431,11 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
             &tabs,
             tab_active,
         );
+        frame_decor_ms = t_decor.elapsed().as_millis();
         paint::Frame { w: bw, h: bh, data }
     });
+    let ms_frame = t_frame.elapsed().as_millis();
+    let t_compose = std::time::Instant::now();
     if mounted_now {
         let (sx, sy) = app::window_origin(f);
         let w = frame.w as i32;
@@ -603,8 +620,18 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
             Arc::new(built)
         };
         // 把面板帧提交给围栏窗口的交换链：挂载态窗口在抬升桌面下只能走 DXGI 合成
+        let ms_compose = t_compose.elapsed().as_millis();
+        let t_present = std::time::Instant::now();
         if let Err(e) = present::present_frame(hwnd, w, vis_h, &composed) {
             log_error!("提交面板帧失败: {e}");
+        }
+        let ms_present = t_present.elapsed().as_millis();
+        let total_ms = t_refresh.elapsed().as_millis();
+        if total_ms >= 80 {
+            log_info!(
+                "围栏#{} 刷新细分：取帧 {}ms（底图 {}ms / 装饰 {}ms）/ 合成 {}ms / 呈现 {}ms / 共 {}ms",
+                id, ms_frame, frame_base_ms, frame_decor_ms, ms_compose, ms_present, total_ms
+            );
         }
         // 把面板可见区域登记给钩子：它据此只负责遮挡面板身后的非归属桌面图标与点击穿透
         crate::dock::set_panel_geom(crate::dock::PanelGeom {

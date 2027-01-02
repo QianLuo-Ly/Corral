@@ -298,7 +298,9 @@ impl Desktop {
 
     fn open_inner(want_view: bool) -> Result<Desktop> {
         unsafe {
+            let t_all = std::time::Instant::now();
             let (defview, lv) = find_listview().ok_or_else(|| anyhow!("未找到桌面图标视图(SysListView32)"))?;
+            let ms_find = t_all.elapsed().as_millis();
             let host = GetParent(defview).unwrap_or_else(|_| {
                 FindWindowW(w!("Progman"), None).unwrap_or_default()
             });
@@ -308,7 +310,9 @@ impl Desktop {
             // Win11 24H2+（raised desktop）：Progman 带 WS_EX_NOREDIRECTIONBITMAP 不自绘任何 GDI 内容，
             // 必须先发 0x052C(wParam=0xD,lParam=1) 让 shell 升起桌面并创建负责画壁纸的 WorkerW 子窗口，
             // 之后围栏窗口才能作为分层子窗口插在 DefView 之下、WorkerW 之上显示出来。
+            let t_lift = std::time::Instant::now();
             let _ = SendMessageTimeoutW(host, 0x052C, WPARAM(0xD), LPARAM(0x1), SMTO_ABORTIFHUNG, 1000, None);
+            let ms_lift = t_lift.elapsed().as_millis();
             let workerw = FindWindowExW(Some(host), None, w!("WorkerW"), None).ok();
             let mut pid = 0u32;
             GetWindowThreadProcessId(lv, Some(&mut pid));
@@ -331,11 +335,23 @@ impl Desktop {
 
             let host_origin = client_origin(host);
             let lv_origin = client_origin(lv);
+            let ms_misc = t_all.elapsed().as_millis();
 
+            let t_sp = std::time::Instant::now();
             let sp = send_timeout(lv, LVM_GETITEMSPACING, WPARAM(0), LPARAM(0)).unwrap_or(0) as u32;
+            let ms_sp = t_sp.elapsed().as_millis();
             let mut spacing = ((sp & 0xFFFF) as i32, ((sp >> 16) & 0xFFFF) as i32);
             if spacing.0 < 40 || spacing.1 < 40 || spacing.0 > 400 || spacing.1 > 400 {
                 spacing = (75, 103);
+            }
+            let ms_total = t_all.elapsed().as_millis();
+            // 启动时这个函数在主线程上，开机 explorer 正忙时 0x052C 的跨进程消息与
+            // LVM_GETITEMSPACING 都可能各卡几百毫秒；>40ms 拆出来打一行方便定位
+            if ms_total >= 40 {
+                log_info!(
+                    "桌面连接细分：查找 {}ms / 抬升桌面(0x052C) {}ms / 间距(LVM_GETITEMSPACING) {}ms / 其余 {}ms（共 {}ms）",
+                    ms_find, ms_lift, ms_sp, ms_misc.saturating_sub(ms_find + ms_lift), ms_total
+                );
             }
 
             // 开机刚登录 / explorer 正忙 OLE 拖放时 Shell 视图接口会短暂不可用。
@@ -838,59 +854,22 @@ impl Desktop {
     ///
     /// `hidden` 为屏幕坐标下需要挖掉的矩形 (x, y, w, h)；region 用窗口客户区坐标，
     /// 因此内部统一减去 `lv_origin`。传空数组 = 清除 region，图标全部恢复可见/可交互。
+    ///
+    /// 写入走后台 region 线程（[`region`]）：跨进程 `SetWindowRgn` 在 explorer 开机 /
+    /// 重启忙时会阻塞调用线程数秒，主线程（低层钩子 + 动画）绝不能被它拖住。
     pub fn set_icon_clip(&self, hidden: &[(i32, i32, i32, i32)]) {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Gdi::{
-            CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, HRGN, RGN_DIFF, SetWindowRgn,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-        unsafe {
-            if hidden.is_empty() {
-                let _ = SetWindowRgn(self.lv, None, true);
-                return;
-            }
-            let mut rc = RECT::default();
-            if GetClientRect(self.lv, &mut rc).is_err() {
-                return;
-            }
-            let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-            let base = CreateRectRgn(0, 0, w, h);
-            if base.0.is_null() {
-                return;
-            }
-            for &(x, y, rw, rh) in hidden {
-                let l = x - self.lv_origin.0;
-                let t = y - self.lv_origin.1;
-                let r = l + rw;
-                let b = t + rh;
-                if r <= 0 || b <= 0 || l >= w || t >= h || r <= l || b <= t {
-                    continue;
-                }
-                let hole = CreateRectRgn(l.max(0), t.max(0), r.min(w), b.min(h));
-                if !hole.0.is_null() {
-                    let _ = CombineRgn(
-                        Some(HRGN(base.0)),
-                        Some(HRGN(base.0)),
-                        Some(HRGN(hole.0)),
-                        RGN_DIFF,
-                    );
-                    let _ = DeleteObject(HGDIOBJ(hole.0));
-                }
-            }
-            // 成功后系统接管 base 的所有权，不能再 DeleteObject；失败则必须自行销毁。
-            let ret = SetWindowRgn(self.lv, Some(HRGN(base.0)), true);
-            if ret == 0 {
-                let _ = DeleteObject(HGDIOBJ(base.0));
-            }
-        }
+        region::apply_async(self.lv.0 as isize, self.lv_origin, hidden);
     }
 
-    /// 清除 region：退出、启动清理崩溃残留、全展开时调用
+    /// 清除 region（异步，后台排队）：退出、启动清理崩溃残留、全展开时调用
     pub fn clear_icon_clip(&self) {
-        use windows::Win32::Graphics::Gdi::SetWindowRgn;
-        unsafe {
-            let _ = SetWindowRgn(self.lv, None, true);
-        }
+        region::clear_async(self.lv.0 as isize);
+    }
+
+    /// 退出路径专用：作废排队中的裁剪任务并同步清掉 region，
+    /// 保证进程退出后桌面图标不被残留 region 永久挖掉。
+    pub fn cancel_icon_clip(&self) {
+        region::cancel_and_clear(self.lv.0 as isize);
     }
 }
 
@@ -905,3 +884,39 @@ impl Drop for Desktop {
 
 mod io;
 pub(crate) use io::*;
+mod region;
+
+/// 当前是否已有 explorer.exe 进程在跑（不看它是否已建出窗口 / 桌面视图）。
+/// 开机时 Corral 可能比 explorer 早一两秒被拉起：桌面视图还没建不代表桌面不会来，
+/// 启动等待用它判断该继续等桌面挂载，还是该退回独立窗口兜底。
+pub fn explorer_process_running() -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = false;
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+                let name = String::from_utf16_lossy(&e.szExeFile[..len]);
+                if name.eq_ignore_ascii_case("explorer.exe") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}

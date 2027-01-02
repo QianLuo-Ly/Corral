@@ -375,8 +375,10 @@ pub(crate) unsafe fn republish_panels() {
     crate::dock::flush();
 }
 
-/// 清除裁剪 region：退出、启动清理崩溃残留时调用，避免桌面图标被永久挖掉
-pub(crate) unsafe fn clear_icon_clipping() {
+/// 清除共享裁剪状态与面板缓存（启动清理崩溃残留 / 重连 / 退出共用）。
+/// `sync_region = false`：region 清理交给后台线程排队，主线程不等 explorer；
+/// `sync_region = true`：退出路径，作废排队任务并同步清 region，保证进程退出后不留残留。
+unsafe fn clear_icon_clipping_inner(sync_region: bool) {
     if let Ok(mut last) = ICON_CLIP.lock() {
         last.clear();
     }
@@ -399,8 +401,23 @@ pub(crate) unsafe fn clear_icon_clipping() {
     let mut a = app::app().borrow_mut();
     a.cancel_free_avoidance();
     if let Some(d) = a.desk.as_ref() {
-        d.clear_icon_clip();
+        if sync_region {
+            d.cancel_icon_clip();
+        } else {
+            d.clear_icon_clip();
+        }
     }
+}
+
+/// 清除裁剪状态：启动清理崩溃残留、重连时调用，避免桌面图标被永久挖掉。
+/// region 清理是异步的（后台 region 线程），主线程不在启动关键路径上等 explorer。
+pub(crate) unsafe fn clear_icon_clipping() {
+    unsafe { clear_icon_clipping_inner(false) }
+}
+
+/// 退出路径：region 必须在本进程消失前清干净，同步完成并作废后台排队中的裁剪任务
+pub(crate) unsafe fn clear_icon_clipping_sync() {
+    unsafe { clear_icon_clipping_inner(true) }
 }
 
 /// 滚轮滚动后的主线程收尾：按钩子 / 窗口过程已改好的 `scroll_row` 重新规整该围栏图标位置

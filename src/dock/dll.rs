@@ -69,6 +69,15 @@ pub(super) fn materialize_dll() -> Result<std::path::PathBuf> {
 }
 
 /// 各类共享名字（与 DLL 内部按文件名推导的一致）
+/// 后台预热：把 corral_dock.dll 物化到数据目录并算好共享内存名字（读 550KB + FNV 哈希 + 清旧缓存）。
+/// 开机时这些文件 I/O 可能被磁盘争抢拖慢，放到后台线程与其它启动步骤并行，
+/// `dock::init()` 取 `names()` 时基本已经就绪（OnceLock 也在等这个初始化完成）。
+pub fn warm_up() {
+    std::thread::spawn(|| {
+        let _ = dll_path();
+    });
+}
+
 pub fn names() -> Option<corral_dock_protocol::Names> {
     let path = dll_path().ok()?;
     let stem = path.file_stem()?.to_string_lossy().to_string();
@@ -107,6 +116,31 @@ pub(super) unsafe fn dll_window() -> Option<HWND> {
         } else {
             None
         }
+    }
+}
+
+/// 注入目标：优先桌面 ListView 所属进程；桌面视图还没建时退而求其次找 explorer 的
+/// 其他顶层窗口（Progman / 任务栏），把 DLL 提前送进 explorer —— DLL 自己会 100ms 重试
+/// 子类化，等 DefView 建出来立刻挂上，箭头隐藏与图标落位不用等桌面连接完成。
+fn explorer_target_pid() -> Option<u32> {
+    unsafe {
+        if let Some(lv) = explorer_listview() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(lv, Some(&mut pid));
+            if pid != 0 {
+                return Some(pid);
+            }
+        }
+        for cls in [w!("Progman"), w!("Shell_TrayWnd"), w!("WorkerW")] {
+            if let Ok(h) = FindWindowExW(None, None, cls, None) {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid != 0 {
+                    return Some(pid);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -436,13 +470,11 @@ pub(super) unsafe fn inject_if_needed(d: &mut Dock) -> bool {
         if d.last_inject.is_some_and(|t| now.duration_since(t).as_secs() < backoff_secs) {
             return false;
         }
+        d.last_inject = None;
+        let Some(pid) = explorer_target_pid() else { return false };
+        // 只有真正拿到 explorer 目标才记录注入时刻：开机时 explorer 进程 / 窗口还没起来时
+        // 找不到目标不能消耗掉 1s 退避，否则刚起来的窗口要再白等一拍才送得进 DLL
         d.last_inject = Some(now);
-        let Some(lv) = explorer_listview() else { return false };
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(lv, Some(&mut pid));
-        if pid == 0 {
-            return false;
-        }
         d.inject_fails = d.inject_fails.saturating_add(1);
         INJECTING.store(true, Ordering::Release);
         std::thread::spawn(move || {

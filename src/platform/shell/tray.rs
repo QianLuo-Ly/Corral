@@ -666,7 +666,7 @@ pub(crate) unsafe fn exit_app() {
         // 退出前必须清掉桌面 ListView 的裁剪 region，否则图标会被永久挖掉。
         // 隐藏箭头开关不在退出时关闭：dock 钩子留在 explorer 里继续按共享状态里的最后一次配置
         // 过滤 overlay 位 —— Corral 没在运行时桌面也不会重新冒出小箭头（要恢复箭头请在设置里关开关）。
-        clear_icon_clipping();
+        clear_icon_clipping_sync();
         close_settings_window();
         close_quick_hide_hint();
         for v in handles {

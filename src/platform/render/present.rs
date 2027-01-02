@@ -45,6 +45,7 @@ fn ensure_device(p: &mut Presenters) -> Result<(ID3D11Device, ID3D11DeviceContex
     if let Some((d, c)) = &p.dev {
         return Ok((d.clone(), c.clone()));
     }
+    let t0 = std::time::Instant::now();
     let mut device: Option<ID3D11Device> = None;
     let mut ctx: Option<ID3D11DeviceContext> = None;
     unsafe {
@@ -63,8 +64,18 @@ fn ensure_device(p: &mut Presenters) -> Result<(ID3D11Device, ID3D11DeviceContex
     .map_err(|e| format!("D3D11CreateDevice 失败: {e}"))?;
     let device = device.ok_or_else(|| "D3D11CreateDevice 未返回设备".to_string())?;
     let ctx = ctx.ok_or_else(|| "D3D11CreateDevice 未返回上下文".to_string())?;
+    log_info!("D3D11 设备创建耗时 {}ms", t0.elapsed().as_millis());
     p.dev = Some((device.clone(), ctx.clone()));
     Ok((device, ctx))
+}
+
+/// 后台线程预热进程内共享的 D3D11 设备：开机冷启动时 `D3D11CreateDevice` 实测 100~280ms，
+/// 提前在后台建好（设备/上下文可跨线程使用，之后仍只在主线程 Present），
+/// 与配置读取 / 桌面连接等待重叠，不让第一帧围栏窗口干等设备创建。
+pub(crate) fn warm_device() {
+    if let Ok(mut p) = presenters().lock() {
+        let _ = ensure_device(&mut p);
+    }
 }
 
 /// 把一张 w×h 的 BGRA（0xFFRRGGBB 或 0xAARRGGBB 都按不透明像素）整帧提交到围栏窗口的交换链。
@@ -96,8 +107,10 @@ pub(crate) fn present_frame(hwnd: HWND, w: i32, h: i32, pixels: &[u32]) -> Resul
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                     Flags: 0,
                 };
+                let t0 = std::time::Instant::now();
                 let swap = unsafe { factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) }
                     .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?;
+                log_info!("交换链创建耗时 {}ms（{}x{}）", t0.elapsed().as_millis(), w, h);
                 p.wins.insert(key, WindowSwap { swap, w, h });
             }
             Some((cw, ch)) if cw != w || ch != h => {

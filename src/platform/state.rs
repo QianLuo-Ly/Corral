@@ -337,6 +337,20 @@ pub(crate) static DESK_FULL_ONCE: AtomicBool = AtomicBool::new(false);
 /// 500ms 一拍（原来 200ms）足以在 1.2s 内发现被系统摘掉的钩子，同时空闲唤醒少一半
 pub(crate) const WATCHDOG_INTERVAL_MS: u32 = 500;
 
+/// 启动时桌面图标层未就绪：等待桌面视图的纯窗口兜底截止时刻（GetTickCount64；0 = 未排程）。
+/// 0.7.9 起不在主线程死等 explorer 建 SysListView32（开机时 explorer 可能晚一两秒才启动），
+/// 而是先触发 DLL 注入、进入消息循环，由接入定时器每 250ms 查一次：
+/// - 启动先宽限 STANDALONE_INITIAL_WAIT_MS（覆盖 explorer 比 Corral 晚启动的常见开机竞争）；
+/// - 到期若 explorer.exe 已在运行则继续等到启动后 STANDALONE_MAX_WAIT_WITH_EXPLORER_MS
+///   （登录时 explorer 桌面视图通常 4~5 秒才建好，提前建独立窗口只会撞上 DWM/外壳启动期白慢好几秒，
+///   等桌面就绪直接挂载建窗）；
+/// - explorer 进程不存在（被结束 / 异常）时才建独立窗口兜底。
+pub(crate) static STANDALONE_DUE_MS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STANDALONE_WAIT_START_MS: AtomicU64 = AtomicU64::new(0);
+pub(crate) const STANDALONE_INITIAL_WAIT_MS: u64 = 1500;
+pub(crate) const STANDALONE_MAX_WAIT_WITH_EXPLORER_MS: u64 = 8000;
+pub(crate) const STANDALONE_RECHECK_MS: u64 = 500;
+
 /// 看门狗上一次看到的光标位置与变化时刻
 pub(crate) static WATCHDOG_STATE: Mutex<(i32, i32, u64)> = Mutex::new((i32::MIN, i32::MIN, 0));
 

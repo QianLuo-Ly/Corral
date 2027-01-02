@@ -122,7 +122,10 @@ pub fn current_log_path() -> PathBuf {
 /// 必须在 `main` 最开始调用一次（幂等）。
 pub fn init() {
     INIT.call_once(|| {
-        prune_old_logs(&log_dir());
+        // 清理过期日志要读目录 / 文件元数据，开机冷启动时可能被磁盘争抢拖慢几百毫秒到数秒，
+        // 放到后台线程做，启动路径只挂钩子（纯内存操作）
+        let dir = log_dir();
+        std::thread::spawn(move || prune_old_logs(&dir));
         install_panic_hook();
         install_crash_filter();
     });

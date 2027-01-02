@@ -6,7 +6,7 @@ static REATTACH_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Explorer 重启（崩溃 / 手动结束 / 更新）后旧桌面 ListView、围栏子窗口和注入的钩子全部销毁：
 /// 校验缓存的桌面句柄是否还有效，失效则重新连接桌面、重建围栏窗口并重新接管图标。
 /// 启动时桌面尚未就绪（开机自启早于 explorer / 登出重登，纯窗口模式）也由这里延迟接入。
-/// 由 `TaskbarCreated` 广播、看门狗与延迟接入重试定时器共同触发（每秒最多尝试一次）。
+/// 由 `TaskbarCreated` 广播、看门狗与延迟接入重试定时器共同触发（每 250ms 最多尝试一次）。
 pub(crate) unsafe fn reattach_desktop() -> bool {
     unsafe {
         // 先算完状态并释放 App 借用：纯窗口模式分支要调用 try_attach_desktop 内部会 borrow_mut，
@@ -27,7 +27,7 @@ pub(crate) unsafe fn reattach_desktop() -> bool {
         }
         let now = GetTickCount64();
         let last = REATTACH_LAST.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < 1000 {
+        if now.saturating_sub(last) < 250 {
             return false;
         }
         REATTACH_LAST.store(now, Ordering::Relaxed);
@@ -144,14 +144,18 @@ pub(crate) unsafe fn retry_desktop_view() -> bool {
 unsafe fn try_attach_desktop() -> bool {
     unsafe {
         let now = GetTickCount64();
-        if now.saturating_sub(REATTACH_LAST.load(Ordering::Relaxed)) < 1000 {
+        if now.saturating_sub(REATTACH_LAST.load(Ordering::Relaxed)) < 250 {
             return false;
         }
         REATTACH_LAST.store(now, Ordering::Relaxed);
         let Ok(desk) = crate::desktop::Desktop::open_lazy() else {
             return false;
         };
-        log_info!("桌面图标层已就绪，开始延迟接入（此前为纯窗口模式）");
+        STANDALONE_DUE_MS.store(0, Ordering::Relaxed);
+        log_info!("桌面图标层已就绪，开始延迟接入（此前桌面视图未就绪）");
+        // 接入耗时细分（见末尾「延迟接入耗时」日志）：开机时这一段在 explorer UI 线程最忙的
+        // 时候跑，SetParent / SetWindowPos / 首帧呈现都可能被 explorer 拖住，留着定位瓶颈
+        let t_a = std::time::Instant::now();
         // 纯窗口模式建的顶层围栏窗口还在，先拆掉（挂载态会重建为 Progman 子窗口）
         let old_windows: Vec<isize> = app::app()
             .try_borrow()
@@ -161,6 +165,8 @@ unsafe fn try_attach_desktop() -> bool {
             let _ = DestroyWindow(hwnd_from(h));
         }
         forget_presenters();
+        let ms_destroy = t_a.elapsed().as_millis();
+        let t_b = std::time::Instant::now();
         {
             let mut a = app::app().borrow_mut();
             a.hwnds.clear();
@@ -190,23 +196,29 @@ unsafe fn try_attach_desktop() -> bool {
         }
         // 后台桌面 I/O 线程切到刚接入的桌面连接（旧代次回执全部作废）
         crate::platform::reset_desk_io();
-        // 纯窗口模式启动时没有加载壁纸（挂载模式合成假透明背景要用）
-        let (vx, vy, vw, vh) = crate::platform::virtual_screen();
-        let wallpaper = crate::wallpaper::Wallpaper::load(vx, vy, vw.max(1) as usize, vh.max(1) as usize);
-        app::app().borrow_mut().wallpaper = Some(wallpaper);
+        let ms_state = t_b.elapsed().as_millis();
+        let t_c = std::time::Instant::now();
+        // 壁纸已在 main 里提前异步派发（延迟接入期间并行解码），这里不再重复派发
         crate::dock::init();
         reset_render_caches();
         close_quick_hide_hint();
         clear_icon_clipping();
+        let ms_prep = t_c.elapsed().as_millis();
+        let t_d = std::time::Instant::now();
         let fences: Vec<FenceConfig> = app::app().borrow().cfg.fences.clone();
+        let mut fence_ms: Vec<String> = Vec::new();
         for f in &fences {
+            let tf = std::time::Instant::now();
             match create_fence_window(f) {
                 Ok(h) => {
                     app::app().borrow_mut().hwnds.insert(f.id, h.0 as isize);
+                    fence_ms.push(format!("#{} {}ms", f.id, tf.elapsed().as_millis()));
                 }
                 Err(e) => log_error!("延迟接入重建围栏窗口失败 ({}): {e:#}", f.title),
             }
         }
+        let ms_fences = t_d.elapsed().as_millis();
+        let t_e = std::time::Instant::now();
         // 钩子与同步 / 看门狗定时器：启动时纯窗口模式没装，接入后补齐
         install_desk_runtime();
         // 初始同步走后台 desk-io 线程（读回后由回执刷新全部围栏）
@@ -216,6 +228,19 @@ unsafe fn try_attach_desktop() -> bool {
             refresh_by_id(f.id);
         }
         crate::dock::flush();
+        let ms_sync = t_e.elapsed().as_millis();
+        crate::startup_mark("面板首帧");
+        crate::startup_stages_log();
+        log_info!(
+            "延迟接入耗时：清旧窗 {}ms / 状态切换 {}ms / 清缓存 {}ms / 建窗 [{}] = {}ms / 同步提交 {}ms",
+            ms_destroy,
+            ms_state,
+            ms_prep,
+            fence_ms.join("，"),
+            ms_fences,
+            ms_sync
+        );
+        stop_attach_timer();
         log_info!("桌面图标层延迟接入完成：已重建 {} 个围栏", fences.len());
         true
     }

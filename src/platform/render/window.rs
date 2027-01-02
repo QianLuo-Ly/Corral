@@ -71,6 +71,9 @@ pub(crate) unsafe fn create_fence_window(f: &FenceConfig) -> Result<HWND> {
             // 初始高度取当前折叠态的显示高度（展开态 = h，折叠态 = 标题条），refresh 会按实际可见高度校正
             let init_h = f.display_h().max(TITLE_H);
             // 非当前页围栏也要建窗口，但创建时保持隐藏，等切到它所在页再显示
+            // 建窗细分计时：开机延迟接入时这些跨线程调用（SetParent / SetWindowPos / 显示 /
+            // 首次呈现）会卡在 explorer 忙的 UI 线程上，>20ms 时把各步骤拆出来打日志
+            let t_build = std::time::Instant::now();
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class_name(),
@@ -86,16 +89,32 @@ pub(crate) unsafe fn create_fence_window(f: &FenceConfig) -> Result<HWND> {
                 None,
             )
             .map_err(|e| anyhow!("CreateWindowExW 失败: {e}"))?;
+            let ms_create = t_build.elapsed().as_millis();
+            let t_parent = std::time::Instant::now();
             // 分层窗口不调用 SetLayeredWindowAttributes 不会显示；alpha=255 是交换链呈现的前提
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             // 先登记句柄：WM_* 回调要靠它反查围栏 id
             app::app().borrow_mut().hwnds.insert(f.id, hwnd.0 as isize);
             let _ = SetParent(hwnd, Some(host));
+            let ms_parent = t_parent.elapsed().as_millis();
+            let t_pos = std::time::Instant::now();
             let _ = SetWindowPos(hwnd, Some(defview), sx - ho.0, sy - ho.1, win_w, init_h, SWP_NOACTIVATE);
+            let ms_pos = t_pos.elapsed().as_millis();
+            let t_show = std::time::Instant::now();
             if !page_hidden {
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
             }
+            let ms_show = t_show.elapsed().as_millis();
+            let t_first = std::time::Instant::now();
             refresh(f.id, hwnd, f);
+            let ms_first = t_first.elapsed().as_millis();
+            let total = t_build.elapsed().as_millis();
+            if total >= 20 {
+                log_info!(
+                    "围栏#{} 建窗细分：CreateWindowEx {}ms / SetParent {}ms / 定位 {}ms / 显示 {}ms / 首帧刷新 {}ms（共 {}ms）",
+                    f.id, ms_create, ms_parent, ms_pos, ms_show, ms_first, total
+                );
+            }
             return Ok(hwnd);
         }
 
