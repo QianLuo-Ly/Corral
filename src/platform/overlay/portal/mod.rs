@@ -339,7 +339,7 @@ struct Snap {
 fn desktop_anchor() -> Option<HWND> {
     let c = app::try_app()?;
     let a = c.try_borrow().ok()?;
-    let dv = a.desk.as_ref()?.defview;
+    let dv = crate::platform::hwnd_from(a.desk.as_ref()?.defview);
     if dv.0.is_null() {
         return None;
     }

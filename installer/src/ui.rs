@@ -165,7 +165,9 @@ fn system_scale() -> f64 {
 
 fn font(px: i32, bold: bool) -> HFONT {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Vec<((i32, bool), isize)>>> = OnceLock::new();
+    type FontEntry = ((i32, bool), isize);
+    type FontCache = OnceLock<Mutex<Vec<FontEntry>>>;
+    static CACHE: FontCache = OnceLock::new();
     let m = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let mut g = match m.lock() {
         Ok(g) => g,
@@ -301,6 +303,7 @@ enum BtnKind {
     Disabled,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn button(st: &mut UiState, hdc: HDC, x: i32, y: i32, w: i32, h: i32, label: &str, kind: BtnKind, id: u32) {
     let r = st.srect(x, y, w, h);
     let hov = st.hover == Some(id);
@@ -363,25 +366,26 @@ fn checkbox(st: &mut UiState, hdc: HDC, x: i32, y: i32, label: &str, on: bool, i
     st.hits.push((hit, id));
 }
 
+// MAKEINTRESOURCE(1)：地址值 1 表示资源 ID 1，不是 ptr::dangling（u16 对齐值为 2）
+#[allow(clippy::manual_dangling_ptr)]
 fn logo(st: &UiState, hdc: HDC, x: i32, y: i32, size: i32) {
     let r = st.srect(x, y, size, size);
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     // 用 exe 内嵌的 Corral 图标（资源 ID 1，见 build.rs）按当前 DPI 的物理尺寸渲染
     unsafe {
-        if let Ok(hm) = GetModuleHandleW(None) {
-            if let Ok(handle) = LoadImageW(
+        if let Ok(hm) = GetModuleHandleW(None)
+            && let Ok(handle) = LoadImageW(
                 Some(HINSTANCE(hm.0)),
                 PCWSTR(1 as *const u16),
                 IMAGE_ICON,
                 w,
                 h,
                 LR_DEFAULTCOLOR,
-            ) {
-                let hicon = HICON(handle.0);
-                let _ = DrawIconEx(hdc, r.left, r.top, hicon, w, h, 0, None, DI_NORMAL);
-                let _ = DestroyIcon(hicon);
-                return;
-            }
+            )
+        {
+            let hicon = HICON(handle.0);
+            let _ = DrawIconEx(hdc, r.left, r.top, hicon, w, h, 0, None, DI_NORMAL);
+            let _ = DestroyIcon(hicon);
         }
     }
     // 不再自绘蓝底白 C 兜底：统一使用 exe 内嵌真 logo
@@ -620,7 +624,8 @@ unsafe fn state_of(hwnd: HWND) -> *mut UiState {
 
 unsafe fn read_edit(edit: HWND) -> String {
     unsafe {
-        let mut buf = [0u16; 1024];
+        let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(edit).max(0) as usize;
+        let mut buf = vec![0u16; len + 1];
         let n = GetWindowTextW(edit, &mut buf);
         String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string()
     }
@@ -643,9 +648,9 @@ unsafe fn pick_folder(initial: &str) -> Option<String> {
         }
         let item = dialog.GetResult().ok()?;
         let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = pw.to_string().ok()?;
+        let s = pw.to_string();
         CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
-        let s = s.trim().to_string();
+        let s = s.ok()?.trim().to_string();
         (!s.is_empty() && std::path::Path::new(&s).is_dir()).then_some(s)
     }
 }
@@ -1009,8 +1014,17 @@ pub fn run(mode: Mode, opts: InstallOpts) {
         let class = ops::wide_str(CLASS_NAME);
         // 标题栏 / 任务栏图标：用 exe 内嵌图标（资源 ID 1）。
         // LoadIconW 只按系统默认尺寸取图，DPI 缩放时可能失败；用 LoadImageW 显式加载大 / 小图标。
+        // MAKEINTRESOURCE(1)：地址值 1 表示资源 ID 1，不是 ptr::dangling（u16 对齐值为 2）
+        #[allow(clippy::manual_dangling_ptr)]
         let load_icon = |cx: i32, cy: i32| -> Option<HICON> {
-            LoadImageW(Some(hinst), PCWSTR(1 as *const u16), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR)
+            LoadImageW(
+                Some(hinst),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR,
+            )
                 .map(|h| HICON(h.0))
                 .ok()
         };

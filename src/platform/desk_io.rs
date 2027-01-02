@@ -68,7 +68,7 @@ pub(crate) unsafe fn reset_desk_io() {
         .and_then(|c| c.try_borrow().ok())
         .and_then(|a| {
             a.desk.as_ref().map(|d| crate::desktop::DeskLink {
-                lv: d.lv.0 as isize,
+                lv: d.lv,
                 lv_origin: d.lv_origin,
             })
         });

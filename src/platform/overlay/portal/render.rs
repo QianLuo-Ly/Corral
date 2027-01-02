@@ -242,7 +242,7 @@ pub(super) unsafe fn paint_client(hwnd: HWND, hdc: HDC) {
         let screen_y = if render_bottom_title { f.y } else { f.y + TITLE_H };
         let edge = render_bottom_title;
         let mica = a.cfg.settings.mica;
-        let tint = if mica { appearance::system_accent() } else { [0, 0, 0] };
+        let tint = if mica { crate::platform::theme::system_accent() } else { [0, 0, 0] };
         let wall_gen = a.wallpaper.as_ref().map(|wp| wp.generation).unwrap_or(0);
         let base = appearance::effective_base(f);
         let bg_key = BgKey {

@@ -103,6 +103,8 @@ pub fn run() -> Result<()> {
 
 // ---- 职能子模块 ----
 mod desk_io;
+pub(crate) mod bridge;
+pub(crate) mod desk_host;
 mod gdi;
 mod overlay;
 mod render;
@@ -111,7 +113,10 @@ mod rollup;
 mod settings;
 mod shell;
 mod state;
+pub(crate) mod theme;
 
+pub(crate) use bridge::install as install_bridge;
+pub(crate) use desk_host::install as install_desktop;
 pub(crate) use desk_io::{
     apply_moves_async, clear_pin_group_settled, desk_io_active, desk_io_poll_tick,
     desk_io_owned_check, desk_io_request_press_snapshot, desk_io_request_sync, handle_desk_io,
@@ -153,7 +158,7 @@ fn class_name() -> PCWSTR {
     PCWSTR(static_wide(CLASS_NAME).as_ptr())
 }
 
-fn hwnd_from(v: isize) -> HWND {
+pub(crate) fn hwnd_from(v: isize) -> HWND {
     HWND(v as *mut c_void)
 }
 
@@ -191,16 +196,26 @@ pub fn work_area() -> (i32, i32, i32, i32) {
 /// 显示器拓扑 / 分辨率 / 工作区变化后的统一处理（WM_DISPLAYCHANGE 与主循环低频检查共用）：
 /// 只有实时枚举结果与缓存不同才继续；刷新 App.monitors 并把各围栏重新钳制到所在屏工作区，
 /// 再按需重建壁纸并刷新受影响围栏。返回是否真的发生了变化（幂等）。
+/// 显示器变化已写入缓存但还没来得及让 App 重排（App 正被嵌套消息循环借用）时置位，
+/// 下一拍补做；否则刷新后的缓存与旧快照相同，这次变化会被永久漏掉。
+static DISPLAY_CHANGE_PENDING: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn handle_display_change() -> bool {
-    let Some(fresh) = shell::monitors::refresh_monitors_if_changed() else {
-        return false;
+    let pending = DISPLAY_CHANGE_PENDING.swap(false, Ordering::AcqRel);
+    let fresh = match shell::monitors::refresh_monitors_if_changed() {
+        Some(f) => f,
+        None if pending => shell::monitors::monitors(),
+        None => return false,
     };
     let changed_ids = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
         Some(mut a) => {
             let env = crate::monitors::ScreenEnv { screen: screen_size(), work_area: work_area(), monitors: fresh };
             a.on_monitors_changed(env)
         }
-        None => return false,
+        None => {
+            DISPLAY_CHANGE_PENDING.store(true, Ordering::Release);
+            return false;
+        }
     };
     unsafe {
         for id in changed_ids {
@@ -237,37 +252,20 @@ pub(crate) fn apply_pending_wallpaper() -> bool {
     true
 }
 
-/// 检查壁纸是否变化（文件 / 修改时间 / 铺放参数 / 虚拟屏范围），有变化则重建并重绘全部围栏。
-/// 6s 周期检查与 WM_DISPLAYCHANGE 共用；只在真的换了壁纸时重绘，平时只是几次轻量查询。
+/// 检查壁纸是否变化（文件 / 修改时间 / 铺放参数 / 虚拟屏范围），有变化则派发后台重建，
+/// 解完经 WM_APP_WALLPAPER_READY 装进 App 并重绘全部围栏（不在主线程同步读图 + 缩放）。
+/// 6s 周期检查与 WM_DISPLAYCHANGE 共用；没变化时只是几次轻量查询。
 pub(crate) fn refresh_wallpaper_if_changed() -> bool {
-    // 启动时后台加载的壁纸若因消息丢失还没装上，这里顺手补取一次
-    let has_wall = app::try_app()
-        .and_then(|c| c.try_borrow().ok())
-        .is_some_and(|a| a.wallpaper.is_some());
-    if !has_wall && apply_pending_wallpaper() {
+    // 后台加载的壁纸若因消息丢失还没装上，这里顺手补取一次
+    if apply_pending_wallpaper() {
         return true;
     }
-    let changed = match app::try_app().and_then(|c| c.try_borrow_mut().ok()) {
-        Some(mut a) => match a.wallpaper.as_mut() {
-            Some(w) => w.refresh_if_changed(),
-            None => false,
-        },
+    // 运行期换壁纸 / 改分辨率同样走后台解码：主线程挂着全局 WH_MOUSE_LL 钩子，
+    // 解码 + CatmullRom 缩放要几百毫秒到数秒，同步做会让系统鼠标事件排队甚至丢失
+    match app::try_app().and_then(|c| c.try_borrow().ok()) {
+        Some(a) => a.wallpaper.as_ref().is_some_and(|w| w.request_refresh()),
         None => false,
-    };
-    if !changed {
-        return false;
     }
-    bump_wall_epoch();
-    let ids: Vec<u32> = app::try_app()
-        .and_then(|c| c.try_borrow().ok())
-        .map(|a| a.cfg.fences.iter().map(|f| f.id).collect())
-        .unwrap_or_default();
-    unsafe {
-        for id in ids {
-            refresh_by_id(id);
-        }
-    }
-    true
 }
 
 /// Alt / Shift：临时关闭围栏移动/缩放吸附，做像素级精确摆放；
@@ -827,7 +825,7 @@ pub(crate) unsafe fn show_native_desktop_menu() {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let defview = match app::app().try_borrow() {
-            Ok(a) => a.desk.as_ref().map(|d| d.defview),
+            Ok(a) => a.desk.as_ref().map(|d| hwnd_from(d.defview)),
             Err(_) => None,
         };
         let Some(dv) = defview else { return };

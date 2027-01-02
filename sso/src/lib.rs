@@ -19,7 +19,7 @@
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, E_POINTER, HMODULE};
@@ -69,7 +69,7 @@ fn install_dir() -> Option<PathBuf> {
 /// 这样既不依赖文件名排序也不依赖修改时间（重装同版本时安装目录 mtime 会刷新），
 /// 更不会误加载历史版本的残留 DLL。直接加载安装目录的固定名副本会产生另一套共享名，
 /// 导致 Explorer 里出现两个互不相识的钩子实例。
-fn current_dock_dll(dir: &PathBuf) -> Option<PathBuf> {
+fn current_dock_dll(dir: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(dir.join("corral_dock.dll")).ok()?;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in &bytes {
@@ -92,7 +92,7 @@ fn instance_running() -> bool {
 }
 
 /// 首次安装尚无哈希版 dock DLL 时的兜底：先让主程序物化并注入，下一轮重启再由 SSO 预加载。
-fn launch_corral(dir: &PathBuf) {
+fn launch_corral(dir: &Path) {
     use std::os::windows::process::CommandExt;
     let exe = dir.join("corral.exe");
     if !exe.exists() || instance_running() {
@@ -107,7 +107,7 @@ fn launch_corral(dir: &PathBuf) {
 }
 
 /// 向 `<安装目录>\data\logs\sso.log` 追加一行诊断（每次登录最多一行，方便确认 Explorer 是否加载了本库）
-fn trace(dir: &PathBuf, msg: &str) {
+fn trace(dir: &Path, msg: &str) {
     use std::io::Write;
     let logs = dir.join("data").join("logs");
     let _ = std::fs::create_dir_all(&logs);

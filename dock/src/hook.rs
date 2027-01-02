@@ -97,6 +97,7 @@ pub(crate) unsafe fn keep_rect(lv: HWND, snap: &Snap, ki: usize) -> Option<RECT>
 /// - 归属图标里长标签溢出格子的项：按「整项 ∪ 格子」标脏，下一帧常规自绘把标签收成 2 行省略号；
 /// - 当前钉住（拖动补间 / 拖放滑动 / 自由图标避让）的项：真实矩形 + 平移后目标矩形都标脏，
 ///   下一帧常规自绘才会按 pins 把它们画到目标位置。
+///
 /// 全部都没有时返回空集合：绝不能无条件整面无效化（那会在每次窗口 DC 帧后把整个桌面重画一遍）。
 pub(crate) unsafe fn special_frame_fix_rects(lv: HWND, snap: &Snap) -> Vec<RECT> {
     unsafe {
@@ -148,8 +149,8 @@ pub(crate) unsafe fn special_frame_fix_rects(lv: HWND, snap: &Snap) -> Vec<RECT>
             });
         }
         // 钉住项：真实项矩形让 ListView 把该项纳入绘制，平移后的目标矩形让像素落在更新区内
-        for pi in 0..snap.pin_count {
-            let spec = snap.pins[pi][0];
+        for p in snap.pins.iter().take(snap.pin_count) {
+            let spec = p[0];
             if spec < 0 {
                 continue;
             }
@@ -339,12 +340,13 @@ unsafe fn cd_prepaint(lv: HWND, cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> LRESUL
                         let _ = DeleteObject(HGDIOBJ(tmp.0));
                     }
                     SAVED_DC.store(sd, Ordering::Relaxed);
-                    CLIP_ACTIVE.store(true, Ordering::Relaxed);
+                    FRAME_SAVED_DC.store(sd, Ordering::Relaxed);
+                    FRAME_CLIP_ACTIVE.store(true, Ordering::Relaxed);
                 } else {
-                    CLIP_ACTIVE.store(false, Ordering::Relaxed);
+                    FRAME_CLIP_ACTIVE.store(false, Ordering::Relaxed);
                 }
             } else {
-                CLIP_ACTIVE.store(false, Ordering::Relaxed);
+                FRAME_CLIP_ACTIVE.store(false, Ordering::Relaxed);
             }
             if let Ok(mut g) = SNAP.lock() {
                 *g = Some(snap);
@@ -382,8 +384,9 @@ unsafe fn cd_prepaint(lv: HWND, cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> LRESUL
             *g = Some(snap);
         }
         CLIP_ACTIVE.store(false, Ordering::Relaxed);
+        FRAME_CLIP_ACTIVE.store(false, Ordering::Relaxed);
         // 需要逐项回调（钉子平移 / 整项跳过）和整帧结束回调（恢复 DC / 定格像素）
-        return LRESULT(ret.0 | CDRF_NOTIFYITEMDRAW as isize | CDRF_NOTIFYPOSTPAINT as isize);
+        LRESULT(ret.0 | CDRF_NOTIFYITEMDRAW as isize | CDRF_NOTIFYPOSTPAINT as isize)
     }
 }
 
@@ -397,8 +400,15 @@ unsafe fn cd_postpaint(lv: HWND, cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> LRESU
         // 这里检测到有归属图标溢出格子时，等这帧结束补一次常规重绘（常规帧由 Explorer 自己把
         // 标签收成 2 行省略号）——否则长名字会一直压在邻居图标上，直到下次无关刷新。
         let special_frame = SPECIAL_WINDOW_DC_FRAME.swap(false, Ordering::AcqRel);
+        // 先恢复项级（较内层），再恢复帧级；层级顺序反了会让外层的 RestoreDC 先作废内层保存
         if CLIP_ACTIVE.swap(false, Ordering::Relaxed) {
             let s = SAVED_DC.load(Ordering::Relaxed);
+            if s != 0 {
+                let _ = RestoreDC(hdc, s);
+            }
+        }
+        if FRAME_CLIP_ACTIVE.swap(false, Ordering::Relaxed) {
+            let s = FRAME_SAVED_DC.load(Ordering::Relaxed);
             if s != 0 {
                 let _ = RestoreDC(hdc, s);
             }
@@ -432,7 +442,7 @@ unsafe fn cd_postpaint(lv: HWND, cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> LRESU
                     // 按项合并：本帧没重画到但仍被钉住的项保留上一帧像素，撤 pins 时才不会漏项闪一下；
                     // 已经不再钉住的项（如避让结束撤销）立刻从 GHOSTS 移除，不残留旧像素。
                     gs.retain(|g| !captured_specs.contains(&g.spec) && snap.pin_target(g.spec).is_some());
-                    gs.extend(fresh.into_iter());
+                    gs.extend(fresh);
                     if !gs.is_empty() {
                         GHOST_TICK.store(GetTickCount64(), Ordering::Relaxed);
                         GHOST_ANY.store(true, Ordering::Relaxed);
@@ -454,7 +464,7 @@ unsafe fn cd_postpaint(lv: HWND, cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> LRESU
                 schedule_label_fix(rects);
             }
         }
-        return ret;
+        ret
     }
 }
 
@@ -637,7 +647,7 @@ unsafe fn cd_item_prepaint(lv: HWND, cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> L
         }
         SAVED_DC.store(saved, Ordering::Relaxed);
         CLIP_ACTIVE.store(true, Ordering::Relaxed);
-        return LRESULT(ret.0 | CDRF_NOTIFYPOSTPAINT as isize);
+        LRESULT(ret.0 | CDRF_NOTIFYPOSTPAINT as isize)
     }
 }
 
@@ -649,7 +659,7 @@ unsafe fn cd_item_postpaint(cd: &mut NMLVCUSTOMDRAW, ret: LRESULT) -> LRESULT {
         if CLIP_ACTIVE.swap(false, Ordering::Relaxed) {
             let _ = RestoreDC(cd.nmcd.hdc, SAVED_DC.load(Ordering::Relaxed));
         }
-        return ret;
+        ret
     }
 }
 
@@ -827,7 +837,7 @@ pub(crate) unsafe extern "system" fn listview_subclass(
         let drive_kick = DRIVE_KICK_MSG_ID.load(Ordering::Acquire);
         if drive_kick != 0 && msg == drive_kick {
             drive_tick(hwnd);
-            bulk_tick(hwnd);
+            bulk_tick();
             return LRESULT(0);
         }
         // 面板区域的点击经点穿的桌面列表落到 DefView / 列表自身：悬停缩放边时在这里按主程序

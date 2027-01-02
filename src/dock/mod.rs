@@ -401,9 +401,11 @@ pub fn set_ack_hwnd(h: isize) {
     ACK_HWND.store(h, Ordering::Relaxed);
     // Dock 已经初始化的话立刻同步过去
     if let Ok(mut guard) = DOCK.lock()
-        && let Some(d) = guard.as_mut() {
-            unsafe { (*d.shared).ack_hwnd = h };
-        }
+        && let Some(d) = guard.as_mut()
+        && !d.shared.is_null()
+    {
+        unsafe { (*d.shared).ack_hwnd = h };
+    }
 }
 
 /// 优雅退出已经自己整理过桌面：清掉共享内存里记录的可执行路径，

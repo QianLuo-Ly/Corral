@@ -161,7 +161,7 @@ impl App {
     /// 按当前插值位置发布避让 pins 到独立分组
     pub(super) fn publish_avoid_pins(&mut self, now: Instant) {
         let Some(lv_o) = self.desk.as_ref().map(|d| d.lv_origin) else {
-            self.clear_pin_group(crate::dock::PIN_GROUP_AVOID);
+            self.clear_pin_group(PIN_GROUP_AVOID);
             return;
         };
         let mut pins = std::mem::take(&mut self.avoid_pins_scratch);
@@ -177,7 +177,7 @@ impl App {
             let p = a.current(now);
             pins.push((idx, p.0 - lv_o.0, p.1 - lv_o.1));
         }
-        crate::dock::set_pin_group(crate::dock::PIN_GROUP_AVOID, &pins);
+        self.set_pin_group(PIN_GROUP_AVOID, &pins);
         pins.clear();
         self.avoid_pins_scratch = pins;
     }
@@ -187,16 +187,14 @@ impl App {
         if self.avoid.is_empty() {
             if self.avoid_hold.is_some() {
                 self.avoid_hold = None;
-                self.clear_pin_group(crate::dock::PIN_GROUP_AVOID);
+                self.clear_pin_group(PIN_GROUP_AVOID);
             }
             return false;
         }
         self.publish_avoid_pins(now);
         if self.avoid.iter().any(|a| !a.done(now)) {
             self.avoid_hold = None;
-            if let Some(hook) = self.on_need_anim_timer {
-                hook();
-            }
+            self.request_anim_timer();
             return true;
         }
         // 拖动期间补间到终点后继续保持 pin 在目标格（真实位置未提交，撤 pin 会弹回），松手时再统一提交
@@ -204,8 +202,8 @@ impl App {
             return false;
         }
         // 本拍开头已经按同一时刻发布过最终帧位置，这里直接等回执 / 提交，不必重复下发
-        crate::dock::flush();
-        let cur = crate::dock::current_version();
+        self.dock_flush();
+        let cur = self.dock_current_version();
         let (ver, started) = match self.avoid_hold {
             Some((v, t)) if v == cur => (v, t),
             _ => {
@@ -213,14 +211,12 @@ impl App {
                 (cur, now)
             }
         };
-        let painted = crate::dock::painted_version();
+        let painted = self.dock_painted_version();
         let reached = painted.wrapping_sub(ver) as i32 >= 0;
         // 驱动模式下 painted 只代表面板/裁剪画完；真实图标位置还要等 DLL 消费到最新一帧
-        let settled = reached && crate::dock::drive_settled();
+        let settled = reached && self.dock_drive_settled();
         if !settled && started.elapsed().as_millis() < AVOID_HOLD_MAX_MS as u128 {
-            if let Some(hook) = self.on_need_anim_timer {
-                hook();
-            }
+            self.request_anim_timer();
             return true;
         }
         self.commit_free_avoidance();
@@ -278,15 +274,15 @@ impl App {
         }
         // pin 撤除同样交给 on_clear_pin_group（后台移动未落地时会延后撤钉），
         // 避免图标先闪回旧位置再被后台写入拉走
-        self.clear_pin_group(crate::dock::PIN_GROUP_AVOID);
-        crate::dock::flush();
+        self.clear_pin_group(PIN_GROUP_AVOID);
+        self.dock_flush();
     }
 
     /// 取消所有避让补间并撤本组 pins（不提交真实位置：自由图标回到各自真实位置）
     pub fn cancel_free_avoidance(&mut self) {
         self.avoid.clear();
         self.avoid_hold = None;
-        self.clear_pin_group(crate::dock::PIN_GROUP_AVOID);
+        self.clear_pin_group(PIN_GROUP_AVOID);
     }
 }
 

@@ -14,9 +14,9 @@ pub(crate) unsafe fn reattach_desktop() -> bool {
         let desk_state = {
             let Ok(a) = app::app().try_borrow() else { return false };
             a.desk.as_ref().map(|d| {
-                !IsWindow(Some(d.defview)).as_bool()
-                    || !IsWindow(Some(d.lv)).as_bool()
-                    || !IsWindow(Some(d.host)).as_bool()
+                !IsWindow(Some(hwnd_from(d.defview))).as_bool()
+                    || !IsWindow(Some(hwnd_from(d.lv))).as_bool()
+                    || !IsWindow(Some(hwnd_from(d.host))).as_bool()
             })
         };
         let Some(desk_lost) = desk_state else {
@@ -40,6 +40,8 @@ pub(crate) unsafe fn reattach_desktop() -> bool {
             }
         };
         log_info!("检测到 Explorer 重启，正在重新连接桌面图标层");
+        // 真实 Desktop 对象交给平台层持有，App 只拿纯数据快照
+        let desk = crate::platform::install_desktop(desk);
         // 新桌面接管：关掉「自动排列图标 / 对齐网格」并把原始标志持久化 ——
         // 由随后后台 ReadAll 任务里的 ensure_free_positioning 完成（见 desktop/io.rs）
         // 旧窗口已随旧 Explorer 销毁：清掉所有旧句柄、动画、图标位置缓存，换上新桌面
@@ -115,15 +117,16 @@ pub(crate) unsafe fn retry_desktop_view() -> bool {
         Ok(a) => a,
         Err(_) => return false,
     };
-    if a.desk.as_ref().is_none_or(|d| d.has_view()) {
+    if crate::platform::desk_host::with(|d| d.has_view()).unwrap_or(true) {
         return false;
     }
     let saved = a.cfg.desktop_folder_flags.unwrap_or(0);
-    let Some(d) = a.desk.as_mut() else { return false };
-    if !d.ensure_view() {
+    let Some((orig, ok)) = crate::platform::desk_host::with_mut(|d| {
+        d.ensure_view().then(|| d.ensure_free_positioning(saved))
+    })
+    .flatten() else {
         return false;
-    }
-    let (orig, ok) = d.ensure_free_positioning(saved);
+    };
     let mut changed = false;
     if orig != saved {
         a.cfg.desktop_folder_flags = (orig != 0).then_some(orig);
@@ -153,6 +156,7 @@ unsafe fn try_attach_desktop() -> bool {
         };
         STANDALONE_DUE_MS.store(0, Ordering::Relaxed);
         log_info!("桌面图标层已就绪，开始延迟接入（此前桌面视图未就绪）");
+        let desk = crate::platform::install_desktop(desk);
         // 接入耗时细分（见末尾「延迟接入耗时」日志）：开机时这一段在 explorer UI 线程最忙的
         // 时候跑，SetParent / SetWindowPos / 首帧呈现都可能被 explorer 拖住，留着定位瓶颈
         let t_a = std::time::Instant::now();

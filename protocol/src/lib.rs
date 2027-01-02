@@ -223,6 +223,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn panel_geometry_descriptor_stays_compact() {
         // 面板描述符只保留几何字段：不得再出现任何像素偏移/像素区字段
         assert_eq!(std::mem::size_of::<PanelDraw>(), 7 * 4);

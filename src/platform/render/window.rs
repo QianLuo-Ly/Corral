@@ -5,7 +5,7 @@ pub(crate) unsafe fn ensure_mounted_zorder() {
     let (handles, defview) = {
         let a = app::app().borrow();
         match a.desk.as_ref() {
-            Some(d) => (a.hwnds.values().copied().collect::<Vec<_>>(), d.defview),
+            Some(d) => (a.hwnds.values().copied().collect::<Vec<_>>(), hwnd_from(d.defview)),
             None => return,
         }
     };
@@ -66,7 +66,7 @@ pub(crate) unsafe fn create_fence_window(f: &FenceConfig) -> Result<HWND> {
             let (host, defview, ho) = {
                 let a = app::app().borrow();
                 let d = a.desk.as_ref().unwrap();
-                (d.host, d.defview, a.host_origin)
+                (hwnd_from(d.host), hwnd_from(d.defview), a.host_origin)
             };
             // 初始高度取当前折叠态的显示高度（展开态 = h，折叠态 = 标题条），refresh 会按实际可见高度校正
             let init_h = f.display_h().max(TITLE_H);
@@ -160,7 +160,7 @@ pub(crate) unsafe fn apply_quick_hide_display() {
         let (defview, covering, fences, hwnds, active_page) = {
             let a = app::app().borrow();
             (
-                a.desk.as_ref().map(|d| d.defview),
+                a.desk.as_ref().map(|d| hwnd_from(d.defview)),
                 a.quick_hide_covering(),
                 a.cfg.fences.clone(),
                 a.hwnds.clone(),

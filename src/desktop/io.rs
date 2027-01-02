@@ -179,357 +179,37 @@ pub(crate) fn io_press_snapshot(epoch: u32, tick: u64, x: i32, y: i32) -> bool {
     io_send(DeskJob::PressSnapshot { epoch, tick, x, y })
 }
 
-/// 后台线程自己的 explorer 连接：独立进程句柄、远程缓冲与 STA Shell 视图接口。
+/// 后台线程自己的 explorer 连接：LVM 通道（独立进程句柄 / 远程缓冲）+ STA Shell 视图接口。
 /// 只在 I/O 线程内部使用；阻塞（COM / SendMessageTimeout）都发生在这里，绝不占主线程。
 struct IoConn {
-    lv: HWND,
-    proc_handle: HANDLE,
-    remote: *mut c_void,
-    lv_origin: (i32, i32),
+    channel: LvmChannel,
     view: Option<ShellView>,
-}
-
-impl Drop for IoConn {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = VirtualFreeEx(self.proc_handle, self.remote, 0, MEM_RELEASE);
-            let _ = CloseHandle(self.proc_handle);
-        }
-    }
 }
 
 impl IoConn {
     fn open(link: DeskLink) -> Option<IoConn> {
-        unsafe {
-            let lv = HWND(link.lv as *mut c_void);
-            if lv.0.is_null() {
-                return None;
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(lv, Some(&mut pid));
-            if pid == 0 {
-                return None;
-            }
-            let proc_handle = OpenProcess(
-                PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION,
-                false,
-                pid,
-            )
-            .ok()?;
-            let remote = VirtualAllocEx(
-                proc_handle,
-                None,
-                REMOTE_SIZE,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            );
-            if remote.is_null() {
-                let _ = CloseHandle(proc_handle);
-                return None;
-            }
-            // 不在这里打开 Shell 视图：开机登录早期 explorer 的 UI 线程很忙，跨进程
-            // CoCreateInstance(ShellWindows) 可能被卡十几秒；先建立 LVM 通道读图标，
-            // 视图改由 io_thread 在首轮读取回执之后（不阻塞初始同步）再建立。
-            Some(IoConn { lv, proc_handle, remote, lv_origin: link.lv_origin, view: None })
-        }
+        let lv = HWND(link.lv as *mut c_void);
+        let channel = LvmChannel::open(lv, link.lv_origin)?;
+        // 不在这里打开 Shell 视图：开机登录早期 explorer 的 UI 线程很忙，跨进程
+        // CoCreateInstance(ShellWindows) 可能被卡十几秒；先建立 LVM 通道读图标，
+        // 视图改由 io_thread 在首轮读取回执之后（不阻塞初始同步）再建立。
+        Some(IoConn { channel, view: None })
     }
 
     fn icon_count(&self) -> Option<usize> {
-        send_timeout_for(self.lv, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0), SEND_TIMEOUT_MS)
-            .map(|v| v as usize)
+        self.channel.icon_count(SEND_TIMEOUT_MS)
     }
 
-    /// 桌面图标是否正处于内联重命名编辑（新建文件夹 / F2）：`LVM_GETEDITCONTROL` 在非编辑态
-    /// 可能返回一个并非窗口的句柄，所以必须用 `IsWindow` 确认编辑框真实存在。
     fn is_editing(&self) -> bool {
-        match send_timeout_for(self.lv, LVM_GETEDITCONTROL, WPARAM(0), LPARAM(0), PROBE_TIMEOUT_MS) {
-            Some(h) if h != 0 => unsafe { IsWindow(Some(HWND(h as *mut c_void))).as_bool() },
-            _ => false,
-        }
-    }
-
-    unsafe fn lvm_position(&self, index: i32) -> Option<(i32, i32)> {
-        unsafe {
-            let pt_ptr = (self.remote as *mut u8).add(OFF_POINT);
-            let ok = send_timeout_for(
-                self.lv,
-                LVM_GETITEMPOSITION,
-                WPARAM(index as usize),
-                LPARAM(pt_ptr as isize),
-                SEND_TIMEOUT_MS,
-            )?;
-            if ok == 0 {
-                return None;
-            }
-            let mut pt = POINT::default();
-            ReadProcessMemory(
-                self.proc_handle,
-                pt_ptr as *const c_void,
-                &mut pt as *mut POINT as *mut c_void,
-                size_of::<POINT>(),
-                None,
-            )
-            .ok()?;
-            Some((pt.x, pt.y))
-        }
+        self.channel.is_editing()
     }
 
     /// 单个图标屏幕坐标：统一走 LVM（视图接口自己也要逐项 GetItemPosition，没有优势，
     /// 且视图可能在启动早期尚未建立）
     fn position(&self, index: i32) -> Option<(i32, i32)> {
-        let (x, y) = unsafe { self.lvm_position(index)? };
-        Some((x + self.lv_origin.0, y + self.lv_origin.1))
+        let p = unsafe { self.channel.lvm_position(index, SEND_TIMEOUT_MS)? };
+        Some(self.channel.to_screen(p))
     }
-
-    unsafe fn read_icons(&self, with_lvm: bool) -> Option<Vec<IconInfo>> {
-        unsafe {
-            let count = send_timeout_for(
-                self.lv,
-                LVM_GETITEMCOUNT,
-                WPARAM(0),
-                LPARAM(0),
-                SEND_TIMEOUT_MS,
-            )? as i32;
-            let item_ptr = (self.remote as *mut u8).add(OFF_ITEM);
-            let text_ptr = (self.remote as *mut u8).add(OFF_TEXT);
-            let mut out = Vec::with_capacity(count.max(0) as usize);
-            for i in 0..count {
-                let item = LvItemW {
-                    mask: LVIF_TEXT,
-                    i_item: i,
-                    i_sub_item: 0,
-                    state: 0,
-                    state_mask: 0,
-                    psz_text: text_ptr as *mut u16,
-                    cch_text_max: 260,
-                    i_image: 0,
-                    l_param: 0,
-                    i_indent: 0,
-                    i_group_id: 0,
-                    c_groups: 0,
-                    psz_columns: std::ptr::null(),
-                    c_columns: 0,
-                    pu_columns: std::ptr::null(),
-                    pi_col_fmt: std::ptr::null(),
-                    i_group: 0,
-                };
-                if WriteProcessMemory(
-                    self.proc_handle,
-                    item_ptr as *const c_void,
-                    &item as *const LvItemW as *const c_void,
-                    size_of::<LvItemW>(),
-                    None,
-                )
-                .is_err()
-                {
-                    return None;
-                }
-                send_timeout_for(
-                    self.lv,
-                    LVM_GETITEMTEXTW,
-                    WPARAM(i as usize),
-                    LPARAM(item_ptr as isize),
-                    SEND_TIMEOUT_MS,
-                )?;
-                let mut buf = [0u16; 260];
-                if ReadProcessMemory(
-                    self.proc_handle,
-                    text_ptr as *const c_void,
-                    buf.as_mut_ptr() as *mut c_void,
-                    buf.len() * 2,
-                    None,
-                )
-                .is_err()
-                {
-                    return None;
-                }
-                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                let name = String::from_utf16_lossy(&buf[..len]);
-                if name.is_empty() {
-                    return None;
-                }
-                let (x, y) = self.lvm_position(i)?;
-                let lvm = with_lvm.then_some((x, y));
-                out.push(IconInfo { index: i, name, x, y, lvm });
-            }
-            Some(out)
-        }
-    }
-
-    unsafe fn item_text(&self, index: i32) -> Option<String> {
-        unsafe {
-            let item_ptr = (self.remote as *mut u8).add(OFF_ITEM);
-            let text_ptr = (self.remote as *mut u8).add(OFF_TEXT);
-            let item = LvItemW {
-                mask: LVIF_TEXT,
-                i_item: index,
-                i_sub_item: 0,
-                state: 0,
-                state_mask: 0,
-                psz_text: text_ptr as *mut u16,
-                cch_text_max: 260,
-                i_image: 0,
-                l_param: 0,
-                i_indent: 0,
-                i_group_id: 0,
-                c_groups: 0,
-                psz_columns: std::ptr::null(),
-                c_columns: 0,
-                pu_columns: std::ptr::null(),
-                pi_col_fmt: std::ptr::null(),
-                i_group: 0,
-            };
-            if WriteProcessMemory(
-                self.proc_handle,
-                item_ptr as *const c_void,
-                &item as *const LvItemW as *const c_void,
-                size_of::<LvItemW>(),
-                None,
-            )
-            .is_err()
-            {
-                return None;
-            }
-            send_timeout_for(
-                self.lv,
-                LVM_GETITEMTEXTW,
-                WPARAM(index as usize),
-                LPARAM(item_ptr as isize),
-                SEND_TIMEOUT_MS,
-            )?;
-            let mut buf = [0u16; 260];
-            if ReadProcessMemory(
-                self.proc_handle,
-                text_ptr as *const c_void,
-                buf.as_mut_ptr() as *mut c_void,
-                buf.len() * 2,
-                None,
-            )
-            .is_err()
-            {
-                return None;
-            }
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            let name = String::from_utf16_lossy(&buf[..len]);
-            (!name.is_empty()).then_some(name)
-        }
-    }
-
-    unsafe fn hit_index(&self, sx: i32, sy: i32) -> Option<i32> {
-        unsafe {
-            let info = LvHitTestInfo {
-                pt: POINT {
-                    x: sx - self.lv_origin.0,
-                    y: sy - self.lv_origin.1,
-                },
-                ..Default::default()
-            };
-            let ptr = (self.remote as *mut u8).add(OFF_POINT);
-            if WriteProcessMemory(
-                self.proc_handle,
-                ptr as *const c_void,
-                &info as *const LvHitTestInfo as *const c_void,
-                size_of::<LvHitTestInfo>(),
-                None,
-            )
-            .is_err()
-            {
-                return None;
-            }
-            let r = send_timeout_for(
-                self.lv,
-                LVM_HITTEST,
-                WPARAM(0),
-                LPARAM(ptr as isize),
-                SEND_TIMEOUT_MS,
-            )? as i32;
-            (r >= 0).then_some(r)
-        }
-    }
-
-    unsafe fn icon_name_at(&self, sx: i32, sy: i32) -> Option<String> {
-        unsafe {
-            let idx = self.hit_index(sx, sy)?;
-            self.item_text(idx)
-        }
-    }
-
-    unsafe fn selected_icon_names(&self) -> Vec<String> {
-        unsafe {
-            let Some(count) = send_timeout_for(
-                self.lv,
-                LVM_GETSELECTEDCOUNT,
-                WPARAM(0),
-                LPARAM(0),
-                SEND_TIMEOUT_MS,
-            ) else {
-                return Vec::new();
-            };
-            if count == 0 {
-                return Vec::new();
-            }
-            let mut out = Vec::new();
-            let mut idx = match send_timeout_for(
-                self.lv,
-                LVM_GETNEXTITEM,
-                WPARAM(usize::MAX),
-                LPARAM(LVNI_SELECTED),
-                SEND_TIMEOUT_MS,
-            ) {
-                Some(v) => v as i32,
-                None => return out,
-            };
-            while idx >= 0 && out.len() < 64 {
-                if let Some(name) = self.item_text(idx)
-                    && !out.contains(&name)
-                {
-                    out.push(name);
-                }
-                let next = match send_timeout_for(
-                    self.lv,
-                    LVM_GETNEXTITEM,
-                    WPARAM(idx as usize),
-                    LPARAM(LVNI_SELECTED),
-                    SEND_TIMEOUT_MS,
-                ) {
-                    Some(v) => v as i32,
-                    None => break,
-                };
-                if next == idx {
-                    break;
-                }
-                idx = next;
-            }
-            out
-        }
-    }
-
-    unsafe fn apply_moves(&self, moves: &[(i32, i32, i32)]) {
-        if moves.is_empty() {
-            return;
-        }
-        if let Some(v) = self.view.as_ref() {
-            let local: Vec<(i32, i32, i32)> = moves
-                .iter()
-                .map(|&(idx, sx, sy)| (idx, sx - self.lv_origin.0, sy - self.lv_origin.1))
-                .collect();
-            unsafe { v.apply(&local) };
-            return;
-        }
-        for &(index, sx, sy) in moves {
-            let lx = sx - self.lv_origin.0;
-            let ly = sy - self.lv_origin.1;
-            let lparam = ((ly as u16 as isize) << 16) | (lx as u16 as isize);
-            let _ = send_timeout_for(
-                self.lv,
-                LVM_SETITEMPOSITION,
-                WPARAM(index as usize),
-                LPARAM(lparam),
-                SEND_TIMEOUT_MS,
-            );
-        }
-    }
-
 }
 
 fn io_thread(rx: mpsc::Receiver<DeskJob>) {
@@ -559,9 +239,7 @@ fn io_thread(rx: mpsc::Receiver<DeskJob>) {
                     Some(c) => match c.icon_count() {
                         None => (false, false),
                         Some(count) => {
-                            let need = if count != known_len {
-                                true
-                            } else if force_full || immediate {
+                            let need = if count != known_len || force_full || immediate {
                                 true
                             } else {
                                 let mut dev = false;
@@ -599,7 +277,7 @@ fn io_thread(rx: mpsc::Receiver<DeskJob>) {
                 let (icons, flags) = match conn.as_ref() {
                     Some(c) => unsafe {
                         let flags = c.view.as_ref().map(|v| v.ensure_free_positioning(saved_flags));
-                        let icons = c.read_icons(false);
+                        let icons = c.channel.read_icons(false, SEND_TIMEOUT_MS, None);
                         (icons, flags)
                     },
                     None => (None, None),
@@ -639,13 +317,15 @@ fn io_thread(rx: mpsc::Receiver<DeskJob>) {
             }
             DeskJob::Moves { epoch, tag, moves } => {
                 if let Some(c) = conn.as_ref() {
-                    unsafe { c.apply_moves(&moves) };
+                    unsafe { c.channel.apply_moves(&moves, c.view.as_ref()) };
                 }
                 io_push_reply(DeskReply::MovesDone { epoch, tag });
             }
             DeskJob::PressSnapshot { epoch, tick, x, y } => {
                 let (name, selected, ok) = match conn.as_ref() {
-                    Some(c) => unsafe { (c.icon_name_at(x, y), c.selected_icon_names(), true) },
+                    Some(c) => unsafe {
+                        (c.channel.icon_name_at(x, y), c.channel.selected_icon_names(), true)
+                    },
                     None => (None, Vec::new(), false),
                 };
                 io_push_reply(DeskReply::PressSnapshot { epoch, tick, name, selected, ok });

@@ -25,11 +25,11 @@ fn parse_args() -> (Mode, bool, Option<PathBuf>, bool, bool, bool) {
     let mut dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--dir" {
-            if let Some(v) = args.get(i + 1) {
-                dir = Some(PathBuf::from(v));
-                i += 1;
-            }
+        if args[i] == "--dir"
+            && let Some(v) = args.get(i + 1)
+        {
+            dir = Some(PathBuf::from(v));
+            i += 1;
         }
         i += 1;
     }

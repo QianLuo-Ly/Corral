@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, ES_PASSWORD, GetClientRect, GetWindowLongPtrW, GetWindowTextW, MoveWindow,
-    GWLP_USERDATA, GWLP_WNDPROC, SetWindowLongPtrW, SetWindowTextW,
+    AdjustWindowRectEx, ES_PASSWORD, GetClientRect, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, MoveWindow, GWLP_USERDATA, GWLP_WNDPROC, SetWindowLongPtrW, SetWindowTextW,
 };
 
 mod actions;
@@ -628,7 +628,10 @@ pub(super) unsafe fn persist_update_fields(st: &mut SettingsState) {
 
 pub(super) unsafe fn read_edit_text(edit: HWND) -> String {
     unsafe {
-        let mut buf = [0u16; 1024];
+        // 按控件实际文本长度分配（+1 给结尾 NUL）：固定 1024 缓冲最多只读回 1023 个字符，
+        // 恰好 1024 字符的更新地址会被截掉最后一个字符再存进配置
+        let len = GetWindowTextLengthW(edit).max(0) as usize;
+        let mut buf = vec![0u16; len + 1];
         let n = GetWindowTextW(edit, &mut buf);
         String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string()
     }

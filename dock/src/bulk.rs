@@ -19,7 +19,7 @@ pub(crate) fn bulk_pending(s: &SharedState) -> bool {
 }
 
 /// shell UI 线程上执行一批进程内移动（由 subclasses 的 kick 消息触发；绝不在 dock 消息线程直接调 COM）
-pub(crate) unsafe fn bulk_tick(lv: HWND) {
+pub(crate) unsafe fn bulk_tick() {
     unsafe {
         let p = shared_ptr();
         if p.is_null() {
@@ -65,7 +65,7 @@ pub(crate) unsafe fn bulk_tick(lv: HWND) {
         if !placed.is_empty() {
             let pidls: Vec<*const ITEMIDLIST> = placed.iter().map(|(_, p, _)| *p as *const ITEMIDLIST).collect();
             let pts: Vec<POINT> = placed.iter().map(|(_, _, pt)| *pt).collect();
-            let flags = SVSI_POSITIONITEM.0 as u32 | 0x8000_0000; // SVSI_NOSTATECHANGE
+            let flags = SVSI_POSITIONITEM.0 as u32 | crate::drive::SVSI_NOSTATECHANGE;
             let was_off = REDRAW_OFF.load(Ordering::Acquire);
             let hr = view.SelectAndPositionItems(pidls.len() as u32, pidls.as_ptr(), Some(pts.as_ptr()), flags);
             // 同 drive_tick：SelectAndPositionItems 会把列表切到 WM_SETREDRAW(FALSE)，
@@ -83,9 +83,8 @@ pub(crate) unsafe fn bulk_tick(lv: HWND) {
             ok = false;
         }
         for (_, pidl, _) in &placed {
-            let _ = ILFree(Some(*pidl as *const ITEMIDLIST));
+            ILFree(Some(*pidl as *const ITEMIDLIST));
         }
-        let _ = lv;
         finish(!ok);
     }
 }

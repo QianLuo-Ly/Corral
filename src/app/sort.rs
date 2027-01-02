@@ -153,15 +153,10 @@ pub fn category_of(info: &IconInfo) -> u8 {
 }
 
 pub(crate) fn name_cmp(a: &str, b: &str) -> Ordering {
-    // 与 Explorer「按名称」一致：StrCmpLogicalW 做数字自然序（2 < 10）与系统区域设置排序（中文按拼音）。
+    // 与 Explorer「按名称」一致：数字自然序（2 < 10）与系统区域设置排序（中文按拼音）。
     // 简单大小写字典序会把 "AI 空间" 排到中文后面、把 "2" 排在 "10" 后面，体感上就是"没排序"。
-    use windows::Win32::UI::Shell::StrCmpLogicalW;
-    let wa: Vec<u16> = a.encode_utf16().chain(std::iter::once(0)).collect();
-    let wb: Vec<u16> = b.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        (StrCmpLogicalW(windows::core::PCWSTR(wa.as_ptr()), windows::core::PCWSTR(wb.as_ptr())) as i32)
-            .cmp(&0)
-    }
+    // 系统比较器由下层 `desktop` 模块提供，app 层不直接碰 Win32。
+    crate::desktop::logical_cmp(a, b)
 }
 
 /// 单项比较；`found=false` 的兜底项（系统图标）在需要元数据的排序里一律排最后并按名称比较

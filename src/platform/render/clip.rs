@@ -103,8 +103,8 @@ pub(crate) unsafe fn update_icon_clipping() {
     // 正是「图标比面板慢半拍」的根源。
     if !crate::dock::active() {
         let a = app::app().borrow();
-        if let Some(d) = a.desk.as_ref() {
-            d.set_icon_clip(&guard);
+        if a.desk.is_some() {
+            crate::platform::desk_host::with(|d| d.set_icon_clip(&guard));
         }
     }
     drop(guard);
@@ -241,11 +241,11 @@ pub(crate) fn push_visual_clip() {
     }
     keep.dedup_by_key(|x| x.0);
     // 拖动时隐藏矩区每帧都在变：不 clone 一份新列表，直接交换进缓存后提交缓存里的那一份
-    if let Ok(mut last) = ICON_VISUAL.lock() {
-        if *last != visual {
-            std::mem::swap(&mut *last, &mut visual);
-            crate::dock::set_hidden(&last[..]);
-        }
+    if let Ok(mut last) = ICON_VISUAL.lock()
+        && *last != visual
+    {
+        std::mem::swap(&mut *last, &mut visual);
+        crate::dock::set_hidden(&last[..]);
     }
     VISUAL_SCRATCH.with(|c| *c.borrow_mut() = visual);
     // 归属集合变化时只重画「归属状态真的变了」的那几个项（拖入/拖出只影响被拖的图标），
@@ -361,8 +361,8 @@ pub(crate) unsafe fn republish_panels() {
     }
     {
         let a = app::app().borrow();
-        if let Some(d) = a.desk.as_ref() {
-            d.clear_icon_clip();
+        if a.desk.is_some() {
+            crate::platform::desk_host::with(|d| d.clear_icon_clip());
         }
     }
     let ids: Vec<u32> = { app::app().borrow().cfg.fences.iter().map(|f| f.id).collect() };
@@ -400,12 +400,14 @@ unsafe fn clear_icon_clipping_inner(sync_region: bool) {
     let _ = crate::dock::request_redraw(crate::dock::Dirty::Full);
     let mut a = app::app().borrow_mut();
     a.cancel_free_avoidance();
-    if let Some(d) = a.desk.as_ref() {
-        if sync_region {
-            d.cancel_icon_clip();
-        } else {
-            d.clear_icon_clip();
-        }
+    if a.desk.is_some() {
+        crate::platform::desk_host::with(|d| {
+            if sync_region {
+                d.cancel_icon_clip();
+            } else {
+                d.clear_icon_clip();
+            }
+        });
     }
 }
 

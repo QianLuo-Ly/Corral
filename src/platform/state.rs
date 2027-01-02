@@ -267,8 +267,9 @@ pub(crate) static SELECT_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 选区预览上次渲染状态：(x, y, w, h, 图标数)
 pub(crate) type SelectLast = (i32, i32, i32, i32, usize);
 pub(crate) static SELECT_LAST: Mutex<Option<SelectLast>> = Mutex::new(None);
-/// 待主线程渲染的选区预览：Mutex<Option<(矩形, 图标数)>>，钩子只写不渲染
-pub(crate) static SELECTION_PENDING: Mutex<Option<((i32, i32, i32, i32), usize)>> = Mutex::new(None);
+/// 待主线程渲染的选区预览：(矩形, 图标数)；钩子只写不渲染
+pub(crate) type SelectionPending = ((i32, i32, i32, i32), usize);
+pub(crate) static SELECTION_PENDING: Mutex<Option<SelectionPending>> = Mutex::new(None);
 /// 整屏大小的选区预览画布（复用 DIB，避免每次鼠标移动都重建 32MB 位图）
 pub(crate) struct SelectSurface {
     pub(crate) dc: HDC,

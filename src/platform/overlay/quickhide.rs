@@ -111,6 +111,8 @@ fn hit_rect(px: f32, py: f32, r: (f32, f32, f32, f32)) -> bool {
 }
 
 /// 把 exe 内嵌的真实 logo（资源 ID 1）按直通 alpha 合成进预乘 BGRA 缓冲。
+// MAKEINTRESOURCE(1)：地址值 1 表示资源 ID 1，不是 ptr::dangling（u16 对齐值为 2）
+#[allow(clippy::manual_dangling_ptr)]
 unsafe fn draw_logo(buf: &mut [u32], stride: usize, bw: usize, bh: usize, x: f32, y: f32, size: f32) {
     unsafe {
         let px = x.round() as usize;
@@ -425,7 +427,7 @@ unsafe extern "system" fn hint_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 return LRESULT(0);
             }
             WM_TIMER => {
-                if wparam.0 == ID_TIMER as usize {
+                if wparam.0 == ID_TIMER {
                     tick_anim(hwnd);
                 }
                 return LRESULT(0);
@@ -512,12 +514,12 @@ unsafe extern "system" fn hint_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             WM_DESTROY => {
                 let _ = KillTimer(Some(hwnd), ID_TIMER);
-                if let Ok(mut g) = HINT_SURF.lock() {
-                    if let Some(s) = g.take() {
-                        let _ = SelectObject(s.dc, HGDIOBJ(s.old as *mut c_void));
-                        let _ = DeleteObject(HGDIOBJ(s.bmp as *mut c_void));
-                        let _ = DeleteDC(s.dc);
-                    }
+                if let Ok(mut g) = HINT_SURF.lock()
+                    && let Some(s) = g.take()
+                {
+                    let _ = SelectObject(s.dc, HGDIOBJ(s.old as *mut c_void));
+                    let _ = DeleteObject(HGDIOBJ(s.bmp as *mut c_void));
+                    let _ = DeleteDC(s.dc);
                 }
                 if let Ok(mut g) = ANIM.lock() { *g = None; }
                 HINT_HWND.store(0, Ordering::Relaxed);

@@ -29,7 +29,8 @@ use windows::core::{IUnknown, Interface};
 /// 连续多少帧写入后读回仍明显偏离目标，判定进程内驱动不可用并回退
 const DRIVE_FAIL_STREAK: u32 = 20;
 const DRIVE_TOLERANCE: i32 = 48;
-const SVSI_NOSTATECHANGE: u32 = 0x8000_0000;
+/// 批量移动 / 逐帧驱动共用的 `SelectAndPositionItems` 标志：移动位置但不改选中态
+pub(crate) const SVSI_NOSTATECHANGE: u32 = 0x8000_0000;
 
 thread_local! {
     /// 进程内桌面 Shell 视图（只在 shell UI 线程用，不是 Send，必须 thread_local）
@@ -133,8 +134,7 @@ pub(crate) unsafe fn drive_tick(lv: HWND) {
         let n = (s.drive_count as usize).min(MAX_PINS);
         let mut placed: Vec<(i32, *mut ITEMIDLIST, POINT)> = Vec::with_capacity(n);
         let mut needed = 0usize;
-        for i in 0..n {
-            let [idx, x, y] = s.drive_items[i];
+        for &[idx, x, y] in s.drive_items.iter().take(n) {
             if idx < 0 {
                 continue;
             }
@@ -195,7 +195,7 @@ pub(crate) unsafe fn drive_tick(lv: HWND) {
             }
         }
         for (_, pidl, _) in &placed {
-            let _ = ILFree(Some(*pidl as *const ITEMIDLIST));
+            ILFree(Some(*pidl as *const ITEMIDLIST));
         }
         if placed.len() < needed {
             // 有图标拿不到 pidl（索引过期 / 桌面项刚增删）：这一帧没有完整落地，

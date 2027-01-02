@@ -16,27 +16,98 @@ pub(crate) use present::{
 };
 pub(crate) use window::{apply_quick_hide_display, create_fence_window, ensure_mounted_zorder, show_panels, toggle_icons};
 
+/// 独立窗口回退路径（未挂载桌面 / 纯窗口兜底）的呈现表面：每个窗口缓存一份
+/// 兼容 DC + 32bpp DIB，尺寸不变时整帧复用，不再每次刷新都重建全套 GDI 对象。
+struct FallbackSurface {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bmp: HGDIOBJ,
+    old: HGDIOBJ,
+    bits: *mut c_void,
+    w: i32,
+    h: i32,
+}
+
+// HDC / 位图句柄本身不是 Send，但访问由 FALLBACK_SURFACES 的互斥锁串行化，
+// 且实际只在 UI 线程调用（present / forget_* 都在主线程消息处理里）。
+unsafe impl Send for FallbackSurface {}
+
+impl FallbackSurface {
+    unsafe fn create(w: i32, h: i32) -> Result<FallbackSurface> {
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.0.is_null() {
+                return Err(anyhow!("GetDC 失败"));
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.0.is_null() {
+                ReleaseDC(None, screen_dc);
+                return Err(anyhow!("CreateCompatibleDC 失败"));
+            }
+            let bmi = bmi_32bpp(w, h);
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) => {
+                    let bmp = HGDIOBJ(bmp.0);
+                    let old = SelectObject(mem_dc, bmp);
+                    Ok(FallbackSurface { screen_dc, mem_dc, bmp, old, bits, w, h })
+                }
+                Err(e) => {
+                    let _ = DeleteDC(mem_dc);
+                    ReleaseDC(None, screen_dc);
+                    Err(anyhow!("CreateDIBSection 失败: {e}"))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FallbackSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old);
+            let _ = DeleteObject(self.bmp);
+            let _ = DeleteDC(self.mem_dc);
+            ReleaseDC(None, self.screen_dc);
+        }
+    }
+}
+
+static FALLBACK_SURFACES: LazyLock<Mutex<HashMap<isize, FallbackSurface>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 窗口销毁时释放它名下缓存的回退 GDI 表面（与交换链同一时机清理）
+fn forget_fallback_window(hwnd: HWND) {
+    if let Ok(mut m) = FALLBACK_SURFACES.lock() {
+        m.remove(&(hwnd.0 as isize));
+    }
+}
+
+/// 丢弃全部回退 GDI 表面（Explorer 重启 / 切到挂载态，旧窗口全部作废）
+fn forget_fallback_all() {
+    if let Ok(mut m) = FALLBACK_SURFACES.lock() {
+        m.clear();
+    }
+}
+
 unsafe fn present(hwnd: HWND, f: &FenceConfig, frame: &paint::Frame) -> Result<()> {
     unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.0.is_null() {
-            return Err(anyhow!("GetDC 失败"));
+        let w = frame.w as i32;
+        let h = frame.h as i32;
+        let key = hwnd.0 as isize;
+        let mut map = FALLBACK_SURFACES.lock().map_err(|_| anyhow!("回退呈现缓存锁已中毒"))?;
+        if !map.get(&key).is_some_and(|s| s.w == w && s.h == h) {
+            // 首次 / 尺寸变化：先移除旧表面（Drop 里选回原对象并删句柄）再重建
+            map.remove(&key);
+            map.insert(key, FallbackSurface::create(w, h)?);
         }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        let bmi = bmi_32bpp(frame.w as i32, frame.h as i32);
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-        let old = SelectObject(mem_dc, HGDIOBJ(bmp.0));
-        std::ptr::copy_nonoverlapping(frame.data.as_ptr(), bits as *mut u32, frame.data.len());
+        let Some(s) = map.get(&key) else { return Err(anyhow!("回退呈现表面缺失")) };
+        std::ptr::copy_nonoverlapping(frame.data.as_ptr(), s.bits as *mut u32, frame.data.len());
 
         let (ox, oy) = app::window_origin(f);
         let ho = app::app().borrow().host_origin;
-        let res = present_layered(hwnd, mem_dc, ox - ho.0, oy - ho.1, frame.w as i32, frame.h as i32);
-
-        SelectObject(mem_dc, old);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(None, screen_dc);
+        let res = present_layered(hwnd, s.mem_dc, ox - ho.0, oy - ho.1, w, h);
+        drop(map);
         res.map_err(|e| anyhow!("UpdateLayeredWindow 失败: {e}"))
     }
 }
@@ -249,13 +320,12 @@ fn body_composite<F: FnOnce() -> Vec<u32>>(
     wall: Option<&Wallpaper>,
     make: F,
 ) -> Arc<Vec<u32>> {
-    if let Ok(mut cache) = BODY_CACHE.lock() {
-        if let Some(c) = cache.get_mut(&id)
-            && &c.key == key
-        {
-            c.tick = next_tick();
-            return c.data.clone();
-        }
+    if let Ok(mut cache) = BODY_CACHE.lock()
+        && let Some(c) = cache.get_mut(&id)
+        && &c.key == key
+    {
+        c.tick = next_tick();
+        return c.data.clone();
     }
     let data = Arc::new(match wall {
         Some(_) => make(),
@@ -375,7 +445,7 @@ unsafe fn refresh(id: u32, hwnd: HWND, f: &FenceConfig) {
         Vec::new()
     };
     let tint_sig = appearance::tint_signature(&plates);
-    let mica_tint = if mica { appearance::system_accent() } else { [0, 0, 0] };
+    let mica_tint = if mica { crate::platform::theme::system_accent() } else { [0, 0, 0] };
     let bg_style = paint::BackdropStyle { mica, tint: mica_tint };
     let disp_h_eff = anim_h.unwrap_or_else(|| f.display_h()).max(TITLE_H);
     // 标签组激活成员：标题带改为标签条（矩形 / 截断文本 + 激活成员 id）

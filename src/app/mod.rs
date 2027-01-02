@@ -1,5 +1,4 @@
 use crate::config::{Config, FenceConfig, IconPos, MIN_H, MIN_W, SHADOW_PAD, TITLE_CTRL_W, TITLE_H};
-use crate::desktop::Desktop;
 use crate::monitors::{MonitorInfo, ScreenEnv};
 use crate::wallpaper::Wallpaper;
 use std::cell::RefCell;
@@ -9,6 +8,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 // ---- 职能子模块（inherent impl 分散其中，方法均为 pub fn） ----
+mod bridge;   // 平台注入回调（app 不直接依赖 dock / platform / Win32）
+pub use bridge::*;
 pub mod appearance; // 外观增强纯逻辑：有效底色 / 图标着色格 / Chameleon / Mica
 mod avoid;    // 自由图标避让围栏的平滑让位补间
 mod create;   // 新建围栏 / 拖框创建
@@ -335,7 +336,10 @@ pub struct App {
     pub hwnds: HashMap<u32, isize>,
     pub drag: Option<DragState>,
     pub next_id: u32,
-    pub desk: Option<Desktop>,
+    /// 桌面连接纯数据快照（坐标为屏幕/客户区数值，句柄仅作不透明数值）
+    pub desk: Option<DeskSnapshot>,
+    /// 平台注入回调（测试 / 无平台环境为全 None）
+    pub bridge: Bridge,
     /// host 客户区原点对应的屏幕坐标（无桌面时为 (0,0)）
     pub host_origin: (i32, i32),
     /// 桌面图标格步进（自由桌面图标的天然网格 / 拖动吸附用）
@@ -419,16 +423,8 @@ pub struct App {
     /// 上一拍同步里没读到、但还没确认消失的归属图标名：连续两拍都缺失才移除归属，
     /// 避免 Explorer 刷新 / 重建桌面视图瞬间读到空或残缺图标列表时一次性清空所有围栏归属
     pub ownership_missing: HashSet<String>,
-    /// 平台注入的动画定时器钩子：需要逐帧推进换行 / 拖放补间时由 App 主动通知平台起表。
+    /// 平台注入的「起动画定时器」回调：需要逐帧推进换行 / 拖放 / 避让补间时由 App 主动通知平台起表。
     /// 用回调注入而不是直接调 platform，保持 app 纯逻辑层不依赖 Win32 平台层（测试里为 None）
-    pub on_need_anim_timer: Option<fn()>,
-    /// 平台注入：把一批真实图标移动交给后台桌面 I/O 线程（返回 true = 已排队；
-    /// false = 平台未启用 / 发送失败，调用方退回同步写入，测试里为 None）
-    pub on_apply_moves: Option<fn(&[(i32, i32, i32)]) -> bool>,
-    /// 平台注入：撤掉一组钉子（平台在后台同步 / 移动未落地时延后撤除，避免图标闪回旧位置）
-    pub on_clear_pin_group: Option<fn(u32)>,
-    /// 本次同步由桌面图标增删事件（回收站 / 新建 / 粘贴）触发：允许补位重排走滑行补间，
-    /// 而不是瞬间提交位置。启动 / 排序 / 还原 / 重连等同步不置位，消费一次即清零。
     pub animate_rearrange: bool,
     /// 仅由轮询同步置位：允许用户桌面原生排序触发「归属图标归位 + 自由图标补空位」。
     /// 拖动围栏松手 / 拖放落位等主动同步不置位，避免把正常的围栏位移误判成外部排序。
@@ -474,7 +470,7 @@ impl App {
     pub fn new(
         cfg: Config,
         path: PathBuf,
-        desk: Option<Desktop>,
+        desk: Option<DeskSnapshot>,
         wallpaper: Option<Wallpaper>,
         env: ScreenEnv,
     ) -> Self {
@@ -496,6 +492,7 @@ impl App {
             drag: None,
             next_id,
             desk: None,
+            bridge: Bridge::default(),
             host_origin: (0, 0),
             cell_w: 75,
             cell_h: 103,
@@ -533,9 +530,6 @@ impl App {
             drag_cursor: (0, 0),
             drag_kind_last: None,
             ownership_missing: HashSet::new(),
-            on_need_anim_timer: None,
-            on_apply_moves: None,
-            on_clear_pin_group: None,
             animate_rearrange: false,
             detect_external_sort: false,
             external_sort_handled: false,
@@ -558,8 +552,8 @@ impl App {
 
     /// 绑定（或更换）桌面图标层并同步由桌面派生的几何参数：
     /// 首次启动与 Explorer 重启后的重连共用，保证步进 / 原点 / 工作区跟着新桌面刷新。
-    /// `env` 由平台层在重连时重新采集传入。
-    pub fn apply_desktop(&mut self, desk: Option<Desktop>, env: ScreenEnv) {
+    /// `desk` 为平台采集的纯数据快照，`env` 由平台层在重连时重新采集传入。
+    pub fn apply_desktop(&mut self, desk: Option<DeskSnapshot>, env: ScreenEnv) {
         let (host_origin, cell_w, cell_h, fence_cell_w, fence_cell_h) = match desk.as_ref() {
             Some(d) => {
                 // 围栏图标间距默认独立于桌面网格：
@@ -721,31 +715,97 @@ pub struct PollSpec {
 }
 
 impl App {
+    /// 通知平台起动画定时器（未注入回调时无操作，测试环境）
+    pub fn request_anim_timer(&self) {
+        if let Some(hook) = self.bridge.need_anim_timer {
+            hook();
+        }
+    }
+
     /// 提交一批真实图标位置：平台注入了后台异步写入钩子时排队到 I/O 线程（不阻塞 UI / 钩子线程）；
     /// 测试或后台未启用时退回同步写入。返回是否已异步排队。
     pub fn submit_moves(&self, moves: &[(i32, i32, i32)]) -> bool {
         if moves.is_empty() {
             return true;
         }
-        if let Some(hook) = self.on_apply_moves
+        if let Some(hook) = self.bridge.apply_moves
             && hook(moves)
         {
             return true;
         }
-        if let Some(d) = self.desk.as_ref() {
-            d.apply_moves(moves);
-            crate::dock::note_moves_submitted();
+        if let Some(sync) = self.bridge.apply_moves_sync {
+            sync(moves);
+            if let Some(note) = self.bridge.note_moves_submitted {
+                note();
+            }
         }
         false
+    }
+
+    /// 同步写入一批真实图标位置（不排队、不延长宽限）：退出还原等必须当场落地的路径用
+    pub fn apply_moves_sync(&self, moves: &[(i32, i32, i32)]) {
+        if let Some(sync) = self.bridge.apply_moves_sync {
+            sync(moves);
+        }
+    }
+
+    /// 写某一来源分组的钉子（未注入回调时无操作）
+    pub(crate) fn set_pin_group(&self, group: u32, pins: &[(i32, i32, i32)]) {
+        if let Some(hook) = self.bridge.set_pin_group {
+            hook(group, pins);
+        }
     }
 
     /// 撤掉一组钉子（围栏换行补间分组 / 拖动分组 / 滑动 / 避让）。平台钩子会在后台移动
     /// 尚未落地时延后撤除，避免真实位置还没写进 explorer 就撤钉造成图标闪回旧位置。
     pub fn clear_pin_group(&self, group: u32) {
-        match self.on_clear_pin_group {
-            Some(hook) => hook(group),
-            None => crate::dock::set_pin_group(group, &[]),
+        if let Some(hook) = self.bridge.clear_pin_group {
+            hook(group);
         }
+    }
+
+    /// 把累积的脏区 / 钉子发给 explorer 内的钩子
+    pub(crate) fn dock_flush(&self) {
+        if let Some(hook) = self.bridge.flush {
+            hook();
+        }
+    }
+
+    pub(crate) fn dock_current_version(&self) -> u32 {
+        self.bridge.current_version.map_or(0, |f| f())
+    }
+
+    pub(crate) fn dock_painted_version(&self) -> u32 {
+        self.bridge.painted_version.map_or(0, |f| f())
+    }
+
+    /// 进程内驱动是否已消费到最新一帧（无平台 / 驱动未启用时为 true）
+    pub(crate) fn dock_drive_settled(&self) -> bool {
+        self.bridge.drive_settled.is_none_or(|f| f())
+    }
+
+    pub(crate) fn dock_drive_pending_items(&self) -> Vec<i32> {
+        self.bridge.drive_pending_items.map_or_else(Vec::new, |f| f())
+    }
+
+    pub(crate) fn dock_active(&self) -> bool {
+        self.bridge.dock_active.is_some_and(|f| f())
+    }
+
+    pub(crate) fn desk_ensure_free_positioning(&self, saved: u32) -> (u32, bool) {
+        self.bridge.ensure_free_positioning.map_or((saved, false), |f| f(saved))
+    }
+
+    pub(crate) fn desk_read_icons(&self) -> Option<Vec<crate::desktop::IconInfo>> {
+        self.bridge.read_icons.and_then(|f| f())
+    }
+
+    pub(crate) fn desk_icon_count(&self) -> Option<usize> {
+        self.bridge.icon_count.and_then(|f| f())
+    }
+
+    pub(crate) fn desk_icon_position(&self, index: i32) -> Option<(i32, i32)> {
+        self.bridge.icon_position.and_then(|f| f(index))
     }
 }
 

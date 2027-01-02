@@ -60,7 +60,7 @@ pub(super) fn materialize_dll() -> Result<std::path::PathBuf> {
             }
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if ext == "dll" || (ext == "tmp" && name.starts_with("corral_dock_")) {
+            if name.starts_with("corral_dock_") && (ext == "dll" || ext == "tmp") {
                 let _ = std::fs::remove_file(&p);
             }
         }
@@ -149,8 +149,9 @@ pub(super) fn explorer_listview() -> Option<HWND> {
         && let Ok(a) = a.try_borrow()
             && let Some(d) = a.desk.as_ref() {
                 // Explorer 重启后旧桌面 ListView 已销毁：校验有效性，否则注入会一直拿失效句柄空转
-                if unsafe { IsWindow(Some(d.lv)).as_bool() } {
-                    return Some(d.lv);
+                let lv = HWND(d.lv as *mut c_void);
+                if unsafe { IsWindow(Some(lv)).as_bool() } {
+                    return Some(lv);
                 }
             }
     // 诊断进程（--dock-info）里没有 App：或者桌面已经换代，直接按窗口层级找
@@ -429,12 +430,19 @@ pub(super) unsafe fn inject_into(hproc: HANDLE, wide: &[u16]) -> Result<()> {
             let _ = VirtualFreeEx(hproc, remote, 0, MEM_RELEASE);
             return Err(anyhow!("CreateRemoteThread 失败"));
         };
-        let _ = WaitForSingleObject(thread, 3000);
+        let waited = WaitForSingleObject(thread, 3000);
+        let exited = waited.0 == 0; // WAIT_OBJECT_0
         let mut code = 0u32;
-        let _ = GetExitCodeThread(thread, &mut code);
+        let code_ok = exited && GetExitCodeThread(thread, &mut code).is_ok();
         let _ = CloseHandle(thread);
-        let _ = VirtualFreeEx(hproc, remote, 0, MEM_RELEASE);
-        if code == 0 {
+        if exited {
+            let _ = VirtualFreeEx(hproc, remote, 0, MEM_RELEASE);
+        }
+        if !exited {
+            // 超时后远程线程可能还在读路径缓冲，不能立刻释放（否则 UAF）；留待 explorer 退出回收
+            return Err(anyhow!("远程 LoadLibraryW 超时未返回"));
+        }
+        if !code_ok || code == 0 {
             return Err(anyhow!("远程 LoadLibraryW 返回 0"));
         }
         Ok(())

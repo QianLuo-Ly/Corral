@@ -261,6 +261,11 @@ fn run_main() -> Result<()> {
 
     // 只按当前排序整理桌面图标（Corral 被强杀后由 explorer 里的绘制钩子拉起）
     if args.arrange {
+        // 运行中的实例下一拍同步就会按围栏归属把图标再收回去并写盘，与它抢桌面等于白整理
+        if another_instance_running() {
+            println!("已有 Corral 正在运行，请先执行 corral.exe --quit 后再整理桌面图标");
+            return Ok(());
+        }
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(
                 None,
@@ -375,6 +380,12 @@ fn run_main() -> Result<()> {
 
     // 还原桌面图标模式：按快照写回位置后退出
     if args.restore {
+        // 运行中的实例会在一拍同步内把图标重新收归围栏并覆盖 config.json；
+        // 两个进程轮流写同一份配置，快照式还原就失去意义了
+        if another_instance_running() {
+            println!("已有 Corral 正在运行，请先执行 corral.exe --quit 后再还原桌面图标");
+            return Ok(());
+        }
         let cfg = Config::load(&cfg_path);
         let Some(backup) = cfg.desktop_backup.as_ref() else {
             log_warn!("配置里没有桌面图标快照，无需还原");
@@ -441,13 +452,15 @@ fn run_main() -> Result<()> {
         Ok(d) => {
             // 快路径：这里只接管窗口句柄与坐标，Shell 视图接口由后台 desk-io 线程建立，
             // 不阻塞主线程（登录早期 explorer 的 COM 激活可能卡十几秒）
+            // 真实 Desktop 对象归平台层（desk_host）持有，App 只拿纯数据快照
+            let snap = platform::install_desktop(d);
             log_info!(
                 "桌面图标层已连接（进程创建后 {}ms）：host_origin={:?} lv_origin={:?} spacing={:?}",
                 ms_since_process_start(),
-                d.host_origin, d.lv_origin, d.spacing
+                snap.host_origin, snap.lv_origin, snap.spacing
             );
             startup_mark("桌面连接");
-            Some(d)
+            Some(snap)
         }
         Err(e) => {
             log_warn!("桌面图标层暂未就绪（{e:#}），转入延迟接入（先注入钩子，桌面视图就绪即挂载）");
@@ -465,10 +478,8 @@ fn run_main() -> Result<()> {
     let env = platform::capture_screen_env();
     let mut app = app::App::new(cfg, cfg_path, desk, None, env);
     startup_mark("状态就绪");
-    // 平台层注入动画定时器与异步桌面 I/O 回调，App 不直接依赖 platform
-    app.on_need_anim_timer = Some(platform::request_anim_timer);
-    app.on_apply_moves = Some(platform::apply_moves_async);
-    app.on_clear_pin_group = Some(platform::clear_pin_group_settled);
+    // 平台层注入动画定时器、桌面 I/O 与其余平台回调，App 不直接依赖 platform / dock
+    platform::install_bridge(&mut app);
     app::init(app);
     // 首次接管（分配归属、备份原始布局、把图标排进围栏）不在主线程同步做：
     // 由 `platform::run` 建好窗口 / 共享内存 / 后台 desk-io 线程后异步发起，

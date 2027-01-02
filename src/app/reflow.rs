@@ -62,7 +62,7 @@ impl App {
         for id in ids {
             self.clear_pin_group(id);
         }
-        self.clear_pin_group(crate::dock::PIN_GROUP_FENCE_MOVE);
+        self.clear_pin_group(PIN_GROUP_FENCE_MOVE);
         self.finish_slides();
     }
 
@@ -90,7 +90,7 @@ impl App {
                 v.1 = now;
             }
         }
-        self.clear_pin_group(crate::dock::PIN_GROUP_SLIDE);
+        self.clear_pin_group(PIN_GROUP_SLIDE);
     }
 
     /// 拖放滑动补间进行中？（期间全量同步与落位复核都要让路，别打断动画）
@@ -118,7 +118,7 @@ impl App {
             let p = s.current(now);
             pins.push((s.idx, p.0 - lv_o.0, p.1 - lv_o.1));
         }
-        crate::dock::set_pin_group(crate::dock::PIN_GROUP_SLIDE, &pins);
+        self.set_pin_group(PIN_GROUP_SLIDE, &pins);
         pins.clear();
         self.pin_scratch = pins;
     }
@@ -134,8 +134,8 @@ impl App {
                 // 钩子在这一帧截下的定格像素才是最终排布画面（直接撤钉子的话截到的是
                 // 补间中途的位置，会叠在真实图标上形成重影）
                 self.publish_slide_pins(now);
-                crate::dock::flush();
-                let cur = crate::dock::current_version();
+                self.dock_flush();
+                let cur = self.dock_current_version();
                 let (ver, started) = match self.slides_hold {
                     Some((v, t)) if v == cur => (v, t),
                     _ => {
@@ -143,10 +143,10 @@ impl App {
                         (cur, now)
                     }
                 };
-                let painted = crate::dock::painted_version();
+                let painted = self.dock_painted_version();
                 let reached = painted.wrapping_sub(ver) as i32 >= 0;
                 // 驱动模式下 painted 只代表面板/裁剪画完；真实图标位置还要等 DLL 消费到最新一帧
-                let settled = reached && crate::dock::drive_settled();
+                let settled = reached && self.dock_drive_settled();
                 if !settled && started.elapsed().as_millis() < SLIDE_HOLD_MAX_MS as u128 {
                     more = true;
                 } else {
@@ -213,7 +213,7 @@ impl App {
                 pins.push((idx, sx - lv_o.0, sy - lv_o.1));
             }
         }
-        crate::dock::set_pin_group(id, &pins);
+        self.set_pin_group(id, &pins);
         pins.clear();
         self.pin_scratch = pins;
     }

@@ -42,6 +42,11 @@ pub(crate) fn snap_shared() -> Option<Arc<Snap>> {
 pub(crate) static SAVED_DC: AtomicI32 = AtomicI32::new(0);
 /// 当前是否有一项 Item 已经 SaveDC（ITEMPOSTPAINT 时据此配对 RestoreDC）
 pub(crate) static CLIP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 整帧（CDDS_PREPAINT）级别的 SaveDC 层级与标志，与上面的项级状态分开存放：
+/// 窗口 DC 特判帧在 PREPAINT 里给整个绘制 DC 加了裁剪，逐项回调会再次 SaveDC / RestoreDC；
+/// 如果共用同一对槽位，项级的 RestoreDC 会把帧级保存层级覆盖并清掉，POSTPAINT 再也恢复不了
+pub(crate) static FRAME_SAVED_DC: AtomicI32 = AtomicI32::new(0);
+pub(crate) static FRAME_CLIP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Explorer 是否正对桌面列表视图关闭重绘（WM_SETREDRAW FALSE）。
 /// 拖放收尾时 Explorer 会先关重绘、重排图标，再开重绘统一刷新。这期间绝不能从钩子线程
@@ -285,6 +290,7 @@ pub(crate) unsafe fn go_dormant() {
     unsafe {
         WAS_ACTIVE.store(false, Ordering::Release);
         CLIP_ACTIVE.store(false, Ordering::Relaxed);
+        FRAME_CLIP_ACTIVE.store(false, Ordering::Relaxed);
         if let Ok(mut gs) = GHOSTS.lock() {
             gs.clear();
         }

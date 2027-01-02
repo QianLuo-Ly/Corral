@@ -170,11 +170,11 @@ pub(crate) unsafe fn update_drop_highlight(pt: (i32, i32)) {
         }
         let epoch = HL_GEN.load(Ordering::Acquire);
         let mut queued = false;
-        if let Ok(mut p) = HL_PENDING.lock() {
-            if !p.as_ref().is_some_and(|(g, k)| *g == epoch && *k == key) {
-                *p = Some((epoch, key));
-                queued = true;
-            }
+        if let Ok(mut p) = HL_PENDING.lock()
+            && !p.as_ref().is_some_and(|(g, k)| *g == epoch && *k == key)
+        {
+            *p = Some((epoch, key));
+            queued = true;
         }
         if queued {
             post_any(WM_APP_DROP_HL);

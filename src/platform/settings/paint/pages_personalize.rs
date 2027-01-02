@@ -242,7 +242,7 @@ pub(super) fn draw_personalize(st: &mut SettingsState, hdc: HDC) {
     card(st, hdc, 716, 112, 232, 214, "实时预览");
     let prev = st.srect(740, 152, 184, 96);
     let wall = [42u8, 72, 104];
-    let bg_wall = if mica { appearance::mica_blend(wall, appearance::system_accent()) } else { wall };
+    let bg_wall = if mica { appearance::mica_blend(wall, crate::platform::theme::system_accent()) } else { wall };
     fill_round(hdc, prev, st.s(8), bg_wall, Some([56, 82, 112]));
     let panel = RECT {
         left: prev.left + st.s(8),

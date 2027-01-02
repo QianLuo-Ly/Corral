@@ -39,6 +39,8 @@ mod icons;
 use icons::nav_icon;
 
 /// 品牌 logo：直接使用 exe 内嵌的真实图标（资源 ID 1，见 build.rs），不再自绘蓝底白 C
+// MAKEINTRESOURCE(1)：地址值 1 表示资源 ID 1，不是 ptr::dangling（u16 对齐值为 2）
+#[allow(clippy::manual_dangling_ptr)]
 pub(crate) fn brand_logo(st: &SettingsState, hdc: HDC, x: i32, y: i32, size: i32) {
     let r = st.srect(x, y, size, size);
     let (w, h) = (r.right - r.left, r.bottom - r.top);

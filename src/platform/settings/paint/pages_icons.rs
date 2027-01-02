@@ -33,7 +33,7 @@ pub(super) fn draw_icons(st: &mut SettingsState, hdc: HDC) {
             0,
         ),
     };
-    let accent = appearance::system_accent();
+    let accent = crate::platform::theme::system_accent();
     let (cx, cw) = (260, 688);
 
     // ================================================================ 开关卡片

@@ -108,6 +108,21 @@ pub struct IconInfo {
     pub lvm: Option<(i32, i32)>,
 }
 
+/// 与 Explorer「按名称」一致的逻辑比较（`StrCmpLogicalW`：数字自然序 2 < 10 + 系统区域排序，
+/// 中文按拼音）。app 层（排序 / 自由图标名称序）经此调用，不直接触碰 Win32。
+pub fn logical_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use windows::Win32::UI::Shell::StrCmpLogicalW;
+    let wa: Vec<u16> = a.encode_utf16().chain(std::iter::once(0)).collect();
+    let wb: Vec<u16> = b.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        (StrCmpLogicalW(windows::core::PCWSTR(wa.as_ptr()), windows::core::PCWSTR(wb.as_ptr())) as i32)
+            .cmp(&0)
+    }
+}
+
+/// `SelectAndPositionItems` 的 SVSI_NOSTATECHANGE：只移动位置，不改选中态
+const SVSI_NOSTATECHANGE: u32 = 0x8000_0000;
+
 /// 远程进程缓冲区布局：0..256 LVITEMW，512..1032 文本，1024 会冲突——分开定义
 const REMOTE_SIZE: usize = 4096;
 const OFF_ITEM: usize = 0;
@@ -171,7 +186,7 @@ impl ShellView {
             let pidls: Vec<*mut ITEMIDLIST> = placed.iter().map(|(p, _)| *p).collect();
             let pts: Vec<POINT> = placed.iter().map(|(_, pt)| *pt).collect();
             let apidl: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const ITEMIDLIST).collect();
-            let flags = SVSI_POSITIONITEM.0 as u32 | 0x8000_0000; // SVSI_NOSTATECHANGE
+            let flags = SVSI_POSITIONITEM.0 as u32 | SVSI_NOSTATECHANGE;
             let _r = self.folder.SelectAndPositionItems(
                 apidl.len() as u32,
                 apidl.as_ptr(),
@@ -210,9 +225,8 @@ pub struct Desktop {
     /// 壁纸层（24H2+ raised desktop 下是 host 的子窗口；没有则为 None）
     #[allow(dead_code)]
     pub workerw: Option<HWND>,
-    pub lv: HWND,
-    proc_handle: HANDLE,
-    remote: *mut c_void,
+    /// 跨进程 ListView 通道（句柄 + 远程缓冲 + LVM 读写原语）
+    channel: LvmChannel,
     /// host 客户区原点对应的屏幕坐标
     pub host_origin: (i32, i32),
     /// ListView 客户区原点对应的屏幕坐标
@@ -314,27 +328,11 @@ impl Desktop {
             let _ = SendMessageTimeoutW(host, 0x052C, WPARAM(0xD), LPARAM(0x1), SMTO_ABORTIFHUNG, 1000, None);
             let ms_lift = t_lift.elapsed().as_millis();
             let workerw = FindWindowExW(Some(host), None, w!("WorkerW"), None).ok();
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(lv, Some(&mut pid));
-            let proc_handle = OpenProcess(
-                PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION,
-                false,
-                pid,
-            )?;
-            let remote = VirtualAllocEx(
-                proc_handle,
-                None,
-                REMOTE_SIZE,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            );
-            if remote.is_null() {
-                let _ = CloseHandle(proc_handle);
-                return Err(anyhow!("VirtualAllocEx 失败"));
-            }
-
             let host_origin = client_origin(host);
             let lv_origin = client_origin(lv);
+            // 跨进程通道：拿不到（进程刚退出 / 远程分配失败）直接判连接失败，让调用方稍后重试
+            let channel = LvmChannel::open(lv, lv_origin)
+                .ok_or_else(|| anyhow!("跨进程桌面图标通道不可用（OpenProcess / VirtualAllocEx 失败）"))?;
             let ms_misc = t_all.elapsed().as_millis();
 
             let t_sp = std::time::Instant::now();
@@ -392,9 +390,7 @@ impl Desktop {
                 host,
                 defview,
                 workerw,
-                lv,
-                proc_handle,
-                remote,
+                channel,
                 host_origin,
                 lv_origin,
                 spacing,
@@ -529,51 +525,21 @@ impl Desktop {
         true
     }
 
+    /// ListView 窗口句柄（裁剪 region 等路径用）
+    pub fn lv(&self) -> HWND {
+        self.channel.hwnd()
+    }
+
     /// 当前桌面中被选中的图标名（用于多选拖动整组处理）。
     /// 拖动多选图标 / 某个已选图标时，Explorer 拖动的是整组选中项，归属要一起处理。
     pub fn selected_icon_names(&self) -> Vec<String> {
-        let Some(count) = send_timeout(self.lv, LVM_GETSELECTEDCOUNT, WPARAM(0), LPARAM(0)) else {
-            return Vec::new();
-        };
-        if count == 0 {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut idx = match send_timeout(
-            self.lv,
-            LVM_GETNEXTITEM,
-            WPARAM(usize::MAX),
-            LPARAM(LVNI_SELECTED),
-        ) {
-            Some(v) => v as i32,
-            None => return out,
-        };
-        while idx >= 0 && out.len() < 64 {
-            if let Some(name) = self.item_text(idx)
-                && !out.contains(&name) {
-                    out.push(name);
-                }
-            let next = match send_timeout(
-                self.lv,
-                LVM_GETNEXTITEM,
-                WPARAM(idx as usize),
-                LPARAM(LVNI_SELECTED),
-            ) {
-                Some(v) => v as i32,
-                None => break,
-            };
-            if next == idx {
-                break;
-            }
-            idx = next;
-        }
-        out
+        unsafe { self.channel.selected_icon_names() }
     }
 
     /// 当前桌面图标数量（单次轻量跨进程查询）：1500ms 轮询先用它判断要不要全量同步。
     /// 用短超时探针：Explorer 忙时快速放弃这一拍，绝不把挂鼠标钩子的主线程卡住。
     pub fn icon_count(&self) -> Option<usize> {
-        send_timeout_for(self.lv, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0), PROBE_TIMEOUT_MS)
+        self.channel.icon_count(PROBE_TIMEOUT_MS)
     }
 
     /// 全量读取桌面图标（名称 + 位置）。跨进程查询超时 / 失败返回 None（调用方跳过本轮，
@@ -591,261 +557,31 @@ impl Desktop {
     }
 
     fn read_icons_impl(&self, with_lvm: bool) -> Option<Vec<IconInfo>> {
-        unsafe {
-            let count = send_timeout_for(
-                self.lv,
-                LVM_GETITEMCOUNT,
-                WPARAM(0),
-                LPARAM(0),
-                READ_TIMEOUT_MS,
-            )? as i32;
-            let item_ptr = (self.remote as *mut u8).add(OFF_ITEM);
-            let text_ptr = (self.remote as *mut u8).add(OFF_TEXT);
-            let mut out = Vec::with_capacity(count.max(0) as usize);
-
-            for i in 0..count {
-                let item = LvItemW {
-                    mask: LVIF_TEXT,
-                    i_item: i,
-                    i_sub_item: 0,
-                    state: 0,
-                    state_mask: 0,
-                    psz_text: text_ptr as *mut u16,
-                    cch_text_max: 260,
-                    i_image: 0,
-                    l_param: 0,
-                    i_indent: 0,
-                    i_group_id: 0,
-                    c_groups: 0,
-                    psz_columns: std::ptr::null(),
-                    c_columns: 0,
-                    pu_columns: std::ptr::null(),
-                    pi_col_fmt: std::ptr::null(),
-                    i_group: 0,
-                };
-                if WriteProcessMemory(
-                    self.proc_handle,
-                    item_ptr as *const c_void,
-                    &item as *const LvItemW as *const c_void,
-                    size_of::<LvItemW>(),
-                    None,
-                )
-                .is_err()
-                {
-                    // 单项读写失败说明这拍数据残缺，整轮作废（返回 None 让调用方跳过同步），
-                    // 不能拿残缺列表继续比对归属
-                    return None;
-                }
-                send_timeout_for(
-                    self.lv,
-                    LVM_GETITEMTEXTW,
-                    WPARAM(i as usize),
-                    LPARAM(item_ptr as isize),
-                    READ_TIMEOUT_MS,
-                )?;
-                let mut buf = [0u16; 260];
-                if ReadProcessMemory(
-                    self.proc_handle,
-                    text_ptr as *const c_void,
-                    buf.as_mut_ptr() as *mut c_void,
-                    buf.len() * 2,
-                    None,
-                )
-                .is_err()
-                {
-                    return None;
-                }
-                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                let name = String::from_utf16_lossy(&buf[..len]);
-                if name.is_empty() {
-                    return None;
-                }
-
-                // 位置优先从 Shell 视图读（与写位置用同一套坐标）；读不到再用 ListView 的
-                // 只有在需要对照（--dump-icons）或没有 Shell 视图时才查 LVM 坐标
-                let lvm = if with_lvm || self.view.is_none() {
-                    Some(self.lvm_position(i)?)
-                } else {
-                    None
-                };
-                let (px, py) = match self.view.as_ref().and_then(|v| v.position(i)) {
-                    Some(p) => p,
-                    None => match lvm {
-                        Some(p) => p,
-                        None => self.lvm_position(i)?,
-                    },
-                };
-                out.push(IconInfo {
-                    index: i,
-                    name,
-                    x: px,
-                    y: py,
-                    lvm,
-                });
-            }
-            Some(out)
-        }
-    }
-
-    /// ListView 客户区坐标（LVM_GETITEMPOSITION），跨进程未找到/失败返回 None
-    unsafe fn lvm_position(&self, index: i32) -> Option<(i32, i32)> {
-        unsafe {
-            let pt_ptr = (self.remote as *mut u8).add(OFF_POINT);
-            let ok = send_timeout(
-                self.lv,
-                LVM_GETITEMPOSITION,
-                WPARAM(index as usize),
-                LPARAM(pt_ptr as isize),
-            )?;
-            if ok == 0 {
-                return None;
-            }
-            let mut pt = POINT::default();
-            ReadProcessMemory(
-                self.proc_handle,
-                pt_ptr as *const c_void,
-                &mut pt as *mut POINT as *mut c_void,
-                size_of::<POINT>(),
-                None,
-            )
-            .ok()?;
-            Some((pt.x, pt.y))
-        }
-    }
-
-    /// LVM_HITTEST 拿到屏幕点下的 ListView 项索引
-    fn hit_index(&self, sx: i32, sy: i32) -> Option<i32> {
-        unsafe {
-            let info = LvHitTestInfo {
-                pt: POINT {
-                    x: sx - self.lv_origin.0,
-                    y: sy - self.lv_origin.1,
-                },
-                ..Default::default()
-            };
-            let ptr = (self.remote as *mut u8).add(OFF_POINT);
-            if WriteProcessMemory(
-                self.proc_handle,
-                ptr as *const c_void,
-                &info as *const LvHitTestInfo as *const c_void,
-                size_of::<LvHitTestInfo>(),
-                None,
-            )
-            .is_err()
-            {
-                return None;
-            }
-            let r = send_timeout(self.lv, LVM_HITTEST, WPARAM(0), LPARAM(ptr as isize))? as i32;
-            (r >= 0).then_some(r)
-        }
+        unsafe { self.channel.read_icons(with_lvm, READ_TIMEOUT_MS, self.view.as_ref()) }
     }
 
     /// 只读单个图标的屏幕坐标（不读名字 / 文字，用于落位复核；失败返回 None）
     pub fn icon_position(&self, index: i32) -> Option<(i32, i32)> {
         if let Some(v) = self.view.as_ref()
-            && let Some((x, y)) = unsafe { v.position(index) } {
-                return Some((x + self.lv_origin.0, y + self.lv_origin.1));
-            }
-        let (x, y) = unsafe { self.lvm_position(index)? };
-        Some((x + self.lv_origin.0, y + self.lv_origin.1))
-    }
-
-    /// 读单个 ListView 项的显示名（只跨进程读写一次）
-    fn item_text(&self, index: i32) -> Option<String> {
-        unsafe {
-            let item_ptr = (self.remote as *mut u8).add(OFF_ITEM);
-            let text_ptr = (self.remote as *mut u8).add(OFF_TEXT);
-            let item = LvItemW {
-                mask: LVIF_TEXT,
-                i_item: index,
-                i_sub_item: 0,
-                state: 0,
-                state_mask: 0,
-                psz_text: text_ptr as *mut u16,
-                cch_text_max: 260,
-                i_image: 0,
-                l_param: 0,
-                i_indent: 0,
-                i_group_id: 0,
-                c_groups: 0,
-                psz_columns: std::ptr::null(),
-                c_columns: 0,
-                pu_columns: std::ptr::null(),
-                pi_col_fmt: std::ptr::null(),
-                i_group: 0,
-            };
-            if WriteProcessMemory(
-                self.proc_handle,
-                item_ptr as *const c_void,
-                &item as *const LvItemW as *const c_void,
-                size_of::<LvItemW>(),
-                None,
-            )
-            .is_err()
-            {
-                return None;
-            }
-            send_timeout(
-                self.lv,
-                LVM_GETITEMTEXTW,
-                WPARAM(index as usize),
-                LPARAM(item_ptr as isize),
-            )?;
-            let mut buf = [0u16; 260];
-            if ReadProcessMemory(
-                self.proc_handle,
-                text_ptr as *const c_void,
-                buf.as_mut_ptr() as *mut c_void,
-                buf.len() * 2,
-                None,
-            )
-            .is_err()
-            {
-                return None;
-            }
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            let name = String::from_utf16_lossy(&buf[..len]);
-            (!name.is_empty()).then_some(name)
+            && let Some((x, y)) = unsafe { v.position(index) }
+        {
+            return Some(self.channel.to_screen((x, y)));
         }
+        let p = unsafe { self.channel.lvm_position(index, SEND_TIMEOUT_MS)? };
+        Some(self.channel.to_screen(p))
     }
 
     /// 按下时就锁定被拖的是哪颗桌面图标。
     /// 松手归属按这个名字处理，不再靠「松手点反推图标坐标」——Explorer 常在松手后
     /// 才把图标写到最终位置，反推会漏判，表现为「放进去又不见了」。
     pub fn icon_name_at(&self, sx: i32, sy: i32) -> Option<String> {
-        let idx = self.hit_index(sx, sy)?;
-        self.item_text(idx)
+        unsafe { self.channel.icon_name_at(sx, sy) }
     }
 
     /// 把一批图标移到屏幕坐标（ListView 项索引, 屏幕 x, 屏幕 y）。
     /// 走 Shell 官方接口 IFolderView2::SelectAndPositionItems；拿不到 Shell 视图时才退回 LVM 消息。
     pub fn apply_moves(&self, moves: &[(i32, i32, i32)]) {
-        if moves.is_empty() {
-            return;
-        }
-        if let Some(v) = self.view.as_ref() {
-            let local: Vec<(i32, i32, i32)> = moves
-                .iter()
-                .map(|&(idx, sx, sy)| (idx, sx - self.lv_origin.0, sy - self.lv_origin.1))
-                .collect();
-            unsafe { v.apply(&local) };
-            return;
-        }
-        for &(index, sx, sy) in moves {
-            self.set_lvm_pos(index, sx, sy);
-        }
-    }
-
-    fn set_lvm_pos(&self, index: i32, sx: i32, sy: i32) {
-        let lx = sx - self.lv_origin.0;
-        let ly = sy - self.lv_origin.1;
-        let lparam = ((ly as u16 as isize) << 16) | (lx as u16 as isize);
-        let _ = send_timeout(
-            self.lv,
-            LVM_SETITEMPOSITION,
-            WPARAM(index as usize),
-            LPARAM(lparam),
-        );
+        unsafe { self.channel.apply_moves(moves, self.view.as_ref()) }
     }
 
     /// 卷帘只裁剪桌面 ListView 的绘制区域，
@@ -858,32 +594,25 @@ impl Desktop {
     /// 写入走后台 region 线程（[`region`]）：跨进程 `SetWindowRgn` 在 explorer 开机 /
     /// 重启忙时会阻塞调用线程数秒，主线程（低层钩子 + 动画）绝不能被它拖住。
     pub fn set_icon_clip(&self, hidden: &[(i32, i32, i32, i32)]) {
-        region::apply_async(self.lv.0 as isize, self.lv_origin, hidden);
+        region::apply_async(self.channel.hwnd().0 as isize, self.lv_origin, hidden);
     }
 
     /// 清除 region（异步，后台排队）：退出、启动清理崩溃残留、全展开时调用
     pub fn clear_icon_clip(&self) {
-        region::clear_async(self.lv.0 as isize);
+        region::clear_async(self.channel.hwnd().0 as isize);
     }
 
     /// 退出路径专用：作废排队中的裁剪任务并同步清掉 region，
     /// 保证进程退出后桌面图标不被残留 region 永久挖掉。
     pub fn cancel_icon_clip(&self) {
-        region::cancel_and_clear(self.lv.0 as isize);
-    }
-}
-
-impl Drop for Desktop {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = VirtualFreeEx(self.proc_handle, self.remote, 0, MEM_RELEASE);
-            let _ = CloseHandle(self.proc_handle);
-        }
+        region::cancel_and_clear(self.channel.hwnd().0 as isize);
     }
 }
 
 mod io;
 pub(crate) use io::*;
+mod lvm;
+use lvm::LvmChannel;
 mod region;
 
 /// 当前是否已有 explorer.exe 进程在跑（不看它是否已建出窗口 / 桌面视图）。

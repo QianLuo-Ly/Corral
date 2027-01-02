@@ -65,7 +65,7 @@ pub(crate) unsafe fn finish_rename(commit: bool) {
         let kind = RENAME_KIND.load(Ordering::Relaxed);
         let edit = RENAME_EDIT.swap(0, Ordering::Relaxed);
         let host = RENAME_HOST.swap(0, Ordering::Relaxed);
-        let mut buf = [0u16; 512];
+        let mut buf = [0u16; 1024];
         let n = if commit && edit != 0 {
             GetWindowTextW(hwnd_from(edit), &mut buf)
         } else {
@@ -196,6 +196,13 @@ unsafe fn font_line_height(font: HFONT) -> i32 {
 /// kind: 0 = 标题，1 = 自动归类规则
 pub(crate) unsafe fn show_rename(fence_id: u32, kind: u32) {
     unsafe {
+        // 已有命名框正在显示（编辑中连按 F2 / 菜单重入）：保留正在编辑的那个。
+        // 否则会再建一套窗口并覆盖全局单槽（RENAME_HOST/EDIT/FONT/OLD_PROC），旧弹窗成为孤儿窗口、
+        // 旧字体泄漏，且完成新框时旧框仍留在屏幕上
+        let active = RENAME_HOST.load(Ordering::Relaxed);
+        if active != 0 && IsWindow(Some(hwnd_from(active))).as_bool() {
+            return;
+        }
         // 锁定围栏不能改名（菜单 / F2 / 单击标题三条入口最终都走这里）；规则编辑不受锁定影响
         if kind == 0 {
             let locked = app::app().try_borrow().map(|a| a.fence(fence_id).map(|f| f.locked).unwrap_or(true)).unwrap_or(true);

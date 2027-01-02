@@ -74,8 +74,8 @@ pub(super) fn push_pin_dirty_clustered(d: &mut Dock, set: &[(i32, i32, i32)]) {
         }
         let key = (x.div_euclid(CELL), y.div_euclid(CELL));
         let mut found = None;
-        for i in 0..n_buckets {
-            if buckets_keys[i] == key {
+        for (i, k) in buckets_keys.iter().enumerate().take(n_buckets) {
+            if *k == key {
                 found = Some(i);
                 break;
             }

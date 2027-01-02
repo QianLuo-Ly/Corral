@@ -109,16 +109,16 @@ fn expand_env(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '%' {
-            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '%') {
-                let name: String = chars[i + 1..i + 1 + end].iter().collect();
-                if !name.is_empty() {
-                    if let Ok(v) = std::env::var(&name) {
-                        out.push_str(&v);
-                        i += end + 2;
-                        continue;
-                    }
-                }
+        if chars[i] == '%'
+            && let Some(end) = chars[i + 1..].iter().position(|&c| c == '%')
+        {
+            let name: String = chars[i + 1..i + 1 + end].iter().collect();
+            if !name.is_empty()
+                && let Ok(v) = std::env::var(&name)
+            {
+                out.push_str(&v);
+                i += end + 2;
+                continue;
             }
         }
         out.push(chars[i]);
@@ -130,12 +130,12 @@ fn expand_env(input: &str) -> String {
 /// 读取用户 Shell 文件夹（支持 OneDrive 重定向），失败时退回默认路径
 fn shell_folder(value_name: &str, fallback: PathBuf) -> PathBuf {
     let hk = RegKey::predef(HKEY_CURRENT_USER);
-    if let Ok(key) = hk.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") {
-        if let Ok(raw) = key.get_value::<String, _>(value_name) {
-            let expanded = expand_env(raw.trim());
-            if !expanded.is_empty() {
-                return PathBuf::from(expanded);
-            }
+    if let Ok(key) = hk.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+        && let Ok(raw) = key.get_value::<String, _>(value_name)
+    {
+        let expanded = expand_env(raw.trim());
+        if !expanded.is_empty() {
+            return PathBuf::from(expanded);
         }
     }
     fallback
@@ -238,7 +238,7 @@ fn register_uninstall(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("写入卸载注册表失败: {e}"))?;
     let exe = dir.join("corral.exe");
     let uninst = dir.join("uninstall.exe");
-    let icon = exe.display().to_string();
+    let icon = format!("\"{}\"", exe.display());
     let uninstall_cmd = format!("\"{}\" --uninstall", uninst.display());
     let quiet_cmd = format!("\"{}\" --uninstall --silent", uninst.display());
     key.set_value("DisplayName", &DISPLAY_NAME).map_err(|e| e.to_string())?;
@@ -585,8 +585,11 @@ fn write_file_retry(path: &Path, data: &[u8]) -> Result<(), String> {
     unreachable!()
 }
 
+/// 向 UI 汇报安装/卸载进度的回调：静默模式传 None
+pub type Progress<'a> = Option<&'a dyn Fn(u32, &str)>;
+
 /// 执行安装。progress 用于向 UI 汇报百分比与阶段文案；静默安装传 None。
-pub fn perform_install(opts: &InstallOpts, progress: Option<&dyn Fn(u32, &str)>) -> Result<(), String> {
+pub fn perform_install(opts: &InstallOpts, progress: Progress<'_>) -> Result<(), String> {
     let report = |pct, stage: &str| {
         if let Some(f) = progress {
             f(pct, stage);
@@ -699,9 +702,9 @@ fn cleanup_update_cache_dir(dir: &Path, running_exe: &Path) {
             continue;
         }
         let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
-        let is_ours = (name.starts_with("corral-setup-") && name.ends_with(".exe") && name.len() > 16)
-            || name.ends_with(".exe.part")
-            || name.ends_with(".part");
+        let is_ours = name.starts_with("corral-setup-")
+            && (name.ends_with(".exe") || name.ends_with(".part"))
+            && name.len() > 16;
         if !is_ours {
             continue;
         }
@@ -776,7 +779,7 @@ fn remove_tree(path: &Path, leftovers: &mut Vec<PathBuf>) {
 ///
 /// 卸载程序是安装包副本，清单同样要求管理员权限（启动时系统弹一次 UAC），
 /// 证书、Explorer 启动加载项与延迟删除残留都在当前提权进程里直接处理，不再二次提权。
-pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), String> {
+pub fn perform_uninstall(progress: Progress<'_>) -> Result<(), String> {
     let report = |pct, stage: &str| {
         if let Some(f) = progress {
             f(pct, stage);
@@ -869,7 +872,13 @@ pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), Str
         && Path::new(&dir_str).parent().is_some()
         && !is_drive_root;
     if cmd_safe {
-        let script = format!("ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"{}\"", trimmed);
+        // 不能只等 1 秒：本进程随后还要跑几次 PowerShell 清理（证书 / 启动项 / 残留），
+        // uninstall.exe 在那之前一直占着目录，单次 rmdir 必然失败把空目录留在磁盘上。
+        // 改成最多等 60 秒的轮询：目录一删掉立刻退出。
+        let script = format!(
+            "for /L %i in (1,1,60) do @(rmdir /s /q \"{0}\" 2>nul & if not exist \"{0}\" exit /b 0 & ping -n 2 127.0.0.1 >nul)",
+            trimmed
+        );
         // /D 禁用 AutoRun（HKCU\...\Command Processor\AutoRun），避免用户注册表里的自动命令被顺带执行
         let _ = Command::new("cmd.exe")
             .args(["/D", "/C"])
@@ -889,6 +898,41 @@ pub fn perform_uninstall(progress: Option<&dyn Fn(u32, &str)>) -> Result<(), Str
 
     report(100, "卸载完成");
     Ok(())
+}
+
+/// 按 Windows 命令行解析规则（CommandLineToArgvW）给单个参数加引号：
+/// 空串 / 含空白 / 含双引号时用双引号包裹，并转义末尾与引号前的反斜杠。
+fn quote_win_arg(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t', '\n', '\r', '"']) {
+        return a.to_string();
+    }
+    let mut out = String::with_capacity(a.len() + 2);
+    out.push('"');
+    let mut bs = 0usize;
+    for ch in a.chars() {
+        match ch {
+            '\\' => bs += 1,
+            '"' => {
+                for _ in 0..(bs * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                bs = 0;
+            }
+            _ => {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                bs = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(bs * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 /// 借桌面外壳 explorer.exe 的令牌以普通用户身份（中完整性）启动目标程序。
@@ -911,7 +955,7 @@ fn spawn_unelevated(exe: &Path, args: &[&str]) -> bool {
     let mut cmdline = format!("\"{}\"", exe.display());
     for a in args {
         cmdline.push(' ');
-        cmdline.push_str(a);
+        cmdline.push_str(&quote_win_arg(a));
     }
     let mut cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
     let dir_w = wide(exe.parent().unwrap_or_else(|| Path::new(".")).as_os_str());

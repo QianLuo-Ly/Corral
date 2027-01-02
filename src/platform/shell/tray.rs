@@ -46,27 +46,25 @@ unsafe fn tray_notify_try(hwnd: HWND) -> bool {
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, SM_CXSMICON,
-        SM_CYSMICON,
+        DestroyIcon, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW,
+        SM_CXSMICON, SM_CYSMICON,
     };
     unsafe {
         // 用 exe 内嵌真 logo（MAKEINTRESOURCE(1)，见 build.rs）；LoadIconW 在高 DPI 下取不到精确尺寸
-        let hicon = GetModuleHandleW(None)
+        let loaded = GetModuleHandleW(None).ok().and_then(|hm| {
+            LoadImageW(
+                Some(HINSTANCE(hm.0)),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            )
             .ok()
-            .and_then(|hm| {
-                LoadImageW(
-                    Some(HINSTANCE(hm.0)),
-                    PCWSTR(1 as *const u16),
-                    IMAGE_ICON,
-                    GetSystemMetrics(SM_CXSMICON),
-                    GetSystemMetrics(SM_CYSMICON),
-                    LR_DEFAULTCOLOR,
-                )
-                .ok()
-                .map(|h| HICON(h.0))
-            })
-            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
-        let Some(hicon) = hicon else {
+            .map(|h| HICON(h.0))
+        });
+        let owned = loaded.is_some();
+        let Some(hicon) = loaded.or_else(|| LoadIconW(None, IDI_APPLICATION).ok()) else {
             return false;
         };
         let mut nid = NOTIFYICONDATAW {
@@ -81,7 +79,12 @@ unsafe fn tray_notify_try(hwnd: HWND) -> bool {
         let tip: Vec<u16> = "Corral".encode_utf16().collect();
         let n = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..n].copy_from_slice(&tip[..n]);
-        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+        let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        if !ok && owned {
+            // 添加失败时每 500ms 重试一次：每次 LoadImageW 新建的 HICON 都要还回去，否则持续泄漏
+            let _ = DestroyIcon(hicon);
+        }
+        ok
     }
 }
 
@@ -299,10 +302,16 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         }
                         if !desk_io_request_press_snapshot(p.tick, p.x, p.y) {
                             let (name, selected) = match app::app().try_borrow() {
-                                Ok(a) => match a.desk.as_ref() {
-                                    Some(d) => (d.icon_name_at(p.x, p.y), d.selected_icon_names()),
-                                    None => (None, Vec::new()),
-                                },
+                                Ok(a) => {
+                                    if a.desk.is_some() {
+                                        crate::platform::desk_host::with(|d| {
+                                            (d.icon_name_at(p.x, p.y), d.selected_icon_names())
+                                        })
+                                        .unwrap_or_default()
+                                    } else {
+                                        (None, Vec::new())
+                                    }
+                                }
                                 Err(_) => (None, Vec::new()),
                             };
                             if let Ok(mut g) = PRESS_SNAPSHOT.lock() {
@@ -551,10 +560,12 @@ fn resolve_desktop_drop(d: DropInfo) -> Option<app::IconDrop> {
                 (d.hint.clone(), Vec::new())
             } else {
                 let a = app::app().borrow();
-                let desk = a.desk.as_ref()?;
-                let name = d.hint.clone().or_else(|| desk.icon_name_at(d.press.0, d.press.1));
-                let sel = desk.selected_icon_names();
-                (name, sel)
+                a.desk.as_ref()?;
+                crate::platform::desk_host::with(|desk| {
+                    let name = d.hint.clone().or_else(|| desk.icon_name_at(d.press.0, d.press.1));
+                    let sel = desk.selected_icon_names();
+                    (name, sel)
+                })?
             }
         }
     };
@@ -631,10 +642,12 @@ pub(crate) unsafe fn exit_app() {
         // 启动走的是不建 Shell 视图的快路径（视图归后台 desk-io 线程持有）：退出收尾的
         // 位置还原 / 桌面标志恢复 / 退出整理都要用主线程的 Shell 视图接口，这里补建一次
         // （退出路径允许短暂阻塞，explorer 正常时只需毫秒级）。
-        if let Ok(mut a) = app::app().try_borrow_mut()
-            && let Some(d) = a.desk.as_mut()
+        if let Ok(a) = app::app().try_borrow()
+            && a.desk.is_some()
         {
-            d.ensure_view();
+            crate::platform::desk_host::with_mut(|d| {
+                d.ensure_view();
+            });
         }
         let handles: Vec<isize>;
         let arrange: bool;
@@ -644,7 +657,7 @@ pub(crate) unsafe fn exit_app() {
             a.peek_showing = false;
             if a.icons_hidden {
                 if let Some(d) = a.desk.as_ref() {
-                    let _ = ShowWindow(d.defview, SW_SHOW);
+                    let _ = ShowWindow(hwnd_from(d.defview), SW_SHOW);
                 }
                 a.icons_hidden = false;
             }
@@ -655,10 +668,12 @@ pub(crate) unsafe fn exit_app() {
             // 否则退出 Corral 后桌面的这两项设置会一直处于被关闭状态。
             // 原值持久化在配置里：即使上次被强杀，也能恢复用户最初的设置。
             let saved_flags = a.cfg.desktop_folder_flags.unwrap_or(0);
-            if let Some(d) = a.desk.as_ref()
-                && d.restore_folder_flags(saved_flags) {
-                    a.cfg.desktop_folder_flags = None;
-                }
+            if a.desk.is_some()
+                && crate::platform::desk_host::with(|d| d.restore_folder_flags(saved_flags))
+                    .unwrap_or(false)
+            {
+                a.cfg.desktop_folder_flags = None;
+            }
             arrange = a.cfg.arrange_on_exit && !a.cfg.restore_on_exit && a.desk.is_some();
             a.save();
             handles = a.hwnds.values().copied().collect();
@@ -681,14 +696,14 @@ pub(crate) unsafe fn exit_app() {
         // 重新从左列起排满，围栏里原来的图标也一起回到整齐的桌面排列，而不是留在原地。
         if arrange {
             let mut a = app::app().borrow_mut();
-            let ok = a.desk.as_ref().map(|d| d.arrange_icons()).unwrap_or(false);
+            let ok = crate::platform::desk_host::with(|d| d.arrange_icons()).unwrap_or(false);
             if ok {
                 // 快照同步成整理后的布局：下次「还原桌面图标位置」回到整齐的桌面
                 let backup = match a.desk.as_ref() {
                     Some(d) => {
                         let lv = d.lv_origin;
-                        let icons: Vec<crate::config::IconPos> = d
-                            .read_icons()
+                        let icons: Vec<crate::config::IconPos> = a
+                            .desk_read_icons()
                             .unwrap_or_default()
                             .into_iter()
                             .map(|i| crate::config::IconPos {
